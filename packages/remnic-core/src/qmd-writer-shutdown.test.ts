@@ -1,0 +1,30 @@
+import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { setImmediate } from "node:timers/promises";
+import { EngramAccessHttpServer } from "./access-http.js";
+import type { EngramAccessService } from "./access-service.js";
+import { parseConfig } from "./config.js";
+import { Orchestrator } from "./orchestrator.js";
+import { resumeQmdWriters } from "./qmd-writer-control.js";
+
+test("server shutdown releases a parked writer without resuming or starting QMD", { timeout: 5000 }, async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "qmd-paused-stop-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const stop = new AbortController();
+  const engine = new Orchestrator(parseConfig({ memoryDir: dir, qmdEnabled: true, qmdPath: path.join(dir, "must-not-spawn") }), stop.signal);
+  const http = new EngramAccessHttpServer({ service: {} as EngramAccessService, authToken: "owner", port: 0 });
+  const { port } = await http.start();
+  t.after(async () => { stop.abort(); resumeQmdWriters(); await http.stop(); });
+  const url = `http://127.0.0.1:${port}/engram/v1/admin/qmd-writers`;
+  const headers = { authorization: "Bearer owner" };
+  assert.equal((await fetch(`${url}/pause`, { method: "POST", headers })).status, 200);
+  assert.ok(engine.qmd.excludeCollectionFromGlobalSearch);
+  const rejected = assert.rejects(engine.qmd.excludeCollectionFromGlobalSearch("test"), { name: "AbortError" });
+  await setImmediate();
+  stop.abort();
+  await rejected;
+  assert.deepEqual(await (await fetch(url, { headers })).json(), { state: "drained", active: 0 });
+});

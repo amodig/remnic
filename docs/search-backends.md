@@ -743,6 +743,20 @@ All backends support `searchGlobal()`, which searches across all collections (no
 - **LanceDB**: Queries all tables in the database
 - **Meilisearch**: Uses `multiSearch` across all server indexes
 
+## Pausing QMD writers for maintenance
+
+Using the daemon's primary operator bearer token, send `POST /engram/v1/admin/qmd-writers/pause`.
+This closes admission without interrupting an active write. Poll
+`GET /engram/v1/admin/qmd-writers` until `state` is `drained`. While it is
+`draining`, `active` counts admitted writers that have not finished. A client
+timeout is not proof of a drain. Read-only searches are not paused.
+
+Send `POST /engram/v1/admin/qmd-writers/resume` to let waiting writes proceed.
+The pause belongs to this daemon process; it does not survive restart or
+control external QMD processes. Before stopping the service, independently
+check its process identity and worker inventory. A drained response is not
+proof that the service itself has shut down cleanly.
+
 ## See Also
 
 - [Writing a Search Backend](writing-a-search-backend.md) — Implement your own adapter

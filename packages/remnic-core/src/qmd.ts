@@ -23,6 +23,7 @@ import {
   versionAtLeast,
 } from "./qmd-preflight.js";
 import { EMPTY_QMD_STATUS, type QmdStatusReport, embedQmdFiles, fetchQmdStatus } from "./qmd-status.js";
+import { scheduleQmdCommand } from "./qmd-writer-control.js";
 import { type CommandChildProcess, launchProcess } from "./runtime/child-process.js";
 import { mergeEnv } from "./runtime/env.js";
 import {
@@ -48,6 +49,7 @@ export {
 };
 
 export interface QmdClientOptions {
+  shutdownSignal?: AbortSignal;
   slowLog?: { enabled: boolean; thresholdMs: number };
   updateTimeoutMs?: number;
   updateMinIntervalMs?: number;
@@ -413,109 +415,45 @@ export function parseQmdExplain(value: unknown): QmdSearchExplain | undefined {
   return Object.values(parsed).some((entry) => entry !== undefined) ? parsed : undefined;
 }
 
-class AsyncMutex {
-  private locked = false;
-  private queue: Array<{
-    resolve: (release: () => void) => void;
-    reject: (reason: Error) => void;
-    signal?: AbortSignal;
-    onAbort: () => void;
-  }> = [];
-
-  async runExclusive<T>(fn: () => Promise<T>, signal?: AbortSignal): Promise<T> {
-    const release = await this.acquire(signal);
-    try {
-      throwIfAborted(signal);
-      return await fn();
-    } finally {
-      release();
-    }
-  }
-
-  private acquire(signal?: AbortSignal): Promise<() => void> {
-    throwIfAborted(signal);
-    if (!this.locked) {
-      this.locked = true;
-      return Promise.resolve(() => this.release());
-    }
-
-    return new Promise((resolve, reject) => {
-      const waiter = {
-        resolve: (release: () => void) => {
-          signal?.removeEventListener("abort", waiter.onAbort);
-          resolve(release);
-        },
-        reject: (reason: Error) => {
-          signal?.removeEventListener("abort", waiter.onAbort);
-          reject(reason);
-        },
-        signal,
-        onAbort: () => {
-          this.queue = this.queue.filter((entry) => entry !== waiter);
-          reject(abortError("operation aborted while waiting for qmd mutex"));
-        },
-      };
-      signal?.addEventListener("abort", waiter.onAbort, { once: true });
-      this.queue.push(waiter);
-    });
-  }
-
-  private release(): void {
-    while (this.queue.length > 0) {
-      const next = this.queue.shift();
-      if (!next) break;
-      if (next.signal?.aborted) {
-        next.reject(abortError("operation aborted while waiting for qmd mutex"));
-        continue;
-      }
-      this.locked = true;
-      next.resolve(() => this.release());
-      return;
-    }
-    this.locked = false;
-  }
-}
-
-const QMD_MUTEX = new AsyncMutex();
-
-function runQmd(
+async function runQmd(
   args: string[],
   timeoutMs: number = QMD_TIMEOUT_MS,
   qmdPath = "qmd",
   signal?: AbortSignal,
-  runtimeEnv?: QmdRuntimeEnv
+  runtimeEnv?: QmdRuntimeEnv,
+  shutdownSignal?: AbortSignal,
 ): Promise<{ stdout: string; stderr: string }> {
-  // Serialize all qmd calls. This avoids SQLite lock contention when multiple
-  // channels/agents trigger QMD operations at nearly the same time.
-  return QMD_MUTEX.runExclusive(async () => {
-    throwIfAborted(signal, `qmd ${args.join(" ")} aborted before start`);
-    const maxAttempts = isLikelyWriteCommand(args) ? 3 : 1;
-    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-      try {
-        return await runQmdOnce(args, timeoutMs, qmdPath, signal, runtimeEnv);
-      } catch (err) {
-        if (isAbortError(err)) throw err;
-        const msg = err instanceof Error ? err.message : String(err);
-        if (attempt < maxAttempts && isSqliteBusyError(msg)) {
-          // Another qmd call (or an external qmd process) currently holds the DB.
-          // Back off briefly and retry.
-          await sleepWithSignal(1500 * attempt, signal);
-          continue;
-        }
-        throw err;
-      }
+  const command = qmdCommandPosition(args);
+  const cmd = args[command];
+  const sub = args[command + 1];
+  const writer = cmd === "update" || cmd === "embed" || cmd === "cleanup" ||
+    (cmd === "collection" && sub !== "list" && sub !== "show");
+  const admissionSignal = writer && shutdownSignal
+    ? signal ? AbortSignal.any([signal, shutdownSignal]) : shutdownSignal
+    : signal;
+  const isVersionCheck = args.length === 1 && args[0] === "--version";
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await scheduleQmdCommand(writer, admissionSignal, () => spawnBoundedCommand(qmdPath, args, {
+        timeoutMs,
+        signal,
+        env: runtimeEnv,
+        label: `qmd ${args.join(" ")}`,
+        isSuccessExitCode: (code) => code === 0 || (isVersionCheck && code === 1),
+      }));
+    } catch (err) {
+      if (!writer || attempt >= 3 || isAbortError(err) || !isSqliteBusyError(errorMessage(err))) throw err;
+      // Another process holds the DB. Re-enter admission for every retry.
+      await sleepWithSignal(1500 * attempt, admissionSignal);
     }
-    // unreachable
-    throw new Error("qmd command failed");
-  }, signal);
-}
-
-function isLikelyWriteCommand(args: string[]): boolean {
-  const cmd = getQmdCommandName(args);
-  return cmd === "update" || cmd === "embed" || cmd === "cleanup" || cmd === "collection";
+  }
 }
 
 export function getQmdCommandName(args: string[]): string {
+  return args[qmdCommandPosition(args)] ?? "";
+}
+
+function qmdCommandPosition(args: string[]): number {
   for (let i = 0; i < args.length; i += 1) {
     const arg = args[i] ?? "";
     if (arg === "--index") {
@@ -528,53 +466,45 @@ export function getQmdCommandName(args: string[]): string {
     if (arg.startsWith("-")) {
       continue;
     }
-    return arg;
+    return i;
   }
-  return "";
+  return -1;
 }
 
-function runQmdOnce(
-  args: string[],
-  timeoutMs: number,
-  qmdPath: string,
-  signal?: AbortSignal,
-  runtimeEnv?: QmdRuntimeEnv
-): Promise<{ stdout: string; stderr: string }> {
-  const isVersionCheck = args.length === 1 && args[0] === "--version";
-  return runCommandWithTimeout(qmdPath, args, {
-    timeoutMs,
-    signal,
-    env: runtimeEnv,
-    label: `qmd ${args.join(" ")}`,
-    isSuccessExitCode: (code) => code === 0 || (isVersionCheck && code === 1),
-  });
-}
+type CommandOutput = { stdout: string; stderr: string };
+type BoundedCommandOptions = {
+  timeoutMs: number;
+  signal?: AbortSignal;
+  env?: QmdRuntimeEnv;
+  label?: string;
+  isSuccessExitCode?: (code: number | null) => boolean;
+};
 
-function runCommandWithTimeout(
+async function runCommandWithTimeout(
   command: string,
   args: string[],
-  options: {
-    timeoutMs: number;
-    signal?: AbortSignal;
-    env?: QmdRuntimeEnv;
-    label?: string;
-    isSuccessExitCode?: (code: number | null) => boolean;
-  }
-): Promise<{ stdout: string; stderr: string }> {
+  options: BoundedCommandOptions,
+): Promise<CommandOutput> {
+  return spawnBoundedCommand(command, args, options).result;
+}
+
+function spawnBoundedCommand(
+  command: string,
+  args: string[],
+  options: BoundedCommandOptions,
+): { child: CommandChildProcess; result: Promise<CommandOutput> } {
   const label = options.label ?? `${command} ${args.join(" ")}`;
   const isSuccessExitCode = options.isSuccessExitCode ?? ((code: number | null) => code === 0);
-  return new Promise((resolve, reject) => {
-    throwIfAborted(options.signal, `${label} aborted before spawn`);
-    const child = launchProcess(command, args, {
-      env: mergeEnv({ NO_COLOR: "1", ...options.env }),
-      stdio: ["ignore", "pipe", "pipe"],
-      // POSIX: own process group so a timeout/abort kill can take down qmd's
-      // grandchildren too (launcher scripts spawn workers that outlive the
-      // launcher itself). Issue #2456. Windows ignores this option here —
-      // kill falls back to a direct child.kill.
-      detached: process.platform !== "win32",
-    });
+  throwIfAborted(options.signal, `${label} aborted before spawn`);
+  const child = launchProcess(command, args, {
+    env: mergeEnv({ NO_COLOR: "1", ...options.env }),
+    stdio: ["ignore", "pipe", "pipe"],
+    // POSIX: give the launcher its own process group so timeout/abort kills workers too.
+    detached: process.platform !== "win32",
+  });
+  const result = new Promise<CommandOutput>((resolve, reject) => {
     if (!child.stdout || !child.stderr) {
+      killBoundedChild(child);
       reject(new Error(`${label} failed to open stdio pipes`));
       return;
     }
@@ -633,6 +563,7 @@ function runCommandWithTimeout(
       }
     });
   });
+  return { child, result };
 }
 
 function runProcessCommand(
@@ -912,6 +843,7 @@ export class QmdClient implements SearchBackend {
   }
 
   private readonly updateTimeoutMs: number;
+  private readonly shutdownSignal?: AbortSignal;
   private readonly updateMinIntervalMs: number;
   private readonly slowLog?: { enabled: boolean; thresholdMs: number };
   private readonly configuredQmdPath?: string;
@@ -967,6 +899,7 @@ export class QmdClient implements SearchBackend {
     opts?: QmdClientOptions
   ) {
     this.slowLog = opts?.slowLog;
+    this.shutdownSignal = opts?.shutdownSignal;
     this.updateTimeoutMs = opts?.updateTimeoutMs ?? 120_000;
     this.updateMinIntervalMs = Math.max(0, opts?.updateMinIntervalMs ?? 15 * 60_000);
     this.configuredQmdPath = opts?.qmdPath?.trim() ? opts.qmdPath.trim() : undefined;
@@ -1593,7 +1526,7 @@ export class QmdClient implements SearchBackend {
   ): Promise<{ stdout: string; stderr: string }> {
     const commandArgs =
       this.qmdIndexName && this.qmdCapabilities.mcpIndexSelection ? ["--index", this.qmdIndexName, ...args] : args;
-    return runQmd(commandArgs, timeoutMs, this.qmdPath, signal, this.qmdRuntimeEnv);
+    return runQmd(commandArgs, timeoutMs, this.qmdPath, signal, this.qmdRuntimeEnv, this.shutdownSignal);
   }
 
   private supportsIntentHints(): boolean {
@@ -1764,7 +1697,7 @@ export class QmdClient implements SearchBackend {
       return cached as QmdSearchResult[];
     }
 
-    // Try daemon first (bypasses QMD_MUTEX — daemon handles its own concurrency)
+    // The daemon handles its own concurrency, outside the CLI subprocess queue.
     if (this.daemonAvailable) {
       let outcome: { results: QmdSearchResult[]; degraded: boolean } | null;
       try {
@@ -1800,7 +1733,7 @@ export class QmdClient implements SearchBackend {
     }
 
     // If the daemon process is spawned but still loading (handshake not yet complete),
-    // skip subprocess — it would add load and block under QMD_MUTEX without helping.
+    // skip subprocess — it would add load and wait in the CLI queue without helping.
     // Return empty and let the next recheck cycle pick up the daemon once ready.
     if (this.daemonSession?.isLoading()) {
       log.debug("QMD search: daemon loading, skipping subprocess");
@@ -2546,6 +2479,10 @@ export class QmdClient implements SearchBackend {
       clearQmdResultCaches();
       log.debug(`QMD update completed for collection=${name}`);
     } catch (err) {
+      if (isAbortError(err)) {
+        if (options.strict) throw err;
+        return;
+      }
       const msg = err instanceof Error ? err.message : String(err);
       // Another qmd process holds the index. Arming the 15-minute failure
       // backoff would make the next converge attempt fail even after the lock
@@ -2689,6 +2626,10 @@ export class QmdClient implements SearchBackend {
           const retryMsg = retryErr instanceof Error ? retryErr.message : String(retryErr);
           log.warn(`QMD force re-embed failed for collection ${name}: ${retryMsg}`);
         }
+      }
+      if (isAbortError(failure)) {
+        if (options.strict) throw failure;
+        return;
       }
       const at = Date.now();
       if (options.perCollectionThrottle) {
