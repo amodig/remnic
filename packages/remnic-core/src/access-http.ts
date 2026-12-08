@@ -8,6 +8,7 @@ import { gunzipSync } from "node:zlib";
 import { currentCorrelationId, runWithCorrelationId } from "./access-correlation.js";
 import { log } from "./logger.js";
 import { respondBufferAdmissionError } from "./access-http-admission.js";
+import { qmdWriterAdminAction } from "./access-http-qmd-writers.js";
 import { resolveNamespaceCapabilities } from "./capabilities.js";
 import { WriteRateLimiter, type WriteRateLimitReservation } from "./write-rate-limiter.js";
 import { abortError, isAbortError } from "./abort-error.js";
@@ -885,6 +886,17 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
         resolved: identity,
       });
       return;
+    }
+
+    const writerAction = qmdWriterAdminAction(req.method, pathname);
+    if (writerAction) {
+      // Connector credentials can be unrestricted too; only the configured primary bearer owns this switch.
+      const matched = this.resolveMatchedEntry(req, pathname);
+      if (!this.authToken || !matched || !this.timingSafeStringEqual(matched.token, this.authToken)) {
+        throw new EngramAccessForbiddenError("QMD writer control requires the primary operator token");
+      }
+      res.setHeader("cache-control", "no-store");
+      return this.respondJson(res, 200, writerAction());
     }
 
     if (

@@ -1464,7 +1464,9 @@ export class Orchestrator {
     return this.persistenceIndexCoordinator.saveContentHashIndexes();
   }
 
-  constructor(config: PluginConfig) {
+  constructor(config: PluginConfig, serverStopSignal?: AbortSignal) {
+    // Admission waits must end before the server awaits readiness and scheduler teardown.
+    const writerStop = serverStopSignal ? AbortSignal.any([serverStopSignal, this.shutdownSignal]) : this.shutdownSignal;
     this.config = config;
     // Thread the hot-memories cache escape hatch (issue #1902) to the storage
     // layer BEFORE any StorageManager is constructed below, so every instance
@@ -1506,6 +1508,7 @@ export class Orchestrator {
     this.namespaceSearchRouter = new NamespaceSearchRouter(
       config,
       this.storageRouter,
+      (scopedConfig) => createSearchBackend(scopedConfig, writerStop),
     );
     this.storage = new StorageManager(config.memoryDir, config.entitySchemas);
     // Propagate the inline-attribution template so the storage layer can strip
@@ -1552,7 +1555,7 @@ export class Orchestrator {
       // is run — reads of encrypted files will throw SecureStoreLockedError,
       // and writes will throw SecureStoreLockedError via resolveWriteKey().
     }
-    this.qmd = createSearchBackend(config);
+    this.qmd = createSearchBackend(config, writerStop);
     // #2019: prioritized embedding for write-path searchability.
     const qmdCaps = resolveQmdCapabilities(config);
     if (qmdCaps.qmd && qmdCaps.qmdAutoEmbed) {
@@ -1588,6 +1591,7 @@ export class Orchestrator {
 
     this.recallResultFormatter = new RecallResultFormatter(this.config);
     const conversationIndexRuntime = createConversationIndexRuntime(config, {
+      shutdownSignal: writerStop,
       getQmd: () => this.conversationQmd,
       getFaiss: () => this.conversationFaiss,
     });

@@ -87,8 +87,9 @@ function resolveNonQmdBackend(config: PluginConfig): SearchBackend | undefined {
 }
 
 /** Shared QMD options derived from plugin config. */
-function qmdOptions(config: PluginConfig): QmdClientOptions {
+function qmdOptions(config: PluginConfig, shutdownSignal?: AbortSignal): QmdClientOptions {
   return {
+    shutdownSignal,
     slowLog: {
       enabled: resolvePipelineProcessingCapabilities(config).slowLog,
       thresholdMs: config.slowLogThresholdMs,
@@ -129,18 +130,18 @@ export function isSearchBackendEnabled(config: PluginConfig): boolean {
  * - "remote" → RemoteSearchBackend (HTTP REST)
  * - "qmd" (default) → QmdClient if qmdEnabled, else NoopSearchBackend
  */
-export function createSearchBackend(config: PluginConfig): SearchBackend {
+export function createSearchBackend(config: PluginConfig, shutdownSignal?: AbortSignal): SearchBackend {
   if (!isSearchBackendEnabled(config)) return new NoopSearchBackend();
   const nonQmd = resolveNonQmdBackend(config);
   if (nonQmd) return nonQmd;
-  return new QmdClient(config.qmdCollection, config.qmdMaxResults, qmdOptions(config));
+  return new QmdClient(config.qmdCollection, config.qmdMaxResults, qmdOptions(config, shutdownSignal));
 }
 
 /**
  * Create a SearchBackend for conversation index use.
  * Returns undefined if conversation index is not enabled or not using qmd backend.
  */
-export function createConversationSearchBackend(config: PluginConfig): SearchBackend | undefined {
+export function createConversationSearchBackend(config: PluginConfig, shutdownSignal?: AbortSignal): SearchBackend | undefined {
   if (!resolveIndexingCapabilities(config).conversationIndex || config.conversationIndexBackend !== "qmd") {
     return undefined;
   }
@@ -156,7 +157,7 @@ export function createConversationSearchBackend(config: PluginConfig): SearchBac
   return new QmdClient(
     config.conversationIndexQmdCollection,
     Math.max(6, config.conversationRecallTopK),
-    qmdOptions(config),
+    qmdOptions(config, shutdownSignal),
   );
 }
 
@@ -169,11 +170,12 @@ export interface ConversationIndexRuntime {
 export function createConversationIndexRuntime(
   config: PluginConfig,
   overrides?: {
+    shutdownSignal?: AbortSignal;
     getQmd?: () => ConversationQmdRuntime | undefined;
     getFaiss?: () => FaissConversationIndexAdapter | undefined;
   },
 ): ConversationIndexRuntime {
-  const qmd = createConversationSearchBackend(config) as ConversationQmdRuntime | undefined;
+  const qmd = createConversationSearchBackend(config, overrides?.shutdownSignal) as ConversationQmdRuntime | undefined;
   let faiss: FaissConversationIndexAdapter | undefined;
   if (resolveIndexingCapabilities(config).conversationIndex && config.conversationIndexBackend === "faiss") {
     try {

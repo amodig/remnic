@@ -806,7 +806,8 @@ export async function startServer(options?: ServerRuntimeOptions): Promise<Serve
   // is misbehaving (issue #2209).
   initLogger(undefined, config.debug);
   log.debug(`debug logging enabled from config (${resolvedConfigPath.source})`);
-  const orchestrator = new Orchestrator(config);
+  const readinessAbort = new AbortController();
+  const orchestrator = new Orchestrator(config, readinessAbort.signal);
   await orchestrator.initialize();
 
   // Start the HTTP server immediately so health checks, MCP handshakes,
@@ -886,7 +887,6 @@ export async function startServer(options?: ServerRuntimeOptions): Promise<Serve
   // block the server listener — connections are accepted immediately above.
   // An AbortController allows the shutdown handler to cancel pending retries.
   const startupSyncAbort = new AbortController();
-  const readinessAbort = new AbortController();
   startEventLoopLagMonitor({ signal: readinessAbort.signal });
   // The two sync levels (#3518): the warm-up gate takes the readiness level
   // (probe + collection ensure) while the post-ready retry loop owns the
