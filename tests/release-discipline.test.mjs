@@ -16,10 +16,12 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
+import { fixtureGitEnv } from "./helpers/fixture-git.mjs";
 import {
   parseRegistry,
   parseStabilityDeclarations,
   extractDefaultOffGates,
+  extractDefaultOffGatesFromSurface,
 } from "../scripts/check-release-discipline.mjs";
 
 const REPO_ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -51,7 +53,7 @@ const BASE_REGISTRY = {
 };
 
 function git(cwd, args) {
-  return execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+  return execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], env: fixtureGitEnv() });
 }
 
 async function writeFileIn(root, relativePath, contents) {
@@ -71,6 +73,7 @@ async function fixture(head) {
   git(root, ["config", "user.name", "Release Discipline Test"]);
   git(root, ["config", "commit.gpgsign", "false"]);
 
+  await writeFileIn(root, "package.json", `${JSON.stringify({ name: "remnic-workspace", private: true, version: "1.2.3" }, null, 2)}\n`);
   await writeFileIn(root, "packages/remnic-core/package.json", `${JSON.stringify({ name: "@remnic/core", version: "1.2.3" }, null, 2)}\n`);
   await writeFileIn(root, CONFIG_PATH, BASE_CONFIG);
   await writeFileIn(root, REGISTRY_PATH, `${JSON.stringify(BASE_REGISTRY, null, 2)}\n`);
@@ -143,6 +146,50 @@ test("a malformed Stability value fails instead of being normalized", async () =
     (result) => {
       assert.equal(result.status, 1, result.stderr);
       assert.match(result.stderr, /invalid stability declaration/);
+    },
+  );
+});
+
+test("a changeset naming a package outside the workspace fails", async () => {
+  await withFixture(
+    async ({ write }) => {
+      await write("packages/remnic-core/src/recall.ts", "export const recall = 1;\n");
+      await write(
+        ".changeset/bad-name.md",
+        `---\n"remnic-core": patch\n---\n\nTighten recall ordering.\n\nStability: stable\n`,
+      );
+    },
+    (result) => {
+      assert.equal(result.status, 1, result.stderr);
+      assert.match(result.stderr, /names no workspace package|not a workspace package/);
+      assert.match(result.stderr, /remnic-core/);
+    },
+  );
+});
+
+test("a changeset naming the root workspace package passes", async () => {
+  await withFixture(
+    async ({ write }) => {
+      await write("scripts/some-tool.sh", "#!/bin/sh\nexit 0\n");
+      await write(
+        ".changeset/tooling.md",
+        `---\n"remnic-workspace": patch\n---\n\nFix a CI-only defect.\n`,
+      );
+    },
+    (result) => {
+      assert.equal(result.status, 0, result.stderr);
+    },
+  );
+});
+
+test("a changeset naming the workspace package passes the name rule", async () => {
+  await withFixture(
+    async ({ write }) => {
+      await write("packages/remnic-core/src/recall.ts", "export const recall = 1;\n");
+      await write(".changeset/recall.md", changeset("Tighten recall ordering.\n\nStability: stable"));
+    },
+    (result) => {
+      assert.equal(result.status, 0, result.stderr);
     },
   );
 });
@@ -406,4 +453,35 @@ test("the shipped registry parses and covers every default-off gate in config.ts
   const gates = extractDefaultOffGates(await readFile(path.join(REPO_ROOT, CONFIG_PATH), "utf8"));
   const unregistered = gates.filter((flag) => !registry.has(flag));
   assert.deepEqual(unregistered, [], `unregistered default-off gates: ${unregistered.join(", ")}`);
+});
+
+test("extractDefaultOffGatesFromSurface detects wrapped gates in delegated parsers", () => {
+  const gates = extractDefaultOffGatesFromSurface({
+    primary: `export function parseConfig(raw: unknown) {
+  const cfg = (raw ?? {}) as Record<string, unknown>;
+  return {
+    inlineGate: coerceBool(cfg.inlineGate) === true,
+  };
+}
+`,
+    delegated: [
+      `export function parseWrapped(cfg: WrappedRaw) {
+  return {
+    wrappedGate:
+      coerceBool(cfg.wrappedGate, "wrappedGate") === true,
+  };
+}
+`,
+    ],
+  });
+  assert.deepEqual(gates, ["inlineGate", "wrappedGate"]);
+});
+
+test("the shipped registry registers gates parsed by delegated sibling parsers", async () => {
+  const { readFile } = await import("node:fs/promises");
+  const registry = parseRegistry(await readFile(path.join(REPO_ROOT, REGISTRY_PATH), "utf8"));
+  // extractionOversizeSkipEnabled is parsed by config-extraction-demand.ts,
+  // a delegated parser — the registry must cover it even though it is not in
+  // config.ts itself.
+  assert.ok(registry.has("extractionOversizeSkipEnabled"), "extractionOversizeSkipEnabled must be registered");
 });

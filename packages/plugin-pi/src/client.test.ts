@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import http from "node:http";
+import type { AddressInfo } from "node:net";
 import test from "node:test";
 
 import {
@@ -852,4 +854,74 @@ test("RemnicClient omits x-engram-principal when config.principal is unset", asy
   const client = new RemnicClient(baseConfig());
   await client.live({ timeoutMs: 1000 });
   assert.deepEqual(seen, [{ principal: undefined }]);
+});
+
+test("RemnicClient.setCodingContext posts the resolved context to /engram/v1/coding-context", async (t) => {
+  const originalFetch = globalThis.fetch;
+  const seen: Array<{ url: string; method: string | undefined; body: unknown }> = [];
+  globalThis.fetch = async (input, init) => {
+    seen.push({ url: String(input), method: init?.method, body: init?.body ? JSON.parse(String(init.body)) : undefined });
+    return new Response(JSON.stringify({ ok: true }), { status: 200 });
+  };
+  t.after(() => {
+    globalThis.fetch = originalFetch;
+  });
+
+  const client = new RemnicClient(baseConfig());
+  const codingContext = { projectId: "origin:aaaa0001", branch: "main", rootPath: "/repo/a", defaultBranch: "main" };
+  await client.setCodingContext("sess-1", codingContext, { timeoutMs: 1000 });
+  assert.deepEqual(seen, [{
+    url: "http://127.0.0.1:4318/engram/v1/coding-context",
+    method: "POST",
+    body: { sessionKey: "sess-1", codingContext },
+  }]);
+});
+
+test("RemnicClient.setCodingContext posts null to clear the attached context", async (t) => {
+  const originalFetch = globalThis.fetch;
+  const seen: Array<{ body: unknown }> = [];
+  globalThis.fetch = async (_input, init) => {
+    seen.push({ body: init?.body ? JSON.parse(String(init.body)) : undefined });
+    return new Response(JSON.stringify({ ok: true }), { status: 200 });
+  };
+  t.after(() => {
+    globalThis.fetch = originalFetch;
+  });
+
+  const client = new RemnicClient(baseConfig());
+  await client.setCodingContext("sess-1", null, { timeoutMs: 1000 });
+  assert.deepEqual(seen, [{ body: { sessionKey: "sess-1", codingContext: null } }]);
+});
+
+test("RemnicClient fails closed on daemon redirects instead of forwarding the bearer token", async () => {
+  let forwarded = 0;
+  const target = http.createServer((_req, res) => {
+    forwarded += 1;
+    res.writeHead(200);
+    res.end("{}");
+  });
+  const targetListening = Promise.withResolvers<void>();
+  target.listen(0, "127.0.0.1", () => targetListening.resolve());
+  await targetListening.promise;
+  // SAFETY: both servers listen on 127.0.0.1 TCP sockets, so address() is an
+  // AddressInfo, never a string or null, once the listening callback fired.
+  const targetPort = (target.address() as AddressInfo).port;
+  const server = http.createServer((_req, res) => {
+    res.writeHead(302, { Location: `http://127.0.0.1:${targetPort}/moved` });
+    res.end();
+  });
+  const serverListening = Promise.withResolvers<void>();
+  server.listen(0, "127.0.0.1", () => serverListening.resolve());
+  await serverListening.promise;
+  // SAFETY: same as above — a bound TCP listener reports an AddressInfo.
+  const port = (server.address() as AddressInfo).port;
+  const client = new RemnicClient({ ...baseConfig(), remnicDaemonUrl: `http://127.0.0.1:${port}` });
+  try {
+    // undici surfaces the refused redirect as TypeError("fetch failed").
+    await assert.rejects(() => client.health({ timeoutMs: 5000 }), /fetch failed/);
+    assert.equal(forwarded, 0, "redirect target must never receive the request");
+  } finally {
+    server.close();
+    target.close();
+  }
 });

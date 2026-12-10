@@ -26,7 +26,13 @@
  *                               `foldedRecords`, and only then deletes the
  *                               inbox, so a kill between the two replays
  *                               nothing. A torn last line is skipped: its
- *                               owner never saw the append succeed.
+ *                               owner never saw the append succeed. A hand-in
+ *                               whose inbox grew past `INBOX_COMPACTION_BYTES`
+ *                               folds it first (same fold, under the lock the
+ *                               hand-in already holds), so the inbox stays
+ *                               bounded and reads stay streamed line by line
+ *                               — never one string (a 749 MB inbox is past
+ *                               V8's string limit and unreadable whole).
  *   s-<sha256(key)>.json.count  cached { pending, drained, oldestTurnAt? }
  *                               turn counts of the body (oldestTurnAt added by
  *                               #3442; absent in older sidecars), valid while
@@ -63,8 +69,10 @@ import path from "node:path";
 
 import { bufferSessionFileName, type BufferFileIo } from "./buffer-session-files.js";
 import { HandInMemo } from "./buffer-drain-handin-memo.js";
+import { INBOX_LISTING_PARSE_LIMIT, INBOX_SUFFIX, INBOX_UNREADABLE_BYTES, readInboxRecords, type InboxRecord } from "./buffer-drain-inbox.js";
+import { CLAIM_BODY_WRITE_BOUND_BYTES, DRAIN_BODY_WRITE_BOUND_BYTES, boundedClaimBody, compactPastBound, computeDrainProgress, foldRecords, remainderOutsideInbox, serializeClaimBody, sweepDrainedRecords } from "./buffer-drain-body.js";
 import { readDrainClaimTotals, type DrainClaimTotals } from "./drain-claim-totals.js";
-import { bufferTurnIdentityKey, subtractBufferTurns, type DrainedTurnSets } from "../buffer-turn-helpers.js";
+import { bufferTurnDigest, subtractBufferTurns, type DrainedTurnSets, type DrainTombstone } from "../buffer-turn-helpers.js";
 import { log } from "../logger.js";
 import { isErrnoCode } from "../utils/errno.js";
 import { withHeldFileLock } from "../utils/serialize-mutations.js";
@@ -94,14 +102,16 @@ export interface DrainClaimFile {
   entry: BufferEntryState;
   claimedAt: string;
   /**
-   * Turns the drain already extracted. Non-empty means the session was
-   * drained and the claim is a TOMBSTONE: a live buffer owner subtracts
-   * these from its (possibly stale) copy instead of writing them back, so
-   * drained turns can never be resurrected.
+   * Turns the drain already extracted, as identity-digest markers. Non-empty
+   * means the session was drained and the claim is a TOMBSTONE: a live
+   * buffer owner subtracts these from its (possibly stale) copy instead of
+   * writing them back, so drained turns can never be resurrected. Markers
+   * (digest + count) keep tombstone history far below the readable body
+   * bound even for claims with hundreds of MB of turns.
    */
-  drained?: BufferTurn[];
+  drained?: DrainTombstone[];
   /** Same tombstone for turns the drain extracted from `retainedTurns`. */
-  drainedRetained?: BufferTurn[];
+  drainedRetained?: DrainTombstone[];
   /**
    * Pending turns whose only copy sits in the other list than the one they
    * were claimed into (active to retained or back). When such a turn is
@@ -115,12 +125,6 @@ export interface DrainClaimFile {
    * records that are already in the body; readers skip exactly these ids.
    */
   foldedRecords?: string[];
-}
-
-/** One hand-in appended to the claim's inbox by a live buffer owner. */
-interface InboxRecord {
-  id: string;
-  entry: BufferEntryState;
 }
 
 /** A claim's turn counts, cached beside the body so listings never parse it. */
@@ -157,109 +161,6 @@ const CLAIM_LOCK_MAX_WAIT_MS = 120_000;
 
 function emptyEntry(): BufferEntryState {
   return { turns: [], lastExtractionAt: null, extractionCount: 0 };
-}
-
-function turnCounts(turns: readonly BufferTurn[]): Map<string, number> {
-  const counts = new Map<string, number>();
-  for (const turn of turns) {
-    const key = bufferTurnIdentityKey(turn);
-    counts.set(key, (counts.get(key) ?? 0) + 1);
-  }
-  return counts;
-}
-
-/**
- * Append the incoming occurrences the claim does not hold yet. `counts` is the
- * claim's per-identity occurrence count at the START of this merge (it is
- * updated after, not during, so two equal incoming turns can both land) and
- * stays in step across successive merges, so folding N records costs one pass
- * over the claim instead of N.
- */
-function appendNewOccurrences(target: BufferTurn[], counts: Map<string, number>, incoming: readonly BufferTurn[]): void {
-  const incomingCounts = new Map<string, number>();
-  const added: string[] = [];
-  for (const turn of incoming) {
-    const key = bufferTurnIdentityKey(turn);
-    const count = (incomingCounts.get(key) ?? 0) + 1;
-    incomingCounts.set(key, count);
-    if (count > (counts.get(key) ?? 0)) {
-      target.push(turn);
-      added.push(key);
-    }
-  }
-  for (const key of added) counts.set(key, (counts.get(key) ?? 0) + 1);
-}
-
-function preserveSourceOccurrences(
-  target: BufferTurn[],
-  source: readonly BufferTurn[],
-  identity: string,
-): void {
-  const targetCount = turnCounts(target).get(identity) ?? 0;
-  let sourceCount = 0;
-  for (const turn of source) {
-    if (bufferTurnIdentityKey(turn) !== identity) continue;
-    sourceCount += 1;
-    if (sourceCount > targetCount) target.push(turn);
-  }
-}
-
-function appendUnmatched(
-  snapshot: readonly BufferTurn[],
-  matchedCounts: ReadonlyMap<string, number>,
-  unmatched: BufferTurn[],
-): void {
-  const remaining = new Map(matchedCounts);
-  for (const turn of snapshot) {
-    const key = bufferTurnIdentityKey(turn);
-    const matched = remaining.get(key) ?? 0;
-    if (matched > 0) remaining.set(key, matched - 1);
-    else unmatched.push(turn);
-  }
-}
-
-function removeOneByIdentity(turns: BufferTurn[], identity: string): boolean {
-  const index = turns.findIndex((turn) => bufferTurnIdentityKey(turn) === identity);
-  if (index < 0) return false;
-  turns.splice(index, 1);
-  return true;
-}
-
-function takeByIdentity(source: readonly BufferTurn[], identity: string, count: number): BufferTurn[] {
-  return source.filter((turn) => bufferTurnIdentityKey(turn) === identity).slice(0, count);
-}
-
-/**
- * The claim a reader sees: the body with every not-yet-compacted inbox record
- * merged in order. A record whose id the body already lists (`foldedRecords`)
- * was consumed by a compaction whose inbox delete never ran, so it is skipped
- * exactly. The claim's own lists already exclude what was extracted; each
- * tombstone applies only to the incoming copy in the list the turn was
- * extracted from.
- */
-function foldRecords(claim: DrainClaimFile, records: readonly InboxRecord[]): DrainClaimFile {
-  const consumed = new Set(claim.foldedRecords);
-  const fresh = records.filter((record) => !consumed.has(record.id));
-  if (fresh.length === 0) return claim;
-  const turns = [...claim.entry.turns];
-  const retainedTurns = [...(claim.entry.retainedTurns ?? [])];
-  const activeCounts = turnCounts(turns);
-  const retainedCounts = turnCounts(retainedTurns);
-  const entry = emptyEntry();
-  entry.lastExtractionAt = claim.entry.lastExtractionAt;
-  entry.extractionCount = claim.entry.extractionCount;
-  for (const { entry: incoming } of fresh) {
-    appendNewOccurrences(turns, activeCounts, subtractBufferTurns(incoming.turns, claim.drained ?? []));
-    appendNewOccurrences(retainedTurns, retainedCounts, subtractBufferTurns(incoming.retainedTurns ?? [], claim.drainedRetained ?? []));
-    const stamps = [entry.lastExtractionAt, incoming.lastExtractionAt].filter(
-      (value): value is string => value !== null && value !== undefined,
-    );
-    entry.lastExtractionAt = stamps.sort().at(-1) ?? null;
-    entry.extractionCount = Math.max(entry.extractionCount, incoming.extractionCount);
-  }
-  entry.turns = turns;
-  if (retainedTurns.length > 0) entry.retainedTurns = retainedTurns;
-  return { ...claim, entry };
 }
 
 /**
@@ -335,12 +236,13 @@ function parseBody(raw: string): DrainClaimFile | null {
     claimedAt: body.claimedAt ?? new Date().toISOString(),
   };
   if (Array.isArray(body.drained)) {
-    // SAFETY: same boundary as the turns above (this module writes the file).
-    claim.drained = body.drained as BufferTurn[];
+    // SAFETY: same boundary as the turns above (this module writes the file);
+    // builds before tombstone markers stored full turns here.
+    claim.drained = normalizeTombstones(body.drained as (DrainTombstone | BufferTurn)[]);
   }
   if (Array.isArray(body.drainedRetained)) {
     // SAFETY: same boundary as the turns above (this module writes the file).
-    claim.drainedRetained = body.drainedRetained as BufferTurn[];
+    claim.drainedRetained = normalizeTombstones(body.drainedRetained as (DrainTombstone | BufferTurn)[]);
   }
   if (Array.isArray(body.movedTurns)) {
     // SAFETY: same boundary as the turns above (this module writes the file).
@@ -350,44 +252,9 @@ function parseBody(raw: string): DrainClaimFile | null {
   return claim;
 }
 
-const inboxRecordSchema = z.object({
-  id: z.string().min(1),
-  turns: z.array(z.unknown()),
-  retainedTurns: z.array(z.unknown()).optional(),
-  lastExtractionAt: z.string().nullable().optional(),
-  extractionCount: z.number().optional(),
-});
-
-/**
- * Parse an inbox file: one JSON record per line. A record that does not parse
- * (a torn tail from a kill mid-append) is skipped: its owner never saw the
- * append succeed and keeps the save pending. Records are newline-PREFIXED, so
- * a torn tail can never fuse with the next record.
- */
-function parseInbox(raw: string): InboxRecord[] {
-  const records: InboxRecord[] = [];
-  for (const line of raw.split("\n")) {
-    if (line.length === 0) continue;
-    let record: z.infer<typeof inboxRecordSchema>;
-    try {
-      record = inboxRecordSchema.parse(JSON.parse(line));
-    } catch {
-      continue;
-    }
-    // SAFETY: the inbox is written only by mergeIntoClaim from a BufferEntryState, same boundary as claim bodies.
-    const turns = record.turns as BufferTurn[];
-    const entry: BufferEntryState = {
-      turns,
-      lastExtractionAt: record.lastExtractionAt ?? null,
-      extractionCount: Number.isFinite(record.extractionCount) ? Number(record.extractionCount) : 0,
-    };
-    if (record.retainedTurns) {
-      // SAFETY: same boundary as the turns above.
-      entry.retainedTurns = record.retainedTurns as BufferTurn[];
-    }
-    records.push({ id: record.id, entry });
-  }
-  return records;
+/** Turn-shaped tombstones from builds before digest markers become one marker each. */
+function normalizeTombstones(entries: readonly (DrainTombstone | BufferTurn)[]): DrainTombstone[] {
+  return entries.map((entry) => ("role" in entry ? { g: bufferTurnDigest(entry), n: 1 } : entry));
 }
 
 function pendingTurns(entry: BufferEntryState): number {
@@ -446,15 +313,17 @@ function leaseBelongsToProcess(lease: DrainLease | null, ownerId: string): boole
 }
 
 
-/** Hand-in log beside a claim body; `.jsonl`, so claim-directory scans (`.json`) never mistake it for a claim. */
-const INBOX_SUFFIX = ".inbox.jsonl";
 /** Cached turn counts beside a claim body (see `ClaimSummary`). */
 const COUNT_SUFFIX = ".count";
-/** Above this, a listing does not parse an inbox while the body still has pending turns (COS-666i). */
-const INBOX_LISTING_PARSE_LIMIT = 1_048_576;
-/** Node cannot build a string longer than this; an inbox this big can never be read. */
-// shortcut: counts bytes, so a multi-byte-heavy inbox just over this is skipped though readable; fold it by hand then.
-const INBOX_UNREADABLE_BYTES = 0x1fffffe8;
+/**
+ * A hand-in compacts (folds) the inbox into the claim body once it grows past
+ * this, so no inbox can approach V8's string limit again: the fold runs under
+ * the claim lock we already hold, the body rewrite is the same one the
+ * drainer's progress write does, and the next hand-in is a delta again (the
+ * memo is re-stamped). Bounded above by one whole-entry record per daemon
+ * restart plus this; the drainer's fold stays proportional to the bound.
+ */
+const INBOX_COMPACTION_BYTES = 8 * 1_048_576;
 
 /** Claim bodies `listPage` may read per requested entry: bounds one scan's
  *  I/O even when the directory is mostly empty tombstones. */
@@ -467,26 +336,71 @@ export class BufferDrainClaims {
   constructor(
     private readonly stateDir: string,
     private readonly io: BufferFileIo,
-  ) {}
+    deps: {
+      /** Scan seam for tests; production keeps `readDrainClaimTotals`. */
+      readTotals?: (dir: string, opts: { maxClaims?: number }) => Promise<DrainClaimTotals>;
+      /** Inbox size that triggers a hand-in compaction; production keeps `INBOX_COMPACTION_BYTES`. */
+      compactionBytes?: number;
+      /** Largest claim body any writer may create; production keeps `CLAIM_BODY_WRITE_BOUND_BYTES`. */
+      bodyBoundBytes?: number;
+      /** Bound for DRAINER writes (writeEntry/ack/foldAllInboxes); production keeps `DRAIN_BODY_WRITE_BOUND_BYTES`. */
+      drainBoundBytes?: number;
+    } = {},
+  ) {
+    this.readTotals = deps.readTotals ?? readDrainClaimTotals;
+    this.compactionBytes = deps.compactionBytes ?? INBOX_COMPACTION_BYTES;
+    this.bodyBoundBytes = deps.bodyBoundBytes ?? CLAIM_BODY_WRITE_BOUND_BYTES;
+    this.drainBoundBytes = deps.drainBoundBytes ?? DRAIN_BODY_WRITE_BOUND_BYTES;
+  }
 
   private readonly handIns = new HandInMemo();
+
+  /** Inbox size that triggers a hand-in compaction (see `INBOX_COMPACTION_BYTES`). */
+  private readonly compactionBytes: number;
+
+  /** Largest claim body any writer may create (see `CLAIM_BODY_WRITE_BOUND_BYTES`). */
+  private readonly bodyBoundBytes: number;
+
+  /** Bound for drainer writes (see `DRAIN_BODY_WRITE_BOUND_BYTES`). */
+  private readonly drainBoundBytes: number;
 
   /** Last `claimTotals` scan; the /health path polls per request (#3442). */
   private totalsCache: { atMs: number; totals: DrainClaimTotals } | null = null;
 
+  /** The one in-flight `claimTotals` rescan; concurrent callers share it. */
+  private totalsScan: Promise<DrainClaimTotals> | null = null;
+
+  private readonly readTotals: (dir: string, opts: { maxClaims?: number }) => Promise<DrainClaimTotals>;
+
   /**
    * Claimed-backlog totals for liveness surfaces (#3442): sidecars only, no
    * claim-body parse, bounded scan, cached for `ttlMs` (default 30s) so a
-   * health poll per request cannot turn into a directory storm. `ttlMs: 0`
-   * forces a rescan; `nowMs`/`maxClaims` are test/bounds seams.
+   * health poll per request cannot turn into a directory storm. Single-flight:
+   * while one rescan runs, further stale polls serve the last completed totals
+   * (or attach to the scan when nothing completed yet) instead of stacking
+   * scans. The cache timestamp is taken after the scan, so a rescan slower
+   * than the TTL still returns a fresh window. `ttlMs: 0` waits for the
+   * in-flight rescan instead of serving stale; `nowMs`/`maxClaims` are
+   * test/bounds seams.
    */
   async claimTotals(opts: { ttlMs?: number; maxClaims?: number; nowMs?: number } = {}): Promise<DrainClaimTotals> {
     const nowMs = opts.nowMs ?? Date.now();
+    const ttlMs = opts.ttlMs ?? CLAIM_TOTALS_TTL_MS;
     const cached = this.totalsCache;
-    if (cached !== null && nowMs - cached.atMs < (opts.ttlMs ?? CLAIM_TOTALS_TTL_MS)) return cached.totals;
-    const totals = await readDrainClaimTotals(this.dir, { maxClaims: opts.maxClaims });
-    this.totalsCache = { atMs: nowMs, totals };
-    return totals;
+    if (cached !== null && nowMs - cached.atMs < ttlMs) return cached.totals;
+    if (this.totalsScan !== null) {
+      if (cached !== null && ttlMs > 0) return cached.totals;
+      return this.totalsScan;
+    }
+    const scan = this.readTotals(this.dir, { maxClaims: opts.maxClaims });
+    this.totalsScan = scan;
+    try {
+      const totals = await scan;
+      this.totalsCache = { atMs: opts.nowMs ?? Date.now(), totals };
+      return totals;
+    } finally {
+      this.totalsScan = null;
+    }
   }
 
   private get dir(): string {
@@ -529,14 +443,14 @@ export class BufferDrainClaims {
   }
 
   /**
-   * Every inbox record, oldest first. Only "no inbox" reads as empty: any
-   * other failure (a locked or undecryptable store) propagates, because a
-   * compaction that mistook an unreadable inbox for an empty one would delete
-   * the handed-in turns.
+   * Every inbox record, oldest first, streamed line by line (never one
+   * string). Only "no inbox" reads as empty: any other failure (a locked or
+   * undecryptable store) propagates, because a compaction that mistook an
+   * unreadable inbox for an empty one would delete the handed-in turns.
    */
   private async readInbox(key: string): Promise<InboxRecord[]> {
     try {
-      return parseInbox(await this.io.read(this.inboxFor(key)));
+      return await readInboxRecords(this.io, this.inboxFor(key));
     } catch (err) {
       if (isErrnoCode(err, "ENOENT")) return [];
       throw err;
@@ -568,13 +482,27 @@ export class BufferDrainClaims {
    * skips them), then the summary, then the inbox delete. Callers hold the
    * claim lock, so no append can land between the read and the delete.
    */
-  private async writeClaimBody(key: string, claim: DrainClaimFile, consumed: readonly string[] = []): Promise<void> {
+  private async writeClaimBody(
+    key: string,
+    claim: DrainClaimFile,
+    consumed: readonly string[] = [],
+    opts?: { keepInbox?: boolean; boundBytes?: number },
+  ): Promise<void> {
     await mkdir(this.dir, { recursive: true });
     const bodyPath = this.fileFor(key);
-    const foldedRecords = consumed.length > 0 ? [...consumed] : undefined;
-    await this.io.write(bodyPath, JSON.stringify({ ...claim, key, foldedRecords }));
+    const foldedRecords = consumed.length > 0 && opts?.keepInbox !== true ? [...consumed] : undefined;
+    const boundBytes = opts?.boundBytes ?? this.bodyBoundBytes;
+    // Chunks, never one string: a folded body past V8's string limit must be
+    // writable (and `boundedClaimBody` refuses past the bound, so a body a
+    // `parseBody` reader could not re-read is never created).
+    const chunks = () => boundedClaimBody(serializeClaimBody(claim, foldedRecords), boundBytes, key);
+    if (this.io.writeChunks) await this.io.writeChunks(bodyPath, chunks());
+    else await this.io.write(bodyPath, Array.from(chunks()).join(""));
     await stat(bodyPath).then((identity) => this.writeSummary(bodyPath, claim, identity), () => {});
-    await unlink(this.inboxFor(key)).catch(() => {});
+    // An oversized progress write keeps its inbox (its records are still the
+    // claim's pending content, replayed with tombstones subtracted); only a
+    // fold that CONSUMED the records deletes them.
+    if (opts?.keepInbox !== true) await unlink(this.inboxFor(key)).catch(() => {});
   }
 
   /**
@@ -640,6 +568,22 @@ export class BufferDrainClaims {
   private async writeLease(key: string, lease: DrainLease): Promise<void> {
     await mkdir(this.dir, { recursive: true });
     await this.io.write(this.leaseFileFor(key), JSON.stringify(lease));
+  }
+
+  /** File byte size (0 when absent, -1 when unreadable). */
+  private async bytesOf(filePath: string): Promise<number> {
+    try {
+      return (await stat(filePath)).size;
+    } catch (err) {
+      return isErrnoCode(err, "ENOENT") ? 0 : -1;
+    }
+  }
+
+  /** Would folding this claim's inbox into its body pass `boundBytes` (the readable body bound)? */
+  private async oversizedClaim(key: string, boundBytes: number): Promise<boolean> {
+    const bodyBytes = Math.max(await this.bytesOf(this.fileFor(key)), 0);
+    const inboxBytes = Math.max(await this.bytesOf(this.inboxFor(key)), 0);
+    return bodyBytes + inboxBytes > boundBytes;
   }
 
   /**
@@ -777,6 +721,31 @@ export class BufferDrainClaims {
       // The claim vanished (acked between the isClaimed check and now):
       // nothing to hand over; the drain already owns everything.
       if (!this.isClaimed(key)) return;
+      // An inbox past the bound folds into the body here, inside the claim
+      // lock we already hold — but a fold that will not fit under the
+      // readable body bound (P0 2026-12-08: a 755 MB inbox folded into a
+      // body past V8's string limit failed every save forever) or any other
+      // compaction failure NEVER fails the hand-in: the inbox keeps the
+      // turns either way.
+      const stampBefore = await this.handInStamp(key);
+      try {
+        await compactPastBound({
+          key,
+          inboxPath: this.inboxFor(key),
+          bodyPath: this.fileFor(key),
+          bodyBoundBytes: this.bodyBoundBytes,
+          compactionBytes: this.compactionBytes,
+          stampBefore,
+          readFolded: () => this.readFolded(key),
+          writeClaimBody: (claim, consumed) => this.writeClaimBody(key, claim, consumed),
+          restamp: (from, to) => this.handIns.restamp(key, from, to),
+          readStamp: () => this.handInStamp(key),
+          statSize: (filePath) => this.bytesOf(filePath),
+        });
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        log.warn(`buffer drain: inbox compaction failed for ${key} (the hand-in proceeds): ${message}`);
+      }
       // Leading newline: a torn tail from a kill mid-append ends at this
       // record's newline instead of fusing into it.
       const plan = this.handIns.plan(key, await this.handInStamp(key), incoming);
@@ -807,93 +776,69 @@ export class BufferDrainClaims {
       if (!leaseBelongsToProcess(lease, ownerId)) {
         throw new Error(`buffer drain claim for ${key} is no longer owned by ${ownerId}; progress write skipped`);
       }
-      const folded = await this.readFolded(key);
-      if (!folded) return;
-      const { claim, consumed } = folded;
+      // An oversized claim (body + inbox past the DRAIN bound) cannot fold its
+      // inbox into a progress write — the fold would not fit and the write
+      // would be refused. Record progress against the BODY ONLY (drainer
+      // remainder + tombstone markers) and KEEP the inbox: its records replay on every later fold
+      // with the extracted occurrences subtracted (`foldRecords` drops drained
+      // turns), so nothing is lost or resurrected and the drainer still makes
+      // progress on the giants. Between the observe bound and the drain bound
+      // the claim folds and drains NORMALLY, just with a bigger body.
+      const oversized = await this.oversizedClaim(key, this.drainBoundBytes);
+      const folded = oversized ? null : await this.readFolded(key);
+      if (!folded && !oversized) return;
+      const claim = folded?.claim ?? await this.readClaimBody(key);
+      if (!claim) return;
+      const consumed = folded?.consumed ?? [];
       const seenTurns = seen?.turns ?? claim.entry.turns;
       const seenRetained = seen?.retainedTurns ?? claim.entry.retainedTurns ?? [];
-      const entryRetained = entry.retainedTurns ?? [];
-      const seenActiveCounts = turnCounts(seenTurns);
-      const seenRetainedCounts = turnCounts(seenRetained);
-      const activeOutputCounts = turnCounts(entry.turns);
-      const retainedOutputCounts = turnCounts(entryRetained);
-      const matchedActiveCounts = new Map<string, number>();
-      const matchedRetainedCounts = new Map<string, number>();
-      const ambiguousIdentities = new Set<string>();
-      const identityKeys = new Set([
-        ...seenActiveCounts.keys(),
-        ...seenRetainedCounts.keys(),
-      ]);
-      const crossedCounts = new Map<string, number>();
-      for (const identity of identityKeys) {
-        const seenActive = seenActiveCounts.get(identity) ?? 0;
-        const seenRetainedCount = seenRetainedCounts.get(identity) ?? 0;
-        const activeOutput = activeOutputCounts.get(identity) ?? 0;
-        const retainedOutput = retainedOutputCounts.get(identity) ?? 0;
-        if (seenActive > 0 && seenRetainedCount > 0 && activeOutput + retainedOutput > 0) {
-          // Equal identities across source lists cannot reveal which original
-          // occurrence survived a cross-list move. Keep both source lists
-          // pending until a later progress write removes every copy.
-          matchedActiveCounts.set(identity, seenActive);
-          matchedRetainedCounts.set(identity, seenRetainedCount);
-          ambiguousIdentities.add(identity);
-          continue;
-        }
-        const matchedActive = Math.min(seenActive, activeOutput);
-        const matchedRetained = Math.min(seenRetainedCount, retainedOutput);
-        const activeMovedToRetained = Math.min(
-          seenActive - matchedActive,
-          retainedOutput - matchedRetained,
-        );
-        const retainedMovedToActive = Math.min(
-          seenRetainedCount - matchedRetained,
-          activeOutput - matchedActive,
-        );
-        matchedActiveCounts.set(identity, matchedActive + activeMovedToRetained);
-        matchedRetainedCounts.set(identity, matchedRetained + retainedMovedToActive);
-        const crossed = activeMovedToRetained + retainedMovedToActive;
-        if (crossed > 0) crossedCounts.set(identity, crossed);
-      }
-      // A pending copy that crossed lists stays tombstoned in its ORIGINAL
-      // list too once it is extracted. A copy that crosses back is home again.
-      const moved = [...(claim.movedTurns ?? [])];
-      for (const [identity, crossed] of crossedCounts) {
-        let returned = 0;
-        while (returned < crossed && removeOneByIdentity(moved, identity)) returned += 1;
-        moved.push(...takeByIdentity([...seenTurns, ...seenRetained], identity, crossed - returned));
-      }
-      const extractedActive: BufferTurn[] = [];
-      appendUnmatched(seenTurns, matchedActiveCounts, extractedActive);
-      const extractedRetained: BufferTurn[] = [];
-      appendUnmatched(seenRetained, matchedRetainedCounts, extractedRetained);
-      const drained = [...(claim.drained ?? []), ...extractedActive];
-      const drainedRetained = [...(claim.drainedRetained ?? []), ...extractedRetained];
-      for (const turn of extractedActive) {
-        if (removeOneByIdentity(moved, bufferTurnIdentityKey(turn))) drainedRetained.push(turn);
-      }
-      for (const turn of extractedRetained) {
-        if (removeOneByIdentity(moved, bufferTurnIdentityKey(turn))) drained.push(turn);
-      }
-      // Source occurrences of an ambiguous identity are restored BEFORE late
-      // arrivals are appended, so a late equal turn cannot stand in for them.
-      const keptTurns = [...entry.turns];
-      const keptRetained = [...entryRetained];
-      for (const identity of ambiguousIdentities) {
-        preserveSourceOccurrences(keptTurns, seenTurns, identity);
-        preserveSourceOccurrences(keptRetained, seenRetained, identity);
-      }
-      const late = subtractBufferTurns(claim.entry.turns, seenTurns);
-      const lateRetained = subtractBufferTurns(claim.entry.retainedTurns ?? [], seenRetained);
-      const next: BufferEntryState = { ...entry, turns: [...keptTurns, ...late] };
-      const nextRetained = [...keptRetained, ...lateRetained];
-      if (nextRetained.length > 0) next.retainedTurns = nextRetained;
-      await this.writeClaimBody(key, {
+      const progress = computeDrainProgress({
+        seenTurns,
+        seenRetained,
+        entry,
+        drained: claim.drained ?? [],
+        drainedRetained: claim.drainedRetained ?? [],
+        movedTurns: claim.movedTurns,
+        // Late turns exist in BOTH paths: the folded view carries them in the
+        // folded claim, and a body that has already compacted hand-ins carries
+        // them in claim.entry — dropping them here would lose those turns.
+        lateTurns: subtractBufferTurns(claim.entry.turns, seenTurns),
+        lateRetained: subtractBufferTurns(claim.entry.retainedTurns ?? [], seenRetained),
+      });
+      const nextClaim: DrainClaimFile = {
         ...claim,
-        entry: next,
-        drained,
-        drainedRetained,
-        movedTurns: moved.length > 0 ? moved : undefined,
-      }, consumed);
+        entry: progress.next,
+        drained: progress.drained,
+        drainedRetained: progress.drainedRetained,
+        movedTurns: progress.moved.length > 0 ? progress.moved : undefined,
+      };
+      if (oversized) {
+        // Body first, then sweep: once the body with the new tombstones and
+        // moved turns is durable, every swept record is covered by it. A kill
+        // between the two leaves records that replay with their extracted and
+        // moved occurrences suppressed, never a turn with no durable copy.
+        // Inbox-resident remainder stays in the kept inbox (it replays on every
+        // fold), so only the remainder outside it is copied into the bounded body.
+        const bodyEntry = remainderOutsideInbox(nextClaim, await this.readInbox(key));
+        await this.writeClaimBody(key, { ...nextClaim, entry: bodyEntry }, [], { keepInbox: true, boundBytes: this.drainBoundBytes });
+        // The progress is committed once the body lands: a failed sweep must not
+        // reject it, or the caller's retry would record the same extraction twice.
+        // The records stay and replay with their occurrences suppressed.
+        try {
+          await sweepDrainedRecords({
+            key,
+            io: this.io,
+            inboxPath: this.inboxFor(key),
+            drained: nextClaim.drained ?? [],
+            drainedRetained: nextClaim.drainedRetained ?? [],
+            movedTurns: nextClaim.movedTurns,
+          });
+        } catch (err) {
+          log.warn(`buffer drain: inbox sweep for ${key} failed after its progress write; records stay: ${err instanceof Error ? err.message : String(err)}`);
+        }
+        return;
+      }
+      await this.writeClaimBody(key, nextClaim, consumed, { boundBytes: this.drainBoundBytes });
     });
   }
 
@@ -943,8 +888,13 @@ export class BufferDrainClaims {
           return "acked";
         }
         // Compact here too: a claim whose inbox only repeats drained turns
-        // would otherwise keep reading as unfinished forever.
-        if (folded.consumed.length > 0) await this.writeClaimBody(key, folded.claim, folded.consumed);
+        // would otherwise keep reading as unfinished forever. An oversized
+        // claim (past the drain bound) skips the compaction — its fold would
+        // not fit a readable body — and still acks on the folded view: the
+        // kept inbox replays with the drained tombstones subtracted, so the
+        // tombstone state it leaves is exact.
+        const oversized = await this.oversizedClaim(key, this.drainBoundBytes);
+        if (folded.consumed.length > 0 && !oversized) await this.writeClaimBody(key, folded.claim, folded.consumed, { boundBytes: this.drainBoundBytes });
         if (pendingTurns(folded.claim.entry) > 0) return "not_empty";
         // Keep the empty claim as a tombstone until its live owner consumes it.
         await unlink(this.leaseFileFor(key)).catch(() => {});
@@ -1098,40 +1048,46 @@ export class BufferDrainClaims {
 
   /**
    * Rollback helper: fold every claim's inbox into its body and delete the
-   * inboxes, so a build that predates the inbox (it never reads one) sees every
-   * handed-in turn. Run it with the daemon stopped, BEFORE downgrading; the
-   * same fold is what compaction does, so it is safe to run on a live store.
-   * Returns how many inboxes were folded.
+   * inboxes, so a build that predates the inbox (it never reads an inbox) sees
+   * every handed-in turn. Run it with the daemon stopped, BEFORE downgrading;
+   * the same fold is what compaction does, so it is safe to run on a live
+   * store. One bad claim (busy lock, unreadable inbox) never aborts the run:
+   * its name and error are returned in `failed` while the rest still fold.
    */
-  async foldAllInboxes(): Promise<number> {
+  async foldAllInboxes(): Promise<{ folded: number; failed: { inbox: string; error: string }[] }> {
     let names: string[];
     try {
       names = (await readdir(this.dir)).filter((name) => name.endsWith(INBOX_SUFFIX));
     } catch (err) {
-      if (isErrnoCode(err, "ENOENT")) return 0;
+      if (isErrnoCode(err, "ENOENT")) return { folded: 0, failed: [] };
       throw err;
     }
     let folded = 0;
+    const failed: { inbox: string; error: string }[] = [];
     for (const name of names) {
       const claim = await this.readClaimBodyByName(name.slice(0, -INBOX_SUFFIX.length));
       if (!claim) continue;
-      folded += await withHeldFileLock(
-        this.lockFileFor(claim.key),
-        { staleMs: CLAIM_LOCK_STALE_MS, maxWaitMs: CLAIM_LOCK_MAX_WAIT_MS },
-        async (acquired) => {
-          if (!acquired) throw new Error(`buffer drain claim for ${claim.key} is busy; its inbox was not folded`);
-          const current = await this.readFolded(claim.key);
-          if (!current) return 0;
-          if (current.consumed.length === 0) {
-            await unlink(this.inboxFor(claim.key)).catch(() => {});
-            return 0;
-          }
-          await this.writeClaimBody(claim.key, current.claim, current.consumed);
-          return 1;
-        },
-      );
+      try {
+        folded += await withHeldFileLock(
+          this.lockFileFor(claim.key),
+          { staleMs: CLAIM_LOCK_STALE_MS, maxWaitMs: CLAIM_LOCK_MAX_WAIT_MS },
+          async (acquired) => {
+            if (!acquired) throw new Error(`buffer drain claim for ${claim.key} is busy; its inbox was not folded`);
+            const current = await this.readFolded(claim.key);
+            if (!current) return 0;
+            if (current.consumed.length === 0) {
+              await unlink(this.inboxFor(claim.key)).catch(() => {});
+              return 0;
+            }
+            await this.writeClaimBody(claim.key, current.claim, current.consumed, { boundBytes: this.drainBoundBytes });
+            return 1;
+          },
+        );
+      } catch (err) {
+        failed.push({ inbox: name, error: err instanceof Error ? err.message : String(err) });
+      }
     }
-    return folded;
+    return { folded, failed };
   }
 
   private async readClaimBodyByName(name: string): Promise<DrainClaimFile | null> {

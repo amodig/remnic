@@ -432,6 +432,222 @@ test("native memories import once and are tracked across syncs", async () => {
   }
 });
 
+test("a native-memory import failure warns and lets the sync complete", async () => {
+  const memoryDir = mkdtempSync(path.join(tmpdir(), "remnic-pipeline-"));
+  try {
+    const byDate = {
+      "2026-06-11": [
+        makeConversation("c1", "2026-06-11", [
+          { speaker: "user", isWearer: true, text: "A durable fact about the new vendor agreement emerged." },
+          { speaker: "Speaker 2", text: "The vendor agreement now covers support through next year." },
+        ]),
+      ],
+    };
+    const { deps } = makeDeps(memoryDir);
+    const connector = fakeConnector(byDate);
+    connector.fetchNativeMemories = async () => {
+      throw new Error("provider rejected the scope grant");
+    };
+    const run = await syncWearableSource(
+      connector,
+      settings({ importNativeMemories: "review" }),
+      config(),
+      { days: 1 },
+      deps,
+    );
+    assert.equal(run.transcriptsWritten.length, 1, "transcript still stored");
+    assert.ok(
+      run.warnings.some((warning) => warning.includes("native-memory import failed")),
+      `expected native-import warning, got: ${run.warnings.join(" | ")}`,
+    );
+    const state = await loadSyncState(memoryDir);
+    assert.equal(
+      state.sources.testsource.lastDateSynced,
+      "2026-06-11",
+      "watermark still advances past a failed native import",
+    );
+    assert.ok(state.sources.testsource.dayHashes?.["2026-06-11"]);
+
+    // Caller cancellation still propagates: an aborted fetch must not be
+    // converted into a completed sync with a stale-but-successful state.
+    const abortingConnector = fakeConnector(byDate);
+    abortingConnector.fetchNativeMemories = async () => {
+      throw new DOMException("The operation was aborted.", "AbortError");
+    };
+    await assert.rejects(
+      syncWearableSource(abortingConnector, settings({ importNativeMemories: "review" }), config(), { days: 1 }, deps),
+    );
+  } finally {
+    rmSync(memoryDir, { recursive: true, force: true });
+  }
+});
+
+for (const stage of ["conversations", "native memories"]) {
+  test(`a cancelled ${stage} fetch indexes writes and invalidates sibling memory passes`, async () => {
+    const memoryDir = mkdtempSync(path.join(tmpdir(), "remnic-pipeline-"));
+    try {
+      const date = "2026-06-10";
+      const { deps, written, reindexes } = makeDeps(memoryDir);
+      const connector = fakeConnector({
+        [date]: [
+          makeConversation("c1", date, [
+            { speaker: "user", text: "The launch moved to September twelfth per the planning chat." },
+          ]),
+        ],
+      });
+      const otherDate = "2026-06-11";
+      const sibling = {
+        ...fakeConnector({
+          [date]: [makeConversation("s1", date, [{ speaker: "user", text: "A sibling transcript." }])],
+          [otherDate]: [makeConversation("s2", otherDate, [{ speaker: "user", text: "An unrelated transcript." }])],
+        }),
+        id: "sibling",
+      };
+      await syncWearableSource(sibling, settings({ memoryMode: "review" }), config(), { days: 2 }, deps);
+      const before = (await loadSyncState(memoryDir)).sources.sibling;
+      assert.ok(before.memoryDayHashes?.[date]);
+      assert.ok(before.memoryDayHashes?.[otherDate]);
+      const previousIndexes = reindexes.count;
+      const controller = new AbortController();
+      const abortFetch = async (): Promise<never> => {
+        const other = { ...fakeConnector({}), id: "other" };
+        await syncWearableSource(other, settings({ memoryMode: "off" }), config(), { date: otherDate }, deps);
+        controller.abort();
+        throw new Error("provider decoder could not read the cancelled response");
+      };
+      if (stage === "conversations") {
+        const fetchConversations = connector.fetchConversations;
+        connector.fetchConversations = async (opts) =>
+          opts.date === date ? fetchConversations(opts) : abortFetch();
+      } else {
+        connector.fetchNativeMemories = async () => abortFetch();
+      }
+      await assert.rejects(
+        syncWearableSource(
+          connector,
+          settings({ importNativeMemories: "review" }),
+          config(),
+          { days: 2, signal: controller.signal },
+          deps,
+        ),
+        { name: "AbortError" },
+      );
+      assert.deepEqual(written.filter((entry) => entry.source === connector.id).map((entry) => entry.date), [date]);
+      assert.equal(reindexes.count, previousIndexes + 1);
+      const { sources } = await loadSyncState(memoryDir);
+      assert.equal(sources.testsource, undefined);
+      assert.equal(sources.other.lastDateSynced, otherDate);
+      assert.deepEqual(sources.sibling, {
+        ...before,
+        memoryDayHashes: { [otherDate]: before.memoryDayHashes[otherDate] },
+      });
+    } finally {
+      rmSync(memoryDir, { recursive: true, force: true });
+    }
+  });
+}
+
+test("a cancelled sync retries a failed memory pass without advancing its watermark", async () => {
+  const memoryDir = mkdtempSync(path.join(tmpdir(), "remnic-pipeline-"));
+  try {
+    const date = "2026-06-10";
+    const { deps } = makeDeps(memoryDir);
+    const connector = fakeConnector({
+      [date]: [
+        makeConversation("c1", date, [
+          { speaker: "user", isWearer: true, text: "The launch moved to September twelfth per the planning chat." },
+          { speaker: "Speaker 2", text: "We updated the project schedule after the supplier confirmed the date." },
+        ]),
+      ],
+    });
+    const review = settings({ memoryMode: "review", importNativeMemories: "review" });
+    await syncWearableSource(connector, review, config(), { date }, deps);
+    const before = (await loadSyncState(memoryDir)).sources.testsource;
+    assert.ok(before.memoryDayHashes?.[date]);
+
+    assert.ok(deps.memoryGen);
+    const extract = deps.memoryGen.extract;
+    deps.memoryGen.extract = async () => {
+      throw new Error("extraction unavailable");
+    };
+    const controller = new AbortController();
+    const fetchNativeMemories = connector.fetchNativeMemories;
+    connector.fetchNativeMemories = async () => {
+      controller.abort();
+      throw controller.signal.reason;
+    };
+    deps.now = () => new Date("2026-06-12T03:00:00.000Z");
+    await assert.rejects(
+      syncWearableSource(connector, review, config(), { date, forceMemories: true, signal: controller.signal }, deps),
+      { name: "AbortError" },
+    );
+
+    assert.deepEqual((await loadSyncState(memoryDir)).sources.testsource, { ...before, memoryDayHashes: {} });
+    connector.fetchNativeMemories = fetchNativeMemories;
+    deps.memoryGen.extract = extract;
+    const retry = await syncWearableSource(connector, review, config(), { date }, deps);
+    assert.deepEqual(retry.transcriptsWritten, []);
+    assert.equal(retry.memoriesCreated, 1);
+  } finally {
+    rmSync(memoryDir, { recursive: true, force: true });
+  }
+});
+
+test("a single failed native-memory write keeps the rest of the page", async () => {
+  const memoryDir = mkdtempSync(path.join(tmpdir(), "remnic-pipeline-"));
+  try {
+    const native = [
+      { id: "nat-1", content: "User volunteers at the food bank monthly." },
+      { id: "nat-2", content: "User prefers the window seat on evening flights." },
+      { id: "nat-3", content: "User rotates the car tires every spring." },
+    ];
+    const { deps, memoryWrites } = makeDeps(memoryDir);
+    assert.ok(deps.memoryGen);
+    const healthyWrite = deps.memoryGen.writer.writeSealedMemory;
+    deps.memoryGen.writer.writeSealedMemory = async (envelope, extras) => {
+      const { content } = sealedWriteToLegacyArgs(envelope, extras);
+      if (String(content).includes("window seat")) throw new Error("storage exploded mid-page");
+      return healthyWrite(envelope, extras);
+    };
+    const connector = fakeConnector({}, native);
+    const first = await syncWearableSource(
+      connector,
+      settings({ importNativeMemories: "review" }),
+      config(),
+      { days: 1 },
+      deps,
+    );
+    assert.equal(first.nativeMemoriesImported, 2, "items around the failure still count");
+    assert.ok(
+      first.warnings.some((warning) => warning.includes("nat-2 failed to import")),
+      `expected per-item warning, got: ${first.warnings.join(" | ")}`,
+    );
+    assert.equal(memoryWrites.length, 2);
+    const state = await loadSyncState(memoryDir);
+    const importedIds = state.sources.testsource.importedNativeMemoryIds ?? [];
+    assert.ok(importedIds.includes("nat-1") && importedIds.includes("nat-3"));
+    assert.ok(!importedIds.includes("nat-2"), "failed item retries on the next sync");
+
+    // Next sync: healthy writer, nat-2 imports, nothing duplicates.
+    deps.memoryGen.writer.writeSealedMemory = healthyWrite;
+    const second = await syncWearableSource(
+      connector,
+      settings({ importNativeMemories: "review" }),
+      config(),
+      { days: 1 },
+      deps,
+    );
+    assert.equal(second.nativeMemoriesImported, 1, "only the failed item re-imports");
+    assert.equal(memoryWrites.length, 3);
+    const state2 = await loadSyncState(memoryDir);
+    const ids2 = state2.sources.testsource.importedNativeMemoryIds ?? [];
+    assert.ok(ids2.includes("nat-2"));
+    assert.equal(new Set(ids2).size, ids2.length, "no duplicate ids");
+  } finally {
+    rmSync(memoryDir, { recursive: true, force: true });
+  }
+});
+
 test("a failed memory pass retries on the next sync even when the day is unchanged", async () => {
   const memoryDir = mkdtempSync(path.join(tmpdir(), "remnic-pipeline-"));
   try {

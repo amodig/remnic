@@ -179,6 +179,23 @@ export const recallRequestSchema = z.object({
   stateView: z.boolean().optional(),
   /** QMD search options for this recall only (`query` tool path). */
   searchOptions: recallQmdSearchOptionsSchema.optional(),
+  /**
+   * Client's own budget for this recall (issue #3499).  Epoch-sized values
+   * are an absolute deadline; smaller values read as a relative budget —
+   * the force-flush convention (issue #3140).  The daemon clamps its outer
+   * deadline to the tighter of this and `recallOuterTimeoutMs`, so a client
+   * whose hook dies sooner gets a degraded recall inside what remains
+   * instead of an answer it can no longer use.
+   */
+  deadlineMs: deadlineMsSchema,
+  /**
+   * Caller-known recall trace ID (issue #3499).  When present it becomes
+   * the recall's `traceId`, echoed on the response and the daemon's
+   * request/timing lines, so a call that times out client-side can still
+   * be matched to daemon logs without timestamp correlation.  Restricted
+   * to word/colon/dot/hyphen characters because it lands in log lines.
+   */
+  traceId: z.string().min(1, "traceId is required").max(128).regex(/^[\w:.-]+$/, "traceId may only contain word characters, colon, dot and hyphen").optional(),
 });
 
 export const recallExplainRequestSchema = z.object({

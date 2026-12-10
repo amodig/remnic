@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import path from "node:path";
 
-import { DEFAULT_CONFIG, loadConfig, type LoadConfigOptions, type RemnicPiConfig } from "./config.js";
+import { DEFAULT_CONFIG, gateDirectConfigDaemonUrl, loadConfig, type LoadConfigOptions, type RemnicPiConfig } from "./config.js";
 import {
   RemnicClient,
   RemnicHttpError,
@@ -13,6 +13,7 @@ import {
   type RequestOptions,
 } from "./client.js";
 import { resolvePiAgentHome } from "./paths.js";
+import { newObserveOutbox } from "./observe-outbox-factory.js";
 import {
   boundedReplayMessages,
   hashObservedMessage,
@@ -23,6 +24,7 @@ import {
   toObserveMessage,
 } from "./messages.js";
 import { RecallTimeoutBreaker, isRecallTimeoutError } from "./recall-timeout-breaker.js";
+import { attachCodingContextSync, maybeSyncSessionCodingContext } from "./coding-context.js";
 import { createMcpRegistration } from "./mcp-registration.js";
 import { joinStartupProbe, runStartupProbeChain, settleWithinBudget, type DaemonHealthVerdict } from "./startup-probe.js";
 import type { PiSessionState } from "./session-state.js";
@@ -147,6 +149,7 @@ export function resetProcessRecallBreakerForTest(
 
 export function createRemnicPiExtension(options: RemnicPiExtensionOptions = {}) {
   const config: RemnicPiConfig = { ...DEFAULT_CONFIG, ...(options.config ?? loadConfig(options)) };
+  if (options.config) gateDirectConfigDaemonUrl(config, options.env ?? process.env);
   const client = new RemnicClient(config);
   // One durable outbox per extension instance (shared across sessions in this
   // process — the file is process-global, and a single ObserveOutbox instance
@@ -154,9 +157,7 @@ export function createRemnicPiExtension(options: RemnicPiExtensionOptions = {}) 
   // started by any session's successful contact replays every session's
   // queued captures in queue order.
   const observeOutbox = config.observeEnabled
-    ? new ObserveOutbox(
-      config.observeOutboxPath?.trim() || path.join(resolvePiAgentHome(process.env), "remnic", "observe-outbox.jsonl"),
-    )
+    ? newObserveOutbox(config)
     : null;
   const sessionStates = new Map<string, PiSessionState>();
   const breakerKey = recallTimeoutBreakerCacheKey(config);
@@ -208,7 +209,7 @@ export function createRemnicPiExtension(options: RemnicPiExtensionOptions = {}) 
       // budget on a doomed call. The status LABEL stays gated on statusEnabled.
       // The chain runs in the background (#3273 phase 1); the promise is kept on
       // session state so first-turn hooks can await it.
-      state.startupProbe = runStartupProbeChain(
+      state.startupProbe = attachCodingContextSync(runStartupProbeChain(
         {
           probeHealth: probeDaemonHealth,
           statusLabel: remnicStatusLabel,
@@ -217,13 +218,14 @@ export function createRemnicPiExtension(options: RemnicPiExtensionOptions = {}) 
           errorText: errorMessage,
         },
         { pi, session, client, config, recallTimeoutBreaker, state, epoch: state.startupEpoch, isLive: () => sessionStates.get(session.sessionKey) === state },
-      );
+      ), { session, state, client, config, epoch: state.startupEpoch });
     });
 
     pi.on("before_agent_start", async (event, ctx) => {
       const session = snapshotPiContext(ctx);
       if (!session) return;
       const { state } = getSessionState(session.sessionKey, sessionStates);
+      void maybeSyncSessionCodingContext({ session, state, client, config }); // #3515: re-post on branch/root change
 
       // On the first before_agent_start, populate the cache using the user's
       // prompt text so semantic recall produces relevant results.  Once
@@ -782,6 +784,7 @@ function getSessionState(sessionKey: string, states: Map<string, PiSessionState>
       startupProbeJoined: false,
       startupEpoch: 0,
       statusOffline: false,
+      lastCodingContextSignature: null, codingContextRepostPending: false,
     };
     states.set(sessionKey, state);
     pruneSessionStates(states);

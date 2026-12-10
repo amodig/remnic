@@ -34,7 +34,7 @@ import { abortError } from "./abort-error.js";
 import { withBriefingDeadline } from "./briefing-deadline.js";
 import { extractionForceFlush } from "./access-extraction-force-flush.js";
 import { forceFlushPreemptCall } from "./access-extraction-force-flush-preempt.js";
-import { ObserveTranscriptPersister, observeTranscriptSessionKey } from "./access-observe-transcript.js";
+import { persistObserveTranscripts, ObserveTranscriptPersister } from "./access-observe-transcript.js";
 import { createObserveStageTimer } from "./access-observe-stage-timing.js";
 import { archiveObservedTurns } from "./access-observe-lcm-archive.js";
 import { scopeObserveBufferAdmissionIdempotencyKey } from "./buffer-admission-idempotency.js";
@@ -88,7 +88,7 @@ export interface AccessObserveWriteSurfaceDeps {
   legacyResponseNamespaceForScope(scope: MemoryScopePlan): string;
   maybeAttachCodingContext(
     sessionKey: string | undefined,
-    options: { cwd?: string; projectTag?: string }
+    options: { cwd?: string; projectTag?: string; authenticatedPrincipal?: string }
   ): Promise<void>;
   namespaceQmdHealth(
     searchBackend: string,
@@ -121,14 +121,6 @@ export interface AccessObserveWriteSurfaceDeps {
       authenticatedPrincipal?: string;
     }
   ): Promise<MemoryScopePlan>;
-  cancelPendingObservePreparations?(sessionKey: string, scopeHint?: string): void;
-  cancelPendingObserveExtractions?(
-    sessionKey: string,
-    principal?: string,
-    namespace?: string,
-    scopeHint?: string,
-    reason?: Error,
-  ): void;
   resolveReadableNamespace(namespace: string | undefined, principal?: string): string;
   validateWriteCandidate(
     request: EngramAccessMemoryStoreRequest | EngramAccessSuggestionSubmitRequest,
@@ -146,19 +138,6 @@ export class AccessObserveWriteSurface {
   private readonly pendingObserveExtractions = new PendingObserveExtractionTracker();
   private readonly observeTranscriptPersister = new ObserveTranscriptPersister();
 
-  public cancelPendingObservePreparations(sessionKey: string, scopeHint?: string): void {
-    this.pendingObserveExtractions.cancelPreparations(sessionKey, scopeHint);
-  }
-
-  public cancelPendingObserveExtractions(
-    sessionKey: string,
-    principal?: string,
-    namespace?: string,
-    scopeHint?: string,
-    reason?: Error,
-  ): void {
-    this.pendingObserveExtractions.cancel(sessionKey, principal, namespace, scopeHint, reason);
-  }
   constructor(private readonly deps: AccessObserveWriteSurfaceDeps) {}
 
   private quarantineStore(): WriteQuarantineStore {
@@ -522,16 +501,19 @@ export class AccessObserveWriteSurface {
     const execute = async (): Promise<EngramAccessWriteResponse> => {
       const candidate = this.deps.validateWriteCandidate(canonical, namespace);
       if (canonical.dryRun === true) {
-        return reapplyCategoryCoercion<EngramAccessWriteResponse>({
-          schemaVersion: ENGRAM_ACCESS_WRITE_SCHEMA_VERSION,
-          operation: "memory_store",
-          namespace,
-          dryRun: true,
-          accepted: true,
-          queued: false,
-          status: "validated",
-          idempotencyKey: canonical.idempotencyKey?.trim() || undefined,
-        }, categoryCoercion);
+        return reapplyCategoryCoercion<EngramAccessWriteResponse>(
+          {
+            schemaVersion: ENGRAM_ACCESS_WRITE_SCHEMA_VERSION,
+            operation: "memory_store",
+            namespace,
+            dryRun: true,
+            accepted: true,
+            queued: false,
+            status: "validated",
+            idempotencyKey: canonical.idempotencyKey?.trim() || undefined,
+          },
+          categoryCoercion
+        );
       }
       const result = await persistExplicitCapture(this.deps.orchestrator, candidate, "memory_store");
       // Seed the session's coding binding ONLY after a real write commits, and
@@ -546,18 +528,21 @@ export class AccessObserveWriteSurface {
       // (no active copy) — report it as queued_for_review so the HTTP/MCP caller
       // doesn't read it as a successfully stored active memory.
       const blocked = result.tombstoneBlocked === true && result.duplicateOf === undefined;
-      const response = reapplyCategoryCoercion<EngramAccessWriteResponse>({
-        schemaVersion: ENGRAM_ACCESS_WRITE_SCHEMA_VERSION,
-        operation: "memory_store",
-        namespace,
-        dryRun: false,
-        accepted: true,
-        queued: blocked,
-        status: blocked ? "queued_for_review" : result.duplicateOf ? "duplicate" : "stored",
-        memoryId: result.id,
-        duplicateOf: result.duplicateOf,
-        idempotencyKey: canonical.idempotencyKey?.trim() || undefined,
-      }, categoryCoercion);
+      const response = reapplyCategoryCoercion<EngramAccessWriteResponse>(
+        {
+          schemaVersion: ENGRAM_ACCESS_WRITE_SCHEMA_VERSION,
+          operation: "memory_store",
+          namespace,
+          dryRun: false,
+          accepted: true,
+          queued: blocked,
+          status: blocked ? "queued_for_review" : result.duplicateOf ? "duplicate" : "stored",
+          memoryId: result.id,
+          duplicateOf: result.duplicateOf,
+          idempotencyKey: canonical.idempotencyKey?.trim() || undefined,
+        },
+        categoryCoercion
+      );
       log.info(
         `access-write op=memory_store namespace=${namespace} dryRun=false status=${response.status} memoryId=${response.memoryId ?? "-"} idempotency=${response.idempotencyKey ? "yes" : "no"}`
       );
@@ -616,16 +601,19 @@ export class AccessObserveWriteSurface {
     const execute = async (): Promise<EngramAccessWriteResponse> => {
       const candidate = this.deps.validateWriteCandidate(canonical, namespace);
       if (canonical.dryRun === true) {
-        return reapplyCategoryCoercion<EngramAccessWriteResponse>({
-          schemaVersion: ENGRAM_ACCESS_WRITE_SCHEMA_VERSION,
-          operation: "suggestion_submit",
-          namespace,
-          dryRun: true,
-          accepted: true,
-          queued: true,
-          status: "validated",
-          idempotencyKey: canonical.idempotencyKey?.trim() || undefined,
-        }, categoryCoercion);
+        return reapplyCategoryCoercion<EngramAccessWriteResponse>(
+          {
+            schemaVersion: ENGRAM_ACCESS_WRITE_SCHEMA_VERSION,
+            operation: "suggestion_submit",
+            namespace,
+            dryRun: true,
+            accepted: true,
+            queued: true,
+            status: "validated",
+            idempotencyKey: canonical.idempotencyKey?.trim() || undefined,
+          },
+          categoryCoercion
+        );
       }
       const result = await queueExplicitCaptureForReview(
         this.deps.orchestrator,
@@ -637,18 +625,21 @@ export class AccessObserveWriteSurface {
       // (mirrors memory_store / recall; skips dryRun, replay, quota-reject, and
       // explicit-namespace writes — Codex review).
       await this.deps.attachCodingContextAfterScopedWrite(canonical);
-      const response = reapplyCategoryCoercion<EngramAccessWriteResponse>({
-        schemaVersion: ENGRAM_ACCESS_WRITE_SCHEMA_VERSION,
-        operation: "suggestion_submit",
-        namespace,
-        dryRun: false,
-        accepted: true,
-        queued: true,
-        status: "queued_for_review",
-        memoryId: result.id,
-        duplicateOf: result.duplicateOf,
-        idempotencyKey: canonical.idempotencyKey?.trim() || undefined,
-      }, categoryCoercion);
+      const response = reapplyCategoryCoercion<EngramAccessWriteResponse>(
+        {
+          schemaVersion: ENGRAM_ACCESS_WRITE_SCHEMA_VERSION,
+          operation: "suggestion_submit",
+          namespace,
+          dryRun: false,
+          accepted: true,
+          queued: true,
+          status: "queued_for_review",
+          memoryId: result.id,
+          duplicateOf: result.duplicateOf,
+          idempotencyKey: canonical.idempotencyKey?.trim() || undefined,
+        },
+        categoryCoercion
+      );
       log.info(
         `access-write op=suggestion_submit namespace=${namespace} dryRun=false status=${response.status} memoryId=${response.memoryId ?? "-"} idempotency=${response.idempotencyKey ? "yes" : "no"}`
       );
@@ -695,6 +686,9 @@ export class AccessObserveWriteSurface {
         throw new EngramAccessInputError(`invalid message role: ${msg.role} (expected 'user' or 'assistant')`);
       }
     }
+    // Trim once: transcript persistence, the buffer key and the COS-825
+    // skip record must derive from the SAME session identity (review).
+    request.sessionKey = request.sessionKey.trim();
 
     // 1. Resolve the FULL effective scope plan BEFORE any session mutation
     //    (Codex P2 / Cursor "orphan context after overlay auth"). The plan is
@@ -764,6 +758,7 @@ export class AccessObserveWriteSurface {
         this.deps.maybeAttachCodingContext(request.sessionKey, {
           cwd: request.cwd,
           projectTag: request.projectTag,
+          authenticatedPrincipal: request.authenticatedPrincipal,
         })
       );
 
@@ -789,8 +784,8 @@ export class AccessObserveWriteSurface {
             this.deps.orchestrator,
             this.deps.objectiveStateStoreLocationForNamespace,
             scope,
-            request,
-          ),
+            request
+          )
         );
       }
 
@@ -799,22 +794,23 @@ export class AccessObserveWriteSurface {
       // only a session reference, and summary DAGs are built in the
       // background, so the caller is never blocked on inference.
       const lcmArchived = await timed("lcm-accept", () =>
-        archiveObservedTurns(this.deps.orchestrator.lcmEngine, lcmSessionKey, request.messages),
+        archiveObservedTurns(this.deps.orchestrator.lcmEngine, lcmSessionKey, request.messages)
       );
 
-      // 5b. Transcript persistence → the per-session transcript store the
-      // hourly summarizer reads (issue #2783). Best-effort: a transcript
-      // failure must not fail the observe.
-      const transcriptPersisted = resolvePresentationCapabilities(this.deps.orchestrator.config).transcript
-        ? await timed("transcript", () =>
-            this.observeTranscriptPersister.persist(
-              this.deps.orchestrator,
-              observeTranscriptSessionKey(request.sessionKey, writeNamespace, this.deps.orchestrator.config),
-              request.messages,
-              request.sessionKey
-            )
-          )
-        : false;
+      // 5b. Transcript persistence (#2783); per-turn results feed the
+      // COS-825 oversize gate — see persistObserveTranscripts.
+      const transcriptPersistResult = await timed("transcript", () =>
+        persistObserveTranscripts(
+          this.observeTranscriptPersister,
+          this.deps.orchestrator,
+          request.sessionKey,
+          writeNamespace,
+          request.messages,
+        ),
+      );
+      // #2783 contract: reports whether THIS observe appended lines.
+      const transcriptPersisted = transcriptPersistResult?.appended.some((flag) => flag) ?? false;
+      const transcriptDurableByTurn = transcriptPersistResult?.durable;
 
       // 6. Extraction/replay → effective write namespace for STORAGE, ORIGINAL
       //    sessionKey for IDENTITY (provenance + threading).
@@ -868,7 +864,11 @@ export class AccessObserveWriteSurface {
           // Preserve capture even when its preparation was cancelled.
           observeAbortController.abort(abortError("observe preparation cancelled"));
         }
-        const trackedExtractionKey = this.pendingObserveExtractions.key(request.sessionKey, scope.principal, writeNamespace);
+        const trackedExtractionKey = this.pendingObserveExtractions.key(
+          request.sessionKey,
+          scope.principal,
+          writeNamespace
+        );
         const ingestOptions: NonNullable<Parameters<Orchestrator["ingestReplayBatch"]>[1]> = {
           archiveLcm: false,
           extractionMode: "buffered",
@@ -879,6 +879,8 @@ export class AccessObserveWriteSurface {
           codingContext: this.deps.orchestrator.getCodingContextForSession(request.sessionKey) ?? undefined,
           abortSignal: observeAbortController.signal,
         };
+        // COS-825: the skip gate consumes the per-turn durability above.
+        if (transcriptDurableByTurn) ingestOptions.transcriptDurableByTurn = transcriptDurableByTurn;
         const clientIdempotencyKey = request.idempotencyKey?.trim();
         if (clientIdempotencyKey) {
           ingestOptions.bufferAdmissionIdempotencyKey = scopeObserveBufferAdmissionIdempotencyKey({
@@ -894,10 +896,9 @@ export class AccessObserveWriteSurface {
         // Track every job immediately, but don't retain cancelled preparation barriers.
         if (!preparationCancelled) {
           ingestOptions.onExtractionQueued = (extraction: Promise<void>) => {
-            extraction.catch((err) => {
-              log.error(`access-observe background extraction failed: ${err}`);
-            });
-            this.pendingObserveExtractions.track(trackedExtractionKey, extraction, observeAbortController);
+            // Rejection logging lives in PendingObserveExtractionTracker.track,
+            // which classifies a force-flush preemption as expected (#3797).
+            this.pendingObserveExtractions.track(trackedExtractionKey, extraction);
             extractionQueued = true;
           };
         }

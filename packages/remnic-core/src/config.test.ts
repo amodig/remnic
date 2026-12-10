@@ -1060,8 +1060,8 @@ test("parseConfig localLlmTimeoutMs clamps invalid values to a positive timeout"
   assert.equal(parseConfig({ localLlmTimeoutMs: Number.NaN }).localLlmTimeoutMs, 180_000);
 });
 
-test("parseConfig extractionJudgeTimeoutMs defaults to 20000 — compact verdict measures 2.1-2.5 s on a small fast judge model", () => {
-  assert.equal(parseConfig({}).extractionJudgeTimeoutMs, 20_000);
+test("parseConfig extractionJudgeTimeoutMs defaults to 90000 — the core-model judge measures 13-22 s and 20s+ under queue contention", () => {
+  assert.equal(parseConfig({}).extractionJudgeTimeoutMs, 90_000);
 });
 
 test("parseConfig extractionJudgeTimeoutMs accepts numbers and CLI-style numeric strings", () => {
@@ -1071,7 +1071,7 @@ test("parseConfig extractionJudgeTimeoutMs accepts numbers and CLI-style numeric
 
 test("parseConfig extractionJudgeTimeoutMs falls back to the default on unusable values and caps the top", () => {
   for (const value of [0, -1, Number.NaN, "abc"]) {
-    assert.equal(parseConfig({ extractionJudgeTimeoutMs: value }).extractionJudgeTimeoutMs, 20_000);
+    assert.equal(parseConfig({ extractionJudgeTimeoutMs: value }).extractionJudgeTimeoutMs, 90_000);
   }
   assert.equal(parseConfig({ extractionJudgeTimeoutMs: 10_000_000 }).extractionJudgeTimeoutMs, 3_600_000);
 });
@@ -3160,4 +3160,26 @@ test("parseConfig: extractionQueueConcurrency defaults to bounded-parallel 2 and
       `expected rejection for ${JSON.stringify(invalid)}`,
     );
   }
+});
+
+test("parseConfig: extractionQueueMaxDepth defaults to 256 and validates as a positive integer (#10689)", () => {
+  assert.equal(parseConfig({}).extractionQueueMaxDepth, 256);
+  assert.equal(parseConfig({ extractionQueueMaxDepth: 1 }).extractionQueueMaxDepth, 1);
+  assert.equal(parseConfig({ extractionQueueMaxDepth: 4096 }).extractionQueueMaxDepth, 4096);
+  for (const invalid of [0, -1, 1.5, "many"]) {
+    assert.throws(
+      () => parseConfig({ extractionQueueMaxDepth: invalid }),
+      /extractionQueueMaxDepth must be a positive integer/,
+      `expected rejection for ${JSON.stringify(invalid)}`,
+    );
+  }
+});
+
+test("parseConfig harmonicGraphCacheTtlMs defaults and validates (COS-825)", () => {
+  assert.equal(parseConfig({}).harmonicGraphCacheTtlMs, 300_000);
+  assert.equal(parseConfig({ harmonicGraphCacheTtlMs: 5_000 }).harmonicGraphCacheTtlMs, 5_000);
+  assert.equal(parseConfig({ harmonicGraphCacheTtlMs: 3_600_000 }).harmonicGraphCacheTtlMs, 3_600_000);
+  assert.throws(() => parseConfig({ harmonicGraphCacheTtlMs: 999 }));
+  assert.throws(() => parseConfig({ harmonicGraphCacheTtlMs: 3_600_001 }));
+  assert.throws(() => parseConfig({ harmonicGraphCacheTtlMs: 2.5 }));
 });

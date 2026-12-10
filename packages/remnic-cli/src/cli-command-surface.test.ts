@@ -33,18 +33,25 @@ import { after, before, test } from "node:test";
 
 import { runCli } from "./run-cli.js";
 
-// ── Isolate HOME for the entire file ────────────────────────────────────────
+// ── Isolate HOME and the remote daemon for the entire file ──────────────────
 // The dispatcher runs migrateFromEngram() for every non-migrate command; that
 // reads/writes ~/.engram + ~/.remnic. Point HOME at a temp dir so the one-shot
 // migration is a no-op against empty state and no test touches the developer's
-// real config.
+// real config. A host-level REMNIC_DAEMON_URL (or legacy ENGRAM_DAEMON_URL)
+// switches status and doctor to remote mode, so clear it to pin local mode.
+const DAEMON_URL_ENV = ["REMNIC_DAEMON_URL", "ENGRAM_DAEMON_URL"];
 let tempHome = "";
 let originalHome: string | undefined;
+const originalDaemonUrls = new Map<string, string | undefined>();
 
 before(async () => {
   originalHome = process.env.HOME;
   tempHome = await mkdtemp(path.join(os.tmpdir(), "remnic-surface-"));
   process.env.HOME = tempHome;
+  for (const name of DAEMON_URL_ENV) {
+    originalDaemonUrls.set(name, process.env[name]);
+    delete process.env[name];
+  }
 });
 
 after(async () => {
@@ -52,6 +59,10 @@ after(async () => {
     delete process.env.HOME;
   } else {
     process.env.HOME = originalHome;
+  }
+  for (const [name, value] of originalDaemonUrls) {
+    if (value === undefined) delete process.env[name];
+    else process.env[name] = value;
   }
   await rm(tempHome, { recursive: true, force: true });
 });
@@ -111,6 +122,7 @@ const DOCUMENTED_COMMANDS = [
   "meetings",
   "location",
   "capsule",
+  "extraction",
   "offline",
   "oauth",
  ] as const;
@@ -167,7 +179,7 @@ test("every recognised command dispatches to its own handler, not the banner", a
   // signature tests + their own subsystem suites. The fast commands here give
   // full coverage of the switch's routing branches that can be exercised
   // deterministically.
-  const fast: Record<string, string[]> = {
+  const fast = new Map<string, string[]>(Object.entries({
     // NOTE: `init` and `migrate` are intentionally excluded — both have
     // filesystem side effects (init writes remnic.config.json to cwd;
     // migrate writes ~/.remnic state). init is covered by its dedicated
@@ -197,13 +209,14 @@ test("every recognised command dispatches to its own handler, not the banner", a
     "import-lossless-claw": ["import-lossless-claw", "--help"],
     "action-confidence": ["action-confidence"],
     capsule: ["capsule"],
+    extraction: ["extraction"],
     offline: ["offline", "status"],
     location: ["location", "--help"],
     oauth: ["oauth", "--help"],
-   };
+  }));
 
   for (const command of ALL_COMMAND_NAMES) {
-    const argv = fast[command];
+    const argv = fast.get(command);
     if (!argv) continue;
     const result = await runCli(argv);
     assert.equal(
@@ -361,6 +374,58 @@ test("config with no config file reports it is missing", async () => {
   }
 });
 
+test("config redacts nested secrets in a parsed config file", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-cfg-redact-"));
+  try {
+    await writeFile(
+      path.join(dir, "remnic.config.json"),
+      JSON.stringify({
+        memoryDir: path.join(dir, "memory"),
+        qmdEnabled: true,
+        server: { authToken: "synthetic-server-token", port: 4318 },
+        replicaPeers: {
+          peers: [{ url: "http://peer-one.invalid:9100", token: "synthetic-peer-token" }],
+        },
+        authorName: "kept-author",
+      }),
+      "utf8",
+    );
+    const result = await runCli(["config"], { cwd: dir });
+    assert.equal(result.exitCode, 0);
+    assert.match(result.stdout, /Config: /);
+    assert.equal(result.stdout.includes("synthetic-server-token"), false);
+    assert.equal(result.stdout.includes("synthetic-peer-token"), false);
+    assert.match(result.stdout, /<redacted>/);
+    assert.match(result.stdout, /kept-author/);
+    assert.match(result.stdout, /peer-one\.invalid:9100/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("config redacts secrets when the config file is unparsable", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "remnic-cfg-redact-raw-"));
+  try {
+    await writeFile(
+      path.join(dir, "remnic.config.json"),
+      [
+        "{",
+        '  "server": { "authToken": "synthetic-server-token" }, // trailing comment',
+        '  "authorName": "kept-author"',
+        "}",
+      ].join("\n"),
+      "utf8",
+    );
+    const result = await runCli(["config"], { cwd: dir });
+    assert.equal(result.exitCode, 0);
+    assert.equal(result.stdout.includes("synthetic-server-token"), false);
+    assert.match(result.stdout, /<redacted>/);
+    assert.match(result.stdout, /kept-author/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("doctor runs diagnostics and reports the Node.js version check", async () => {
   const result = await runCli(["doctor"]);
   assert.equal(result.exitCode, 0);
@@ -430,6 +495,12 @@ test("extensions list against an empty workspace reports none found", async () =
   const result = await runCli(["extensions", "list"]);
   assert.equal(result.exitCode, 0);
   assert.match(result.stdout, /No memory extensions|extensions/i);
+});
+
+test("extensions has no reload no-op: it prints the usage without reload (#3544)", async () => {
+  const result = await runCli(["extensions", "reload"]);
+  assert.doesNotMatch(result.stdout, /reloaded/i);
+  assert.match(result.stdout, /Usage: remnic extensions <list\|show\|validate>/);
 });
 
 test("init creates remnic.config.json in the cwd and reports the path", async () => {

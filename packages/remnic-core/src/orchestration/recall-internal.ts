@@ -28,6 +28,7 @@ import { searchCausalTrajectories } from "../causal-trajectory.js";
 import { detectLanguageHint, dominantCorpusLanguage, planCrossScript } from "../cross-lingual-recall.js";
 import { buildEntityRecallSection, entityRecentTranscriptLookbackHours, readRecentEntityTranscriptEntries } from "../entity-retrieval.js";
 import { buildEventOrderRecallSection, shouldRecallEventOrderEvidence } from "../event-order-recall.js";
+import { summariesRecallLookbackHours } from "../config-extraction-demand.js";
 import { buildExplicitCueRecallSection } from "../explicit-cue-recall.js";
 import { buildFocusedListRecallSection, shouldRecallFocusedListEvidence } from "../focused-list-recall.js";
 import { type HarmonicRetrievalResult, searchHarmonicRetrieval } from "../harmonic-retrieval.js";
@@ -39,6 +40,10 @@ import { canReadNamespace, resolvePrincipal } from "../namespaces/principal.js";
 import { collectNativeKnowledgeChunks, formatNativeKnowledgeSection, searchNativeKnowledge } from "../native-knowledge.js";
 import { objectiveStateStoreOverrideForNamespace, searchObjectiveStateSnapshots } from "../objective-state.js";
 import { type GraphRecallRankedResult, type GraphRecallShadowComparison, mergeGraphExpandedResults } from "./graph-recall-coordinator.js";
+import {
+  buildCompoundingRecallSection,
+  buildIrcPreferencesRecallSection,
+} from "./compounding-recall-sections.js";
 import { buildProcedureRecallSection, mergeProcedureInjections } from "../procedural/procedure-recall.js";
 import { canRecallToolScopedMemory } from "../tool-scoped-memory.js";
 import { buildQmdRecallCacheKey, getCachedQmdRecall, setCachedQmdRecall } from "../qmd-recall-cache.js";
@@ -57,6 +62,7 @@ import {
   createBoundedCoreSectionRunner,
   createRecallSectionMetricRecorder,
   resolveRecallCoreSectionDeadlineMs,
+  resolveRecallOuterDeadlineAtMs,
 } from "../recall-qos.js";
 import { buildRecallQueryPolicy } from "../recall-query-policy.js";
 import { type GraphRecallExpandedEntry, type LastRecallSnapshot } from "../recall-state.js";
@@ -73,7 +79,7 @@ import { createEnrichmentAbortHandle, observeEnrichmentPromise, type DeferredEnr
 import { findUnresolvedEntityRefs } from "../reconstruct.js";
 import { rerankLocalOrNoop, reorderByRankedKeys } from "../rerank.js";
 import { buildResponseGuidanceRecallSection, shouldRecallResponseGuidance } from "../response-guidance-recall.js";
-import { type ParallelSearchResult, mergeWithAgentResults, runDirectAgent, runTemporalAgent, shouldRunAgent } from "../retrieval-agents.js";
+import { type ParallelSearchResult, mergeDedupedAgentGroups, mergeWithAgentResults, runDirectAgent, runTemporalAgent, shouldRunAgent } from "../retrieval-agents.js";
 import { resolveScopePlan } from "../scopes/scope-plan.js";
 import type { SearchDegradation } from "../search/port.js";
 import { type VerifiedSemanticRuleResult, compareVerifiedSemanticRuleResults, searchVerifiedSemanticRules } from "../semantic-rule-verifier.js";
@@ -120,6 +126,7 @@ import type { RecallInternalDeps } from "./recall-internal-deps.js";
 import { appendEpisodicContextSection } from "./episodic-context-section.js";
 import { resolveCompositeProfileStorage } from "./recall-profile-storage.js";
 import { fetchQmdMemoryResultsWithRecognitionSwap } from "./recall-recognition-search.js";
+import { createQmdPhaseWaits, logSlowQmdPhaseWaits, timedQmdPhaseWait, type QmdPhaseWaits } from "./recall-qmd-phase-waits.js";
 
 export class RecallInternalCoordinator {
   private readonly securityCapabilities: SecurityCapabilitySet;
@@ -172,17 +179,16 @@ export class RecallInternalCoordinator {
     // section, against the request budget still left when that section starts.
     const recallSectionDeadlineMs = this.deps.config.recallCoreDeadlineMs ?? 75_000;
     const recallOuterTimeoutMs = this.deps.config.recallOuterTimeoutMs ?? 75_000;
-    const enrichmentSectionDeadlineMs =
-      this.deps.config.recallEnrichmentDeadlineMs ?? 60_000;
+    const enrichmentSectionDeadlineMs = this.deps.config.recallEnrichmentDeadlineMs ?? 60_000;
     // Wrap entire recall body in try/finally so profiling trace is always closed,
     // even on unexpected exceptions (e.g., throwIfRecallAborted, phase-1 errors).
     try {
-    const recordRecallSectionMetric = createRecallSectionMetricRecorder({
-      timings,
-      logger: log,
+    const recordRecallSectionMetric =
+      createRecallSectionMetricRecorder({ timings, logger: log });
+    // The client's deadlineMs (issue #3499) caps the configured ceiling.
+    const outerDeadlineAtMs = resolveRecallOuterDeadlineAtMs({
+      recallStart, recallOuterTimeoutMs, clientDeadlineMs: options.deadlineMs,
     });
-    const outerDeadlineAtMs =
-      recallOuterTimeoutMs > 0 ? recallStart + recallOuterTimeoutMs : null;
     const enrichmentAbort = () =>
       createEnrichmentAbortHandle(options.abortSignal, resolveRecallCoreSectionDeadlineMs({
         configuredCoreDeadlineMs: enrichmentSectionDeadlineMs,
@@ -195,10 +201,18 @@ export class RecallInternalCoordinator {
       logger: log,
     });
     const promptHash = createHash("sha256").update(prompt).digest("hex");
-    const traceId = createHash("sha256")
+    // Caller-supplied traceId (issue #3499) wins: the ID a client logged
+    // before dispatch then appears verbatim on response + timing lines.
+    const traceId = options.traceId ?? createHash("sha256")
       .update(`${sessionKey ?? "default"}:${recallStart}:${promptHash}`)
       .digest("hex")
       .slice(0, 16);
+    // Shadow-eval records are files keyed by this ID; a caller ID reused
+    // across runs would overwrite them, so the shadow keeps a per-run key.
+    const evalTraceId = `${traceId}-${recallStart}`;
+    // Emitted BEFORE the timeout-prone sections so a recall that dies at a
+    // deadline still leaves an ID-tagged daemon log line (issue #3499).
+    log.info(`recall start [${traceId}]`);
     const sectionBuckets: RecallSectionBuckets = new Map();
     // The effective LCM read session_id SET is computed below from
     // `recallNamespaces` (the SAME read-authorized namespace set normal QMD/file
@@ -566,7 +580,7 @@ export class RecallInternalCoordinator {
         this.deps.trackRecallBackgroundWrite(
           this.deps.lastRecall.record({
             sessionKey,
-            query: retrievalQuery,
+            query: prompt,
             memoryIds: [],
             namespace: selfNamespace,
             traceId,
@@ -597,7 +611,7 @@ export class RecallInternalCoordinator {
       }
       if (sessionKey) {
         this.deps.queueEvalShadowRecall({
-          traceId,
+          traceId: evalTraceId,
           recordedAt: new Date().toISOString(),
           sessionKey,
           promptHash,
@@ -1368,9 +1382,8 @@ export class RecallInternalCoordinator {
           return null;
         }
         const section = buildCalibrationRecallSection(
-          rules.slice(0, this.deps.config.calibrationMaxRulesPerRecall),
-          retrievalQuery,
-          this.deps.config.calibrationMaxChars,
+          rules, retrievalQuery, this.deps.config.calibrationMaxChars,
+          this.deps.config.calibrationMaxRulesPerRecall,
         );
         recordRecallSectionMetric({
           section: "calibrationRules",
@@ -1501,6 +1514,7 @@ export class RecallInternalCoordinator {
               anchorsEnabled: resolveConsolidationCapabilities(this.deps.config).abstractionAnchors,
               temporalExpiredInInjection: this.deps.config.temporalExpiredInInjection,
               abortSignal: harmonicRetrievalAbort.signal, useGraphCache: true,
+              graphCacheTtlMs: this.deps.config.harmonicGraphCacheTtlMs,
             }),
           ),
         );
@@ -1883,6 +1897,9 @@ export class RecallInternalCoordinator {
       });
     })().catch(() => null);
     const qmdEnrichmentAbort = enrichmentAbort();
+    // Per-await wait times for the slow-phase log (0 = the await never ran).
+    const qmdPhaseStartMs = Date.now();
+    const qmdPhaseWaits = createQmdPhaseWaits();
     const qmdPromise = observeEnrichmentPromise(
       (async (): Promise<QmdPhaseResult> => {
         const t0 = Date.now();
@@ -1938,7 +1955,7 @@ export class RecallInternalCoordinator {
         );
         const staleQmdFallback =
           cachedQmd?.source === "stale" ? cachedQmd : null;
-        const queryAwarePrefilter = await queryAwarePrefilterPromise;
+        const queryAwarePrefilter = await timedQmdPhaseWait(qmdPhaseWaits, "prefilter", queryAwarePrefilterPromise);
         const queryAwarePrefilterIsEmpty =
           queryAwarePrefilter.candidatePaths?.size === 0;
         const emptyQueryAwareQmdResult: Exclude<QmdPhaseResult, null> = {
@@ -1963,7 +1980,7 @@ export class RecallInternalCoordinator {
           }
           return cachedQmd.value;
         }
-        const crossScriptPlan = await crossScriptPlanPromise;
+        const crossScriptPlan = await timedQmdPhaseWait(qmdPhaseWaits, "crossScript", crossScriptPlanPromise);
         if (crossScriptPlan?.degradation) {
           backendDegradations.push(crossScriptPlan.degradation);
         }
@@ -2005,7 +2022,7 @@ export class RecallInternalCoordinator {
             return null;
           }
           this.deps.lastQmdReprobeAtMs = now;
-          const reprobed = await this.deps.qmd.probe();
+          const reprobed = await timedQmdPhaseWait(qmdPhaseWaits, "probe", this.deps.qmd.probe());
           if (!reprobed) {
             if (staleQmdFallback) {
               recordRecallSectionMetric({
@@ -2062,19 +2079,7 @@ export class RecallInternalCoordinator {
                           return [] as ParallelSearchResult[];
                         }),
                       ),
-                    ).then((groups) => {
-                      const merged: ParallelSearchResult[] = [];
-                      const seen = new Set<string>();
-                      for (const result of groups.flat()) {
-                        const key = `${(result as any).namespace ?? ""}\0${(result as any).path ?? JSON.stringify(result)}`;
-                        if (seen.has(key)) continue;
-                        seen.add(key);
-                        merged.push(result);
-                      }
-                      return merged
-                        .sort((a, b) => b.score - a.score)
-                        .slice(0, maxPerAgent);
-                    })
+                    ).then((groups) => mergeDedupedAgentGroups(groups, maxPerAgent))
                   : Promise.resolve([] as ParallelSearchResult[]),
                 shouldRunAgent("temporal", retrievalQuery, 0)
                   ? Promise.all(
@@ -2090,26 +2095,17 @@ export class RecallInternalCoordinator {
                           return [] as ParallelSearchResult[];
                         }),
                       ),
-                    ).then((groups) => {
-                      const merged: ParallelSearchResult[] = [];
-                      const seen = new Set<string>();
-                      for (const result of groups.flat()) {
-                        const key = `${(result as any).namespace ?? ""}\0${(result as any).path ?? JSON.stringify(result)}`;
-                        if (seen.has(key)) continue;
-                        seen.add(key);
-                        merged.push(result);
-                      }
-                      return merged
-                        .sort((a, b) => b.score - a.score)
-                        .slice(0, maxPerAgent);
-                    })
+                    ).then((groups) => mergeDedupedAgentGroups(groups, maxPerAgent))
                   : Promise.resolve([] as ParallelSearchResult[]),
               ])
             : null;
 
         try {
           const filteredResults =
-            await fetchQmdMemoryResultsWithRecognitionSwap(
+            await timedQmdPhaseWait(
+              qmdPhaseWaits,
+              "fetch",
+              fetchQmdMemoryResultsWithRecognitionSwap(
               this.deps,
               retrievalQuery,
               qmdFetchLimit,
@@ -2132,7 +2128,8 @@ export class RecallInternalCoordinator {
                   });
                 },
               },
-            );
+            )
+          );
 
           const preAugmentTopScore =
             filteredResults.length > 0
@@ -2143,7 +2140,7 @@ export class RecallInternalCoordinator {
           if (caps.parallelRetrieval && specializedAgentPromise) {
             try {
               const [directResults, temporalResults] =
-                await specializedAgentPromise;
+                await timedQmdPhaseWait(qmdPhaseWaits, "agents", specializedAgentPromise);
               if (filteredResults.length > 0) {
                 const w = this.deps.config.parallelAgentWeights;
                 maxSpecializedScore = Math.max(
@@ -2239,7 +2236,10 @@ export class RecallInternalCoordinator {
           );
           return null;
         })
-        .finally(() => qmdEnrichmentAbort.dispose()),
+        .finally(() => {
+          logSlowQmdPhaseWaits(traceId, qmdPhaseStartMs, qmdPhaseWaits);
+          qmdEnrichmentAbort.dispose();
+        }),
       () => {
         // The enrichment budget abandoned the hot QMD phase mid-flight
         // (#1536, codex round-7 on #1544): QmdClient treats this abort as
@@ -2450,9 +2450,10 @@ export class RecallInternalCoordinator {
         });
         return null;
       }
-      const summariesLookbackHours =
-        this.deps.getRecallSectionNumber("summaries", "lookbackHours") ??
-        this.deps.config.summaryRecallHours;
+      const summariesLookbackHours = summariesRecallLookbackHours(
+        this.deps.getRecallSectionNumber("summaries", "lookbackHours") ?? this.deps.config.summaryRecallHours,
+        this.deps.config.hourlySummaryIntervalHours,
+      );
       const summariesMaxCount =
         this.deps.getRecallSectionNumber("summaries", "maxCount") ??
         this.deps.config.maxSummaryCount;
@@ -2662,54 +2663,23 @@ export class RecallInternalCoordinator {
 
     const compoundingStartedMs = performance.now();
     const compoundingPromise = observeEnrichmentPromise(
-      (async (): Promise<string | null> => {
-        const t0 = Date.now();
-        if (
-          !this.deps.compounding ||
-          !resolveRecallEnhancementCapabilities(this.deps.config).compoundingInject ||
-          !this.deps.isRecallSectionEnabled("compounding", true)
-        ) {
-          recordRecallSectionMetric({
-            section: "compounding",
-            priority: "enrichment",
-            durationMs: 0,
-            deadlineMs: enrichmentSectionDeadlineMs,
-            source: "skip",
-            success: true,
-            timing: "skip",
-          });
-          return null;
-        }
-        const maxPatterns =
-          this.deps.getRecallSectionNumber("compounding", "maxPatterns") ?? 40;
-        const maxRubrics =
-          this.deps.getRecallSectionNumber("compounding", "maxRubrics") ?? 4;
-        if (maxPatterns === 0 && maxRubrics === 0) {
-          recordRecallSectionMetric({
-            section: "compounding",
-            priority: "enrichment",
-            durationMs: 0,
-            deadlineMs: enrichmentSectionDeadlineMs,
-            source: "skip",
-            success: true,
-            timing: "skip(limit=0)",
-          });
-          return null;
-        }
-        const section = await this.deps.compounding.buildRecallSection(
-          retrievalQuery,
-          { maxPatterns, maxRubrics },
-        );
-        recordRecallSectionMetric({
-          section: "compounding",
-          priority: "enrichment",
-          durationMs: Date.now() - t0,
-          deadlineMs: enrichmentSectionDeadlineMs,
-          source: "fresh",
-          success: true,
-        });
-        return section;
-      })(),
+      buildCompoundingRecallSection({
+        deps: this.deps,
+        record: recordRecallSectionMetric,
+        retrievalQuery,
+        deadlineMs: enrichmentSectionDeadlineMs,
+      }),
+    );
+
+    const preferencesStartedMs = performance.now();
+    const preferencesPromise = observeEnrichmentPromise(
+      buildIrcPreferencesRecallSection({
+        deps: this.deps,
+        record: recordRecallSectionMetric,
+        retrievalQuery,
+        profileStorages,
+        deadlineMs: enrichmentSectionDeadlineMs,
+      }),
     );
 
     // Start memory-boxes read in parallel with the rest of phase-1 (it can take
@@ -4855,6 +4825,19 @@ export class RecallInternalCoordinator {
         compoundingSection,
       );
     }
+    const preferencesSection = await phase2Timer.enrichment(
+      "Preferences",
+      preferencesStartedMs,
+      () => timings.preferences?.startsWith("skip") === true,
+      (onStatus) => awaitEnrichmentSection("preferences", preferencesPromise, onStatus),
+    );
+    if (preferencesSection) {
+      this.deps.appendRecallSection(
+        sectionBuckets,
+        "preferences",
+        preferencesSection,
+      );
+    }
     let curiosityFooter: string | undefined, curiosityQuestionSelected = false, curiosityFooterTruncated = false;
     const questionsEnabled = this.deps.config.injectQuestions &&
       this.deps.isRecallSectionEnabled("questions", true);
@@ -4902,7 +4885,9 @@ export class RecallInternalCoordinator {
     const timingParts = Object.entries(timings)
       .map(([k, v]) => `${k}=${v}`)
       .join(", ");
-    log.info(`recall timings: ${timingParts}`);
+    // traceId on the timings line lets a client-side timeout be matched to
+    // this recall by ID, not timestamp proximity (issue #3499).
+    log.info(`recall timings [${traceId}]: ${timingParts}`);
     emitRecallTiming(this.deps.config, {
       ...timings,
       ...phase2Timings,
@@ -4932,7 +4917,7 @@ export class RecallInternalCoordinator {
         sectionBuckets, recalledMemoryPaths,
         recalledMemoryNamespaces: episodicMemoryNamespaces,
         scopePlan, namespacesEnabled,
-        enrichmentSectionDeadlineMs, recallOuterTimeoutMs, recallStart,
+        enrichmentSectionDeadlineMs, outerDeadlineAtMs,
         recordMetric: recordRecallSectionMetric, abortSignal: options.abortSignal,
       });
     } catch (err) {
@@ -5230,7 +5215,7 @@ export class RecallInternalCoordinator {
       this.deps.trackRecallBackgroundWrite(
         this.deps.lastRecall.record({
           sessionKey,
-          query: retrievalQuery,
+          query: prompt,
           memoryIds: recalledMemoryIds,
           namespace: selfNamespace,
           recallNamespaces,
@@ -5282,7 +5267,7 @@ export class RecallInternalCoordinator {
     }
     if (sessionKey) {
       this.deps.queueEvalShadowRecall({
-        traceId,
+        traceId: evalTraceId,
         recordedAt: new Date().toISOString(),
         sessionKey,
         promptHash,

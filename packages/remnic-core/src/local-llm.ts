@@ -1,4 +1,5 @@
 import { log } from "./logger.js";
+import { isParameterConfigRejection } from "./extraction-error-classification.js";
 import { isUnsupportedJsonSchemaError } from "./fallback-llm-codex-subscription.js";
 import { estimateTokenCount } from "./token-estimate.js";
 import type { PluginConfig } from "./types.js";
@@ -8,7 +9,7 @@ import type { ModelRegistry } from "./model-registry.js";
 import { launchProcessSync } from "./runtime/child-process.js";
 import { mergeEnv, readEnvVar } from "./runtime/env.js";
 import { resolveLocalLlmCapabilities, resolvePipelineProcessingCapabilities } from "./capabilities.js";
-import { ChatTransport } from "./local-llm-transport.js";
+import { ChatTransport, routeBudgets, type ChatWireResponse } from "./local-llm-transport.js";
 import { LocalLlmRateLimitSession, resolveRateLimitSettings, isTerminalLocalLlmProxyPoolError } from "./local-llm-rate-limit.js";
 import {
   extractNonRecoverableBackendReason,
@@ -525,8 +526,7 @@ export class LocalLlmClient {
    */
   private getContextFromLmsCli(modelId: string): number | null {
     try {
-      // Check if lms CLI exists in common locations.
-      // HOME may be absent in launchd environments, so prefer the resolved helper.
+      // Prefer the resolved helper: HOME may be absent in launchd environments.
       const homeDir = this.resolveHomeDir();
       const lmsPaths = [
         this.config.localLmsCliPath || "",
@@ -541,8 +541,7 @@ export class LocalLlmClient {
         return null;
       }
 
-      // Run lms ps --json to get loaded models with context
-      // Use spawnSync with shell and explicit PATH to ensure lms can find its dependencies
+      // Run `lms ps --json` for loaded models; explicit PATH so lms finds its deps
       log.debug(`LMS CLI: running: ${lmsPath} ps --json`);
       const existingPath = readEnvVar("PATH") || "";
       const result = launchProcessSync(lmsPath, ["ps", "--json"], {
@@ -902,23 +901,12 @@ export class LocalLlmClient {
       };
       this.nativeSchemaGate.attach(requestBody, options, requestModel);
 
-      // Suppress thinking/reasoning for operations that benefit from terse,
-      // structured output. Thinking-capable models (Qwen 3.5, Gemma 4,
-      // DeepSeek) default to thinking-on via their chat template; sending
-      // `chat_template_kwargs: { enable_thinking: false }` tells the template
-      // to skip reasoning tokens. Consolidation operations on the main client
-      // intentionally keep thinking enabled so entity resolution and
-      // deduplication can use the model's reasoning path. Fast-tier callers can
-      // still force suppression per request to preserve their low-latency
-      // contract.
-      //
-      // Gate the injection on detected backend support (issue #548,
-      // Codex P1 on PR #550): `chat_template_kwargs` is an LM Studio /
-      // vLLM / llama.cpp extension, not part of standard OpenAI chat
-      // completions.  Strict OpenAI-compatible backends reject
-      // unknown fields with 400, which trips the 400-cooldown path and
-      // can effectively disable local extraction.  Fail open when the
-      // backend hasn't been positively identified as thinking-capable.
+      // Suppress thinking for operations that benefit from terse output:
+      // thinking-capable models default to thinking-on; `chat_template_kwargs:
+      // { enable_thinking: false }` skips it. Consolidation keeps thinking on;
+      // fast-tier callers can force suppression. Gate on detected backend
+      // support (issue #548): strict OpenAI backends reject the extension with
+      // 400 — fail open when unidentified.
       const shouldSuppressThinking =
         options.forceDisableThinking === true ||
         ((options.disableThinking ?? this._disableThinking) &&
@@ -930,15 +918,11 @@ export class LocalLlmClient {
       ) {
         requestBody.chat_template_kwargs = { enable_thinking: false };
       } else if (shouldSuppressThinking && this.detectedType === "ollama") {
-        // Ollama's /v1 endpoint silently drops `chat_template_kwargs` AND
-        // `enable_thinking` — the ONLY field it maps to think-off is
-        // `reasoning_effort` ("none" → ThinkValue{false} in openai.go;
-        // verified against Ollama 0.32.0 source and live probes,
-        // issue #1996). Without this, thinking-capable models (Gemma 4,
-        // Qwen 3.5+) burn 1,700-2,000 reasoning tokens per extraction on
-        // Ollama, exceed the client timeout, and retry forever. The effort
-        // is configurable via `localLlmReasoningEffort` (default "none");
-        // an empty value disables injection (pre-#1996 behavior).
+        // Ollama's /v1 endpoint silently drops `chat_template_kwargs` and
+        // `enable_thinking` — only `reasoning_effort` maps to think-off (issue
+        // #1996). Without it thinking models burn reasoning tokens per
+        // extraction and retry forever. Empty `localLlmReasoningEffort`
+        // disables injection (pre-#1996).
         const effort = this.config.localLlmReasoningEffort;
         if (effort) {
           requestBody.reasoning_effort = effort;
@@ -952,16 +936,14 @@ export class LocalLlmClient {
       // Avoid logging request bodies by default (can contain sensitive user content).
       log.debug(`local LLM: request body length=${requestBodyJson.length}`);
 
-      const effectiveTimeoutMs =
-        typeof options.timeoutMs === "number"
-          ? Math.min(this.config.localLlmTimeoutMs, options.timeoutMs)
-          : this.config.localLlmTimeoutMs;
+      // Extraction floors its dispatcher inactivity budgets at fifteen minutes
+      // (issue #2148 root cause); the sizing lives with the transport budgets.
+      const { effectiveTimeoutMs, transportBudgetMs } = routeBudgets(operation, this.config.localLlmTimeoutMs, options.timeoutMs);
       const maxAttempts = 1 + Math.max(0, this.config.localLlmRetry5xxCount);
-      // COS-447: rate-limit responses (429/503/408, LiteLLM cooldown) get
-      // their own retry budget with exponential full-jitter backoff, and a
-      // process-wide semaphore caps concurrent HTTP attempts across clients.
-      // Waits are bounded by the request timeout so a short caller budget
-      // (e.g. rerankTimeoutMs) is never stretched by a long cooldown.
+      // COS-447: rate-limit responses (429/503/408, LiteLLM cooldown) get their
+      // own retry budget with exponential full-jitter backoff, and a process-wide
+      // semaphore caps concurrent HTTP attempts. Waits stay bounded by the
+      // request timeout so a short caller budget is never stretched.
       const rateLimit = new LocalLlmRateLimitSession(
         formatLocalLlmPoolKey(chatUrl, operation),
         resolveRateLimitSettings(this.config),
@@ -969,7 +951,7 @@ export class LocalLlmClient {
         effectiveTimeoutMs,
       );
       let lastRateLimitDelayMs: number | null = null;
-      let response: Response | null = null, responseBody = "";
+      let response: ChatWireResponse | null = null, responseBody = "";
       let lastAbortError: Error | null = null;
       for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
         response = null;
@@ -980,8 +962,10 @@ export class LocalLlmClient {
           log.warn(gate.reason === "queue"
             ? `local LLM concurrency queue exceeded the ${effectiveTimeoutMs}ms request budget; skipping request (op=${operation})`
             : `local LLM rate-limit backoff active (${gate.remainingMs}ms remaining); skipping request (op=${operation})`);
-          if (options.failureDiag)
+          if (options.failureDiag) {
             options.failureDiag.lastError = Object.assign(new Error("local LLM rate limited"), { status: 429 });
+            options.failureDiag.sawTransientAttempt = true;
+          }
           return null;
         }
         if (gate.kind === "aborted") return null;
@@ -998,12 +982,12 @@ export class LocalLlmClient {
         }
         const attemptTimeout = setTimeout(() => attemptAbort.abort(), effectiveTimeoutMs);
         const routingHeaders = buildLocalLlmRoutingHeaders(operation, options.priority);
-        const postAttempt = (bodyJson: string): Promise<Response> => this.chatTransport.post({
+        const postAttempt = (bodyJson: string): Promise<ChatWireResponse> => this.chatTransport.post({
           url: chatUrl,
           headers: this.buildRequestHeaders(routingHeaders),
           body: bodyJson,
           signal: attemptAbort.signal,
-          budgetMs: this.config.localLlmTimeoutMs,
+          budgetMs: transportBudgetMs,
         });
         try {
           response = await postAttempt(requestBodyJson);
@@ -1033,8 +1017,12 @@ export class LocalLlmClient {
             log.debug(`local LLM failed to read ${response.status} response body: ${options.redactProviderErrors ? "details redacted" : error.message}`);
           } else {
             response = null;
-            if (!isAbortError(err)) throw err;
+            if (!isAbortError(err)) {
+              if (options.failureDiag) options.failureDiag.sawTransientAttempt = true;
+              throw err;
+            }
             lastAbortError = error;
+            if (options.failureDiag) options.failureDiag.sawTransientAttempt = true;
             if (attempt >= maxAttempts) break;
             const backoffMs = this.config.localLlmRetryBackoffMs * attempt;
             log.warn(
@@ -1053,6 +1041,9 @@ export class LocalLlmClient {
           rateLimit.onSuccess();
           break;
         }
+        // A transient attempt stays evidence even when a later attempt fails terminally (#3757).
+        if (options.failureDiag && (response.status === 408 || response.status === 429 || response.status >= 500))
+          options.failureDiag.sawTransientAttempt = true;
         if (response.status >= 500 && attempt < maxAttempts) {
           const nonRecoverableReason = extractNonRecoverableBackendReasonFromErrorText(responseBody);
           if (nonRecoverableReason) {
@@ -1104,9 +1095,14 @@ export class LocalLlmClient {
         if (lastRateLimitDelayMs !== null)
           log.warn(`local LLM rate-limit retries exhausted: op=${operation} retries=${rateLimit.retryCount} nextBackoffMs=${lastRateLimitDelayMs}`);
         let reason = "";
+        let providerMessage: string | undefined;
+        let providerCode: string | undefined;
         try {
-          const parsed = JSON.parse(responseBody) as { error?: { message?: string } };
-          reason = parsed?.error?.message ? ` — ${parsed.error.message}` : "";
+          // SAFETY: OpenAI-compatible error envelope; optional fields read defensively.
+          const parsed = JSON.parse(responseBody) as { error?: { message?: string; code?: unknown } };
+          providerMessage = parsed?.error?.message;
+          providerCode = parsed?.error?.code === undefined ? undefined : String(parsed.error.code);
+          reason = providerMessage ? ` — ${providerMessage}` : "";
         } catch {
           if (!options.redactProviderErrors) log.debug(`local LLM error body: ${responseBody.slice(0, 500)}`);
         }
@@ -1140,10 +1136,14 @@ export class LocalLlmClient {
         } else {
           this.consecutive400s = 0;
         }
-        if (options.failureDiag)
-          options.failureDiag.lastError = Object.assign(new Error("local LLM http failure"), {
-            status: response.status,
-          });
+        if (options.failureDiag) {
+          const lastError = Object.assign(new Error("local LLM http failure"), { status: response.status });
+          // Tag a parameter-refusing rejection so classification parks the
+          // window as a config failure; sanitized — no provider text (#3757).
+          if (isParameterConfigRejection({ code: providerCode, message: providerMessage }))
+            Object.assign(lastError, { code: "unsupported_parameter" });
+          options.failureDiag.lastError = lastError;
+        }
         return null;
       }
       this.consecutive400s = 0;
