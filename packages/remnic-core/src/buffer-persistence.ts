@@ -52,6 +52,16 @@ export const BUFFER_SESSION_DEFER_MIN_BYTES = 8 * 1024 * 1024;
 /** A session past the size floor is rewritten at most once per this interval. */
 export const BUFFER_SESSION_DEFER_INTERVAL_MS = 60_000;
 
+/**
+ * The admission-idempotency metadata file is rewritten at most once per this
+ * interval on steady-state passes (COS-825: it is ~1.16 MB and every observe
+ * marks it dirty, so under fleet load it was re-serialized ~4x/s). The keys
+ * stay in memory until the coalesced write lands; the pass arms
+ * deferredRetryDelayMs so the tail write happens even if observes stop, and
+ * durability barriers (allowDeferral omitted/false) always write immediately.
+ */
+export const ADMISSION_IDEMPOTENCY_PERSIST_INTERVAL_MS = 1_000;
+
 export interface BufferPersistOptions {
   /** Injectable clock (monotonic ms) for tests. */
   now?: () => number;
@@ -66,6 +76,13 @@ export interface BufferPersistOptions {
    * memory until the next pass or a forced flush.
    */
   allowDeferral?: boolean;
+  /**
+   * COS-825 subset barrier: sessions in this set always write now, even on an
+   * allowDeferral pass. The observe path forces exactly the sessions it
+   * admitted so their turns are durable before the ack, while other dirty
+   * sessions keep their rate-limited cadence.
+   */
+  forceKeys?: ReadonlySet<string>;
 }
 
 /** Approximate serialized size of one session file without stringifying it. */
@@ -92,20 +109,26 @@ export interface BufferSessionPersistenceOptions {
   now?: () => number;
   /** Test seam: override BUFFER_SESSION_DEFER_INTERVAL_MS. */
   deferIntervalMs?: number;
+  /** Test seam: override ADMISSION_IDEMPOTENCY_PERSIST_INTERVAL_MS. */
+  admissionPersistIntervalMs?: number;
 }
 
 export class BufferSessionPersistence {
   private readonly dirty = new Set<string>();
   private readonly deleted = new Set<string>();
   private admissionIdempotencyDirty = false;
+  /** Last successful admission-idempotency write (rate-limit bookkeeping, COS-825). */
+  private lastAdmissionPersistAt?: number;
   /** Last successful session-file write per key (deferral bookkeeping, #3389). */
   private readonly lastPersistedAt = new Map<string, number>();
   private readonly clock: () => number;
   private readonly deferIntervalMs: number;
+  private readonly admissionPersistIntervalMs: number;
 
   constructor(options: BufferSessionPersistenceOptions = {}) {
     this.clock = options.now ?? (() => performance.now());
     this.deferIntervalMs = options.deferIntervalMs ?? BUFFER_SESSION_DEFER_INTERVAL_MS;
+    this.admissionPersistIntervalMs = options.admissionPersistIntervalMs ?? ADMISSION_IDEMPOTENCY_PERSIST_INTERVAL_MS;
   }
 
   markDirty(key: string): void {
@@ -156,13 +179,22 @@ export class BufferSessionPersistence {
     const deleteSession = storage.deleteBufferSession?.bind(storage);
     if (!saveSession || !deleteSession) {
       await storage.saveBuffer(state);
+      let admissionDeferredMs: number | undefined;
       if (this.admissionIdempotencyDirty && storage.saveBufferAdmissionIdempotency) {
-        await storage.saveBufferAdmissionIdempotency(state);
+        const nowMs = (opts?.now ?? this.clock)();
+        const since = this.lastAdmissionPersistAt === undefined ? Infinity : nowMs - this.lastAdmissionPersistAt;
+        if (opts?.allowDeferral === true && since < this.admissionPersistIntervalMs) {
+          admissionDeferredMs = this.admissionPersistIntervalMs - since;
+        } else {
+          await storage.saveBufferAdmissionIdempotency(state);
+          this.admissionIdempotencyDirty = false;
+          this.lastAdmissionPersistAt = nowMs;
+        }
       }
       this.dirty.clear();
       this.deleted.clear();
-      this.admissionIdempotencyDirty = false;
-      return { handedOver: [], drainedTurns, deferred: [] };
+      if (admissionDeferredMs === undefined) this.admissionIdempotencyDirty = false;
+      return { handedOver: [], drainedTurns, deferred: [], deferredRetryDelayMs: admissionDeferredMs };
     }
     const now = opts?.now ?? this.clock;
     const handedOver: string[] = [];
@@ -180,7 +212,7 @@ export class BufferSessionPersistence {
         this.markDeleted(key);
         continue;
       }
-      if (opts?.allowDeferral === true && key !== reconcile?.key) {
+      if (opts?.allowDeferral === true && !opts.forceKeys?.has(key) && key !== reconcile?.key) {
         const last = this.lastPersistedAt.get(key);
         if (
           last !== undefined &&
@@ -218,13 +250,29 @@ export class BufferSessionPersistence {
     // #3368: never persist admission keys while session bodies are still deferred —
     // a crash after the key lands but before the deferred rewrite would make a
     // same-key retry swallow the unwritten turns.
+    let admissionDeferredMs: number | undefined;
     if (this.admissionIdempotencyDirty && deferred.length === 0 && storage.saveBufferAdmissionIdempotency) {
-      await storage.saveBufferAdmissionIdempotency(state);
-      this.admissionIdempotencyDirty = false;
+      // COS-825: steady-state passes coalesce this ~1.16 MB rewrite to at most
+      // one per interval; the tail write arms deferredRetryDelayMs so it lands
+      // even if observes stop. Barriers (allowDeferral omitted) always write.
+      const since = this.lastAdmissionPersistAt === undefined ? Infinity : now() - this.lastAdmissionPersistAt;
+      if (opts?.allowDeferral === true && since < this.admissionPersistIntervalMs) {
+        admissionDeferredMs = this.admissionPersistIntervalMs - since;
+      } else {
+        await storage.saveBufferAdmissionIdempotency(state);
+        this.admissionIdempotencyDirty = false;
+        this.lastAdmissionPersistAt = now();
+      }
     }
     const outcome: BufferPersistOutcome = { handedOver, drainedTurns, deferred };
     if (deferred.length > 0 && nextEligibleAt !== undefined) {
       outcome.deferredRetryDelayMs = Math.max(0, nextEligibleAt - now());
+    }
+    if (admissionDeferredMs !== undefined) {
+      const retry = Math.max(0, admissionDeferredMs);
+      if (outcome.deferredRetryDelayMs === undefined || retry < outcome.deferredRetryDelayMs) {
+        outcome.deferredRetryDelayMs = retry;
+      }
     }
     return outcome;
   }

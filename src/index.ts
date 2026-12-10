@@ -4,7 +4,7 @@ import type { OpenClawPluginApi } from "openclaw/plugin-sdk";
 import OpenAI from "openai";
 import { createRequire } from "node:module";
 import { createHash } from "node:crypto";
-import { parseConfig } from "@remnic/core/config";
+import { HOURLY_SUMMARY_CRON_TZ, parseConfig } from "@remnic/core/config";
 import { initLogger, log } from "@remnic/core/logger";
 import {
   detectSdkCapabilities,
@@ -230,6 +230,10 @@ export type HourlySummaryCronJobsLoadResult =
   | { status: "invalid"; error: Error }
   | { status: "loaded"; jobsData: HourlySummaryCronJobsData };
 
+// Tests build/inspect these jobs; keep the contract importable without
+// widening the mutable Record declaration above.
+export type { HourlySummaryCronJob };
+
 function isRecordLike(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -293,7 +297,7 @@ export async function loadHourlySummaryCronJobsData(
  */
 type HourlySummaryCronConfig = Pick<
   ReturnType<typeof parseConfig>,
-  "summaryModel" | "taskModelChain" | "gatewayConfig"
+  "summaryModel" | "taskModelChain" | "gatewayConfig" | "hourlySummaryIntervalHours"
 >;
 
 /**
@@ -367,8 +371,13 @@ export function buildHourlySummaryCronJob(
     updatedAtMs: opts.nowMs,
     schedule: {
       kind: "cron",
-      expr: `${opts.minute} * * * *`, // Every hour at the given minute
-      tz: "America/Chicago",
+      // COS-825: hourlySummaryIntervalHours (default 1) steps the cadence;
+      // 4 fires every 4 hours at the same minute.
+      expr:
+        cfg.hourlySummaryIntervalHours > 1
+          ? `${opts.minute} */${cfg.hourlySummaryIntervalHours} * * *`
+          : `${opts.minute} * * * *`,
+      tz: HOURLY_SUMMARY_CRON_TZ,
     },
     sessionTarget: "isolated",
     wakeMode: "now",
@@ -408,6 +417,13 @@ export function buildHourlySummaryCronJob(
  * restarts and never clobbers a user's schedule/delivery customizations.
  * Exported for testing.
  */
+/** Runtime view of a cron job's schedule object (jobs.json is operator-editable). */
+interface CronScheduleView {
+  kind?: string;
+  expr?: string;
+  tz?: string;
+}
+
 export function reconcileHourlySummaryCronRouting(
   existing: HourlySummaryCronJob,
   cfg: HourlySummaryCronConfig,
@@ -432,8 +448,46 @@ export function reconcileHourlySummaryCronRouting(
     curFallbacks === undefined && desiredFallbacks === undefined
       ? true
       : JSON.stringify(curFallbacks) === JSON.stringify(desiredFallbacks);
+
+  // COS-825: keep the schedule in step with hourlySummaryIntervalHours, but
+  // only inside the expression family this module generates (a minute-pinned
+  // hourly or step cron expr). A foreign customized schedule is never rewritten.
+  // SAFETY: jobs.json is operator-editable, so isRecordLike re-verifies the
+  // schedule object before the view cast; only kind/expr are read.
+  const existingSchedule = isRecordLike(existing.schedule)
+    ? (existing.schedule as CronScheduleView)
+    : undefined;
+  // SAFETY: the loader's zod schema only stores string exprs; this guard keeps
+  // a hand-edited file from crashing the family regex below.
+  const existingExpr = existingSchedule?.expr;
+  // The step ALWAYS follows hourlySummaryIntervalHours: wFC's follow-up
+  // review showed that preserving an operator/legacy step while the window
+  // shrinks to the configured cadence leaves unsummarized hours (a 42 */4
+  // job kept */4 at interval 1 and 3 of 4 hours were never summarized).
+  // hourlySummaryIntervalHours is the authoritative cadence control; the
+  // tz still migrates to the fixed-offset zone for in-family exprs.
+  const ownedExpr =
+    existingSchedule?.kind === "cron" && existingExpr !== undefined
+      ? /^(\d{1,2}) (?:\*|\*\/\d{1,3}) \* \* \*$/.exec(existingExpr)
+      : null;
+  const desiredExpr =
+    ownedExpr === null
+      ? undefined
+      : cfg.hourlySummaryIntervalHours > 1
+        ? `${ownedExpr[1]} */${cfg.hourlySummaryIntervalHours} * * *`
+        : `${ownedExpr[1]} * * * *`;
+  // wFC review: a tz difference counts too - an in-family job installed with
+  // the legacy America/Chicago tz must be moved to the fixed-offset zone or
+  // its DST grid still diverges from the elapsed-hour summary windows.
+  const scheduleNeedsUpdate =
+    desiredExpr !== undefined &&
+    (existingExpr !== desiredExpr || existingSchedule?.tz !== HOURLY_SUMMARY_CRON_TZ);
+
   const changed =
-    curRoot !== desiredModel || curPayloadModel !== desiredModel || !fallbacksEqual;
+    curRoot !== desiredModel ||
+    curPayloadModel !== desiredModel ||
+    !fallbacksEqual ||
+    scheduleNeedsUpdate;
 
   if (!changed) return { changed: false, job: existing };
 
@@ -442,11 +496,14 @@ export function reconcileHourlySummaryCronRouting(
   if (desiredFallbacks === undefined) delete payload.fallbacks;
   else payload.fallbacks = desiredFallbacks;
 
-  const job: Record<string, unknown> = {
+  const job: HourlySummaryCronJob = {
     ...existing,
     payload,
     updatedAtMs: opts.nowMs,
   };
+  if (scheduleNeedsUpdate && existingSchedule !== undefined) {
+    job.schedule = { ...existingSchedule, expr: desiredExpr, tz: HOURLY_SUMMARY_CRON_TZ };
+  }
   if (desiredModel === undefined) delete job.model;
   else job.model = desiredModel;
 
@@ -1396,9 +1453,18 @@ const pluginDefinition = {
         }));
       void migrationPromise;
     }
-    // Workaround: Load config from file since gateway may not pass it.
-    // Pass serviceId so shim installs prefer their own entry (#403).
-    const fileConfig = loadPluginConfigFromFile(serviceId);
+    // Prefer the gateway-passed config snapshot; openclaw.json is read only
+    // when the host did not pass an entry (#3612/#3613). api.config carries
+    // the same operator-authored entry the file holds — slot → preferred →
+    // canonical → legacy resolution is shared with the file loader (#403).
+    const gatewayPluginEntry = resolveRemnicOpenClawPluginEntry(
+      api.config,
+      serviceId,
+    );
+    const gatewayEntryConfig = gatewayPluginEntry?.["config"];
+    const fileConfig = isRecordLike(gatewayEntryConfig)
+      ? gatewayEntryConfig
+      : loadPluginConfigFromFile(serviceId);
     const openclawFlushPlanProcessingEnabled = resolveOpenClawFlushPlanProcessingEnabledFromConfig(fileConfig, api.pluginConfig);
     // Capture which keys the runtime layer (api.pluginConfig) explicitly
     // set so the emit-legacy-tools resolvers can distinguish a deliberate
@@ -1450,11 +1516,16 @@ const pluginDefinition = {
     log.debug(
       `init llm routing (modelSource=${cfg.modelSource}, localLlmEnabled=${cfg.localLlmEnabled}${cfg.localLlmFastEnabled ? `, fastLlm=${cfg.localLlmFastModel || "(primary)"}` : ""})`,
     );
-    const fileBackedRawRuntimeConfig = loadRawConfigFromFile();
-    const rawRuntimeConfig =
-      api.config && typeof api.config === "object"
-        ? (api.config as Record<string, unknown>)
-        : fileBackedRawRuntimeConfig;
+    // api.config is the authoritative snapshot when the gateway passed this
+    // plugin's entry (#3612/#3613) — register() does not touch openclaw.json
+    // at all then. A snapshot that resolves no Remnic entry (e.g. a bare
+    // {plugins:{}}) did not carry the operator-authored config, so
+    // openclaw.json still loads as the per-field fallback layer and a
+    // file-backed bundled active-memory declaration keeps suppressing.
+    const gatewayRawRuntimeConfig = isRecordLike(api.config) ? api.config : undefined;
+    const fileBackedRawRuntimeConfig =
+      gatewayPluginEntry !== undefined ? undefined : loadRawConfigFromFile();
+    const rawRuntimeConfig = gatewayRawRuntimeConfig ?? fileBackedRawRuntimeConfig;
     const slotValidationMode = validateSlotSelection({
       pluginId: serviceId,
       runtimeConfig: rawRuntimeConfig,

@@ -1109,6 +1109,10 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
       this.service.setCodingContext({
         sessionKey: body.sessionKey,
         codingContext,
+        // Caller-supplied root: bind to the transport principal and mark it
+        // remote — it was resolved on the caller's host, not this filesystem.
+        authenticatedPrincipal: this.resolveRequestPrincipal(req),
+        remote: true,
       });
       this.respondJson(res, 200, { ok: true });
       return;
@@ -1567,7 +1571,7 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
         );
       }
       try {
-        const summaries = await this.service.wearablesSync({ source, date, days, forceMemories: body.forceMemories === true, ...this.wearablesScope(req, optionalQueryString(body.namespace, "namespace"), optionalQueryString(body.sessionKey, "sessionKey")) });
+        const summaries = await this.service.wearablesSync({ source, date, days, signal: abortSignal, forceMemories: body.forceMemories === true, ...this.wearablesScope(req, optionalQueryString(body.namespace, "namespace"), optionalQueryString(body.sessionKey, "sessionKey")) });
         this.respondJson(res, 200, { summaries });
       } catch (err) {
         if (this.respondWearablesError(res, err)) return;
@@ -3402,6 +3406,14 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
     res.statusCode = status;
     res.setHeader("content-type", "application/json; charset=utf-8");
     res.setHeader("content-length", String(Buffer.byteLength(body)));
+    // An early answer (a 413/400 thrown before the body was fully read)
+    // leaves request bytes on the wire — the connection cannot carry a next
+    // request, so say so: a keep-alive client must not hand this socket to
+    // its next call or that call dies unread.
+    if (res.req?.complete === false) {
+      res.setHeader("connection", "close");
+      res.shouldKeepAlive = false;
+    }
     const cid = currentCorrelationId();
     if (cid) {
       res.setHeader("x-request-id", cid);
@@ -3914,16 +3926,38 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
   protected ensureWriteRateLimitAvailable(req?: IncomingMessage): void {
     if (!req) {
       if (!this.writeLimiter.hasCapacity()) {
-        throw new HttpError(429, "write_rate_limited", "write_rate_limited");
+        throw new HttpError(429, "write_rate_limited", "write_rate_limited",
+          this.writeRateLimitDetails(req));
       }
       return;
     }
     if (this.pendingWriteQuotas.has(req)) return;
     const reservation = this.writeLimiter.reserve(this.principalForRateLimit(req));
     if (!reservation) {
-      throw new HttpError(429, "write_rate_limited", "write_rate_limited");
+      throw new HttpError(429, "write_rate_limited", "write_rate_limited",
+        this.writeRateLimitDetails(req));
     }
     this.pendingWriteQuotas.set(req, reservation);
+  }
+
+  /**
+   * Client-facing wait hint for a refused write: the limiter's real
+   * reset, floored at 1s so sub-second leftovers still read as a delay.
+   * Observe-batch retries sleep this long OUTSIDE the session lock, so an
+   * honest window beats a fixed guess when quotas are configured wide.
+   * Undefined when only in-flight reservations block the bucket — no
+   * committed expiry exists to report, so the client keeps its fallback.
+   */
+  private writeRateLimitRetryAfterMs(req?: IncomingMessage): number | undefined {
+    const principal = req ? this.principalForRateLimit(req) : undefined;
+    const ms = this.writeLimiter.msUntilCapacity(principal);
+    return ms === undefined ? undefined : Math.max(1000, ms);
+  }
+
+  /** Error details for a refused write; absent when no reset can be reported. */
+  private writeRateLimitDetails(req?: IncomingMessage): { retryAfterMs: number } | undefined {
+    const retryAfterMs = this.writeRateLimitRetryAfterMs(req);
+    return retryAfterMs === undefined ? undefined : { retryAfterMs };
   }
 
   /** Commit a counted write at the durable boundary; consumes the request's reservation. */
@@ -3948,7 +3982,8 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
   protected reserveWriteRateLimitSlot(req?: IncomingMessage): WriteRateLimitReservation {
     const reservation = this.writeLimiter.reserve(this.principalForRateLimit(req));
     if (!reservation) {
-      throw new HttpError(429, "write_rate_limited", "write_rate_limited");
+      throw new HttpError(429, "write_rate_limited", "write_rate_limited",
+        this.writeRateLimitDetails(req));
     }
     return reservation;
   }

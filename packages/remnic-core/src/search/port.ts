@@ -143,6 +143,12 @@ export interface SearchBackendStatus {
   embeddedFiles: number | null;
 }
 
+export interface OperationalSearchHealth extends SearchBackendStatus {
+  collectionState: "present" | "missing" | "unknown";
+  /** Recheck the captured operational owner after the caller's final await. */
+  isCurrent?: () => boolean;
+}
+
 /**
  * Abstract search backend interface.
  *
@@ -166,9 +172,32 @@ export interface SearchBackend {
    */
   checkAvailability?(execution?: SearchExecutionOptions): Promise<boolean>;
   isAvailable(): boolean;
+  /**
+   * Clear the probed availability flag before a caller drops this backend
+   * (a missing collection swapped for NoopSearchBackend). It does not disable
+   * the backend's own recovery: QmdClient can still re-probe its daemon.
+   */
+  markUnavailable?(): void;
   debugStatus(): string;
+  /** Opaque current operational generation; observing it must not acquire a process. */
+  operationalHealthIdentity?(): object | null;
+  getVersionStatus?(): {
+    installedVersion: string | null;
+    supportedVersion: string;
+    supported: boolean;
+    upgradeAvailable: boolean;
+    capabilities?: { doctor?: boolean };
+  } | null;
   /** Optional embedding backlog status for health surfaces. */
   status?(): Promise<SearchBackendStatus>;
+  /**
+   * Fresh health from an already-owned operational connection only.
+   * Undefined means the optional capability is absent: use existing diagnostics.
+   */
+  readOperationalHealth?(
+    memoryDir: string,
+    execution?: SearchExecutionOptions,
+  ): Promise<OperationalSearchHealth | undefined>;
 
   // ── Search ──
   search(
@@ -211,6 +240,15 @@ export interface SearchBackend {
    * because not every backend tracks it; absent means "assume refreshed".
    */
   readonly lastUpdateRanAtMs?: number | null;
+  /**
+   * Wall-clock ms of the most recent FAILED index refresh, or null when none
+   * failed since the last reset. Optional like lastUpdateRanAtMs: update() is
+   * fail-open, so a caller compares this before and after the call to detect
+   * a failure the call swallowed.
+   */
+  readonly lastUpdateFailedAtMs?: number | null;
+  /** Clear update/embed min-interval and failure backoff so the next update() runs. */
+  resetUpdateThrottles?(): void;
   /**
    * Optional strict refresh used by callers that must know whether the backend
    * was actually refreshed before writing success markers. Ordinary update

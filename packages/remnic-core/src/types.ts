@@ -5,7 +5,7 @@ import type { LocationConfig } from "./location/types.js";
 import type { OkfConfig } from "./okf/config.js";
 import type { ActivityConfig } from "./activity/types.js";
 import type { WearablesConfig } from "./wearables/types.js";
-import type { ExtractionSpanConfig, ExtractedFactSpanRef } from "./extraction-span-config.js";
+import type { ExtractionSpanConfig, ExtractedFactSpanRef, ExtractionDemandConfig } from "./extraction-span-config.js";
 import type { ExtractionLivenessConfig } from "./extraction-liveness.js";
 import type { ExtractionFailureClass } from "./types-extraction-failure.js";
 import type { ReplicaPeersConfig } from "./replica-peers-config.js";
@@ -33,6 +33,7 @@ import type { ActionGateConfig } from "./coding/action-gate.js";
 import type { ActiveContextConfigFields } from "./active-context-config.js";
 import type { LocalLlmConfig } from "./local-llm-config.js";
 import type { SecurityConfig, OriginMetadata } from "./security/types.js";
+import type { QmdDaemonConfig } from "./config-qmd.js";
 export type MemorySubject = "user" | "agent";
 export type SubjectGuardMode = "off" | "warn" | "enforce";
 export type ReasoningEffort = "none" | "low" | "medium" | "high";
@@ -601,8 +602,8 @@ export interface CodingContext {
   branch: string | null;
   rootPath: string;
   defaultBranch: string | null;
+  remote?: boolean; // server-side marker: `rootPath` lives on the caller's host — never open on the daemon; use `codingContextLocalRoot` (#3515)
 }
-
 export type ScopeProfileLayerId = "userProject" | "teamProject" | "userGlobal" | "serverShared";
 
 export type ScopeProfilePromotionTarget = ScopeProfileLayerId | "serverShared" | "teamProject" | "userGlobal";
@@ -712,7 +713,7 @@ export interface PluginConfig
     RecallNavigationSettings,
     RecognitionTierSettings,
     SeedGraduationSettings,
-    LocalLlmConfig, OutcomeBoostConfig {
+    LocalLlmConfig, OutcomeBoostConfig, ExtractionDemandConfig, QmdDaemonConfig {
   openaiApiKey: string | undefined;
   openaiBaseUrl: string | undefined;
   backgroundGeneration?: BackgroundGenerationConfig;
@@ -727,12 +728,12 @@ export interface PluginConfig
   bufferMaxMinutes: number;
   /** Background extraction concurrency; defaults to 2. Same-buffer tasks never overlap. Applies at daemon start. */
   extractionQueueConcurrency: number;
+  /** Max queued extraction tasks before non-front enqueues are refused (#10689); concurrency bounds workers, this bounds depth. */
+  extractionQueueMaxDepth: number;
   /**
    * Debounce window (ms) for persisting the smart buffer to `state/buffer.json`
-   * (issue #1909). Steady-state buffering coalesces the whole-state serialize
-   * onto a trailing-edge timer instead of rewriting on every turn; extraction
-   * trigger/clear and shutdown still force an immediate flush. Default 3000.
-   * `0` restores the legacy save-every-turn behavior exactly.
+   * (issue #1909); trailing-edge coalescing, with an immediate flush on
+   * trigger/clear/shutdown. Default 3000. `0` = legacy save-every-turn.
    */
   bufferSaveDebounceMs: number;
   /**
@@ -803,7 +804,6 @@ export interface PluginConfig
   qmdQueryRerankEnabled: boolean;
   qmdSearchStrategy: "hybrid" | "lex-vec" | "lex";
   qmdSubprocessStrategy: "query" | "search";
-  qmdDaemonTimeoutMs: number;
   qmdIndexName?: string;
   qmdForceCpu: boolean;
   qmdGpuBackend?: "auto" | "metal" | "cuda" | "vulkan" | "false";
@@ -1071,8 +1071,8 @@ export interface PluginConfig
   /**
    * When true, recall multiplies candidate scores by the Memory Worth factor
    * from `mw_success` / `mw_fail` (see `computeMemoryWorth`): failed memories
-   * sink; neutral ones untouched (multiplier 1.0). Default false until the
-   * benchmark shows precision tie-or-win.
+   * sink; neutral ones untouched (multiplier 1.0). Default true since the
+   * #560 PR 5 bench: precision@5 0.00 to 0.60 over 50 seeded cases.
    */
   recallMemoryWorthFilterEnabled: boolean;
   /**
@@ -1447,6 +1447,8 @@ export interface PluginConfig
   memoryRedTeamBenchEnabled: boolean;
   // Harmonic retrieval foundation
   harmonicRetrievalEnabled: boolean;
+  /** COS-825: shared harmonic graph cache time-to-live in ms; writes invalidate immediately. */
+  harmonicGraphCacheTtlMs: number;
   abstractionAnchorsEnabled: boolean;
   abstractionNodeStoreDir: string;
   episodicContextEnabled: boolean;
@@ -1609,6 +1611,9 @@ export interface PluginConfig
    */
   lcmTelemetryPrefilterEnabled: boolean;
   extractionMaxTurnChars: number;
+  /** Per-call extraction prompt budget: a claim's turn list splits across
+   *  sequential extract() calls so each fits the caller's time budget. */
+  extractionPromptMaxChars: number;
   extractionMaxFactsPerRun: number;
   extractionMaxEntitiesPerRun: number;
   extractionMaxQuestionsPerRun: number;
@@ -1698,17 +1703,17 @@ export interface PluginConfig
   extractionRetryJitterRatio: number;
   /** Max attempts for a `parse_empty` fingerprint before it is long-parked. */
   extractionParseEmptyMaxAttempts: number;
+  /** Max attempts for a `provider_permanent` fingerprint before it dead-letters — recovery copy saved, marked processed. */
+  extractionProviderPermanentMaxAttempts: number;
   /** Consecutive provider failures before the circuit breaker opens. */
   extractionBreakerFailureThreshold: number;
   /** Breaker open cooldown (ms) for transient provider failures. */
   extractionBreakerCooldownMs: number;
   /** Breaker open cooldown (ms) for auth/config failures (longer — provider is misconfigured). */
   extractionBreakerAuthCooldownMs: number;
-  /** Consecutive failed extraction attempts after which the failing
-   *  trigger-drain chunk is dropped (side-file copy under `state/dropped/`). Default: `5`. */
+  /** Consecutive failed trigger-drain attempts after which the chunk is dropped (side-file copy under `state/dropped/`). Default: `5`. */
   extractionChunkDropAfterFailures: number;
-  /** Maximum rendered characters per extraction call; oversized turns split
-   *  into verbatim `extractionPartOf` parts so every part is extracted. Default: `12000`. */
+  /** Maximum rendered characters per extraction call; oversized turns split into verbatim `extractionPartOf` parts. Default: `12000`. */
   extractionCallMaxChars: number;
   // Local LLM fast tier (v9.1) — smaller model for quick ops
   localLlmFastEnabled: boolean;
@@ -1884,6 +1889,7 @@ export interface PluginConfig
   cmcBehaviorMinFrequency: number;
   cmcBehaviorMinSessions: number;
   cmcBehaviorConfidenceThreshold: number;
+  /** @deprecated No effect: lifecycle scoring has no causal impact signal (#3667). Parsed so existing configs load. */
   cmcLifecycleCausalImpactWeight: number;
 
   // PEDC (Prediction-Error-Driven Calibration) — model-user alignment
@@ -3517,8 +3523,7 @@ export interface MetaState {
   }>;
   /**
    * Per-fingerprint extraction retry/backoff state (extraction hot-loop
-   * hardening). Optional and default-safe: older meta files without it load
-   * unchanged. Bounded to the newest entries at write time.
+   * hardening). Optional and default-safe; bounded to the newest entries at write time.
    */
   extractionRetryState?: Array<{
     fingerprint: string;
@@ -3526,6 +3531,7 @@ export interface MetaState {
     nextEligibleAt: string; // ISO
     firstFailedAt: string; // ISO
     lastFailureClass: ExtractionFailureClass;
+    permanentAttempts?: number;
   }>;
 }
 

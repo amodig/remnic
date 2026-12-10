@@ -115,6 +115,7 @@ function qmdOptions(config: PluginConfig, shutdownSignal?: AbortSignal): QmdClie
     qmdSearchStrategy: config.qmdSearchStrategy,
     qmdSubprocessStrategy: config.qmdSubprocessStrategy,
     qmdDaemonTimeoutMs: config.qmdDaemonTimeoutMs,
+    qmdDaemonSlowHybridHedgeEnabled: resolveQmdCapabilities(config).qmdDaemonSlowHybridHedge,
   };
 }
 

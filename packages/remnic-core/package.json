@@ -1,6 +1,6 @@
 {
   "name": "@remnic/core",
-  "version": "10.0.163",
+  "version": "10.0.217",
   "description": "Framework-agnostic Remnic memory engine — orchestrator, storage, extraction, search, trust zones",
   "type": "module",
   "main": "dist/index.js",
@@ -30,6 +30,16 @@
       "types": "./dist/maintenance/atomic-file.d.ts",
       "remnic-source": "./src/maintenance/atomic-file.ts",
       "import": "./dist/maintenance/atomic-file.js"
+    },
+    "./admin/admin-surfaces": {
+      "types": "./dist/admin/admin-surfaces.d.ts",
+      "remnic-source": "./src/admin/admin-surfaces.ts",
+      "import": "./dist/admin/admin-surfaces.js"
+    },
+    "./admin/admin-surfaces.js": {
+      "types": "./dist/admin/admin-surfaces.d.ts",
+      "remnic-source": "./src/admin/admin-surfaces.ts",
+      "import": "./dist/admin/admin-surfaces.js"
     },
     "./abort-error": {
       "types": "./dist/abort-error.d.ts",
@@ -604,6 +614,16 @@
       "types": "./dist/coding/coding-graph-types.d.ts",
       "remnic-source": "./src/coding/coding-graph-types.ts",
       "import": "./dist/coding/coding-graph-types.js"
+    },
+    "./coding/git-context": {
+      "types": "./dist/coding/git-context.d.ts",
+      "remnic-source": "./src/coding/git-context.ts",
+      "import": "./dist/coding/git-context.js"
+    },
+    "./coding/git-context.js": {
+      "types": "./dist/coding/git-context.d.ts",
+      "remnic-source": "./src/coding/git-context.ts",
+      "import": "./dist/coding/git-context.js"
     },
     "./coding/pre-action-gate": {
       "types": "./dist/coding/pre-action-gate.d.ts",
@@ -3349,6 +3369,16 @@
       "types": "./dist/local-llm-helpers.d.ts",
       "remnic-source": "./src/local-llm-helpers.ts",
       "import": "./dist/local-llm-helpers.js"
+    },
+    "./extraction-skip-replay": {
+      "types": "./dist/extraction-skip-replay.d.ts",
+      "remnic-source": "./src/extraction-skip-replay.ts",
+      "import": "./dist/extraction-skip-replay.js"
+    },
+    "./extraction-skip-replay.js": {
+      "types": "./dist/extraction-skip-replay.d.ts",
+      "remnic-source": "./src/extraction-skip-replay.ts",
+      "import": "./dist/extraction-skip-replay.js"
     }
   },
   "files": [
@@ -3413,7 +3443,7 @@
     "core"
   ],
   "peerDependencies": {
-    "@remnic/coding-graph": "^10.0.163"
+    "@remnic/coding-graph": "^10.0.217"
   },
   "peerDependenciesMeta": {
     "@remnic/coding-graph": {

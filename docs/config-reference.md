@@ -274,8 +274,9 @@ Access-layer safety notes:
 | `triggerMode` | `smart` | `smart`, `every_n`, or `time_based` |
 | `bufferMaxTurns` | `5` | Max buffered turns before forced extraction |
 | `bufferMaxSessions` | `1000` | Distinct sessions the extraction buffer admits before backpressure; raised from 200 in #3303 so live captures survive single-worker backlog drains |
-| `bufferMaxTurnsPerSession` | `200` | Retained turns admitted per session before live backpressure (#3415 bound). A full session refuses new turns (retryable) instead of growing without bound during an outage; extraction still drains it. |
+| `bufferMaxTurnsPerSession` | `2000` | Retained turns admitted per session before live backpressure (#3415 bound). A full session refuses new turns (retryable) instead of growing without bound during an outage; extraction still drains it. |
 | `extractionQueueConcurrency` | `2` | How many background extraction tasks the daemon's queue runs at once. Defaults to two independent sessions in parallel; tasks sharing a buffer/session key never run concurrently. The per-process model limiter and foreground reservation remain unchanged. Must be a positive integer. Applied at daemon start; an explicit operator value such as `1` is preserved. |
+| `extractionQueueMaxDepth` | `256` | Max tasks the extraction queue may hold before new non-front enqueues are refused (#10689). Concurrency bounds workers, not depth: arrivals faster than the drain rate would otherwise grow the queue — and its retained turn payloads — without bound. Refused tasks settle through the same path as a stopped queue; observe transcript/LCM writes stay durable so only extraction is shed. Front (flush/preempt) tasks always admit. Must be a positive integer. Applied at daemon start. |
 | `bufferMaxMinutes` | `15` | Max minutes before forced extraction |
 | `bufferSaveDebounceMs` | `3000` | Debounce (ms) for persisting the smart buffer to `state/buffer/` (one file per session) on a trailing edge; `0` = save every turn. Extraction trigger/clear and shutdown force an immediate flush. Under sustained activity a pending save is forced after at most 5× this window so the crash-loss window stays bounded. Must be an integer in `[0, 2147483647]` (Node's 32-bit `setTimeout` limit); out-of-range / non-integer / non-numeric values are rejected at config load. |
 | `highSignalPatterns` | `[]` | Additional regex patterns for immediate extraction |
@@ -293,6 +294,7 @@ Access-layer safety notes:
 | `extractionMinChars` | `40` | Minimum buffer character count to trigger extraction |
 | `extractionMinUserTurns` | `1` | Minimum user turns in buffer before extraction |
 | `extractionMaxTurnChars` | `4000` | Truncate each turn to this many chars before sending to LLM |
+| `extractionPromptMaxChars` | `5000` | Per-call extraction prompt budget in turn-content characters; a claim whose turns exceed it splits across sequential calls, every turn kept; 0 disables chunking |
 | `extractionMaxFactsPerRun` | `12` | Cap on facts extracted per LLM call |
 | `extractionMaxEntitiesPerRun` | `6` | Cap on entities extracted per LLM call |
 | `extractionMaxQuestionsPerRun` | `3` | Cap on curiosity questions generated per LLM call |
@@ -393,6 +395,7 @@ QMD, hot facts, or default recall. See [External wiki search](external-wikis.md)
 | `qmdChunkStrategy` | `auto` | QMD chunk strategy to forward when the installed QMD supports it (`auto` or `regex`) |
 | `qmdCandidateLimit` | `(none)` | Optional QMD candidate limit forwarded to supported QMD query paths |
 | `qmdQueryRerankEnabled` | `true` | Set `false` to ask QMD to skip its built-in rerank step when supported |
+| `qmdDaemonSlowHybridHedgeEnabled` | `false` | Opt-in (alpha, #3752). Cancel a daemon query that uses models and is still running at the 10 s slow-query mark, and answer with the lex-only plan. For GPU hosts that other workloads share; leave off on CPU-only models. See [search backends](search-backends.md). |
 | `qmdIndexName` | `(none)` | Optional QMD named index forwarded as `qmd --index <name> ...` when QMD 2.5+ supports named index selection. Leave unset during upgrades unless existing QMD data is already in that named index; QMD's default data lives in `~/.cache/qmd/index.sqlite`, and changing this can point Remnic at an empty DB. |
 | `qmdForceCpu` | `false` | Set `QMD_FORCE_CPU=1` for QMD child processes to bypass GPU probing |
 | `qmdGpuBackend` | `(none)` | Optional `QMD_LLAMA_GPU` override (`auto`, `metal`, `cuda`, `vulkan`, or `false`) |
@@ -1032,11 +1035,15 @@ Set `modelSource` to `plugin` (or remove it) to restore the original behavior wh
 | `extractionRetryMaxBackoffMs` | `21600000` | Upper bound (6h) on any single backoff interval, and the long-park interval once `parse_empty` exhausts its attempt cap. |
 | `extractionRetryJitterRatio` | `0.2` | Multiplicative jitter (±ratio) applied to each backoff interval to avoid synchronized retries. |
 | `extractionParseEmptyMaxAttempts` | `3` | Attempts for a `parse_empty` fingerprint (provider responded but produced no parseable output) before it is long-parked for `extractionRetryMaxBackoffMs`. Still never marked processed. |
+| `extractionProviderPermanentMaxAttempts` | `3` | Attempts for a `provider_permanent` fingerprint (a thrown, status-bearing 400/413/422 input refusal that a resend of the identical request can never fix) before it is dead-lettered: a dropped-chunk recovery copy is saved under `state/dropped/`, the fingerprint is marked processed, and the window stops retrying, so a poisoned item cannot loop the buffer drain forever. The class also covers a gateway `http_error` fallback carrying a refusal status and, on the no-fallback path, a local endpoint's status-bearing HTTP rejection (`LocalLlmRejectedError` with a 400/413/422 status); with `localLlmFallback` enabled the local refusal is discarded and the gateway outcome decides the class instead. Two refusal shapes stay out of the class: a parameter/config 400 (an unsupported or unknown request parameter — `auth_config`, the setup's problem) and a refusal recorded alongside a transient sibling attempt in the model chain (`provider_retryable`, not conclusive). Statusless errors stay retryable and a statusless unusable local reply stays `parse_empty`. |
 | `extractionBreakerFailureThreshold` | `5` | Consecutive provider failures before the process-level circuit breaker opens and short-circuits extraction for all fingerprints. |
 | `extractionBreakerCooldownMs` | `300000` | Breaker open cooldown (5m) for transient provider failures (429/5xx/network). A half-open probe after cooldown closes the breaker on one success. |
 | `extractionBreakerAuthCooldownMs` | `1800000` | Breaker open cooldown (30m) for auth/config failures (401/403 or "no models configured"), which open the breaker immediately instead of hot-looping. |
 | `extractionChunkDropAfterFailures` | `5` | Consecutive failed trigger-drain extraction attempts after which the failing buffer chunk is dropped (a JSON copy is saved under `state/dropped/` first) so a session whose window never extracts cannot stall its buffer forever. Only failures that are the chunk's own count: an empty or unparseable answer, and (local model) an answer that is unusable or an HTTP 400, 413 or 422. An outage never counts: provider errors, timeouts, 429, 5xx, an unreachable local endpoint, and auth or configuration failures (including 401, 403, 404, 405 and 410 from a local endpoint). The counts live in memory, so a restart starts them again from zero. |
 | `extractionCallMaxChars` | `12000` | Maximum rendered characters sent per extraction call, applied at the min(cap, model budget) seam so a call fits the model's output limit. A turn longer than the render clamp splits into ordered verbatim part copies marked `extractionPartOf` (sentence/paragraph boundaries only, at most 8 parts; a clamped parent leaves the buffer through the dropped-chunk recovery copy with its full content). The parent clears only when its last part drains — nothing is dropped. Exemption: forced attempts (`forceExtractionAttempt`) and fail-closed flushes (`failOnExtractionFailure`) send the window as one atomic call and do not split or chunk, so they can exceed this cap; those callers choose call atomicity explicitly. |
+| `extractionOversizeSkipEnabled` | `false` | COS-825 demand cut: exclude oversized observe-capture turns from LLM extraction admission (the buffered `observe` path only — host-triggered, bulk-import and immediate-replay turns are unaffected). Active only when transcript persistence is on: the transcript store is the durable copy, and with it off oversized turns are admitted as before so nothing is lost. Skipped turns stay fully stored in the transcript store; every skip is appended to `state/extraction-skipped/YYYY-MM-DD.jsonl` with session, turn index, timestamp, role, char length, transcript path, buffer path, namespace/principal pins and the transcript line's content fingerprint (sha256 of transcriptSessionKey/role/content — the persister's dedupe identity, since transcript entries carry the persister's own append time), and counted in a daemon log line, so they can be replayed later with `remnic extraction replay-skipped --date YYYY-MM-DD`. |
+| `extractionOversizeMaxChars` | `6000` | Turn length above which an observe turn counts as oversized for `extractionOversizeSkipEnabled`. The default is data-derived: >6000 chars was 6.4% of sampled observe turns carrying 47.6% of their characters, and `extractionCallMaxChars` truncates beyond that anyway. |
+| `extractionOversizeSampleRate` | `0` | Share (0..1) of oversized turns deterministically kept in extraction despite the skip, hashed from the turn identity (fingerprint, or session + role + content digest when no fingerprint exists) so a turn decides the same way on every restart AND across client retries that re-stamp the capture timestamp. `0` skips all oversized turns; `1` keeps all (skip off in practice). |
 | `localLlmMaxContext` | `(unset)` | Override context window size |
 | `localLlmFastEnabled` | `false` | Enable a separate fast local tier for short planner/rerank/helper calls |
 | `localLlmFastModel` | `""` | Optional model id for the fast local tier |
@@ -1143,6 +1150,7 @@ See [advanced-retrieval.md](advanced-retrieval.md) for guidance.
 | `hourlySummaryCronAutoRegister` | `false` | Auto-register hourly summary cron job on gateway start |
 | `hourlySummariesExtendedEnabled` | `false` | Structured topics/decisions in hourly summaries |
 | `hourlySummariesIncludeToolStats` | `false` | Include tool usage stats in summaries |
+| `hourlySummaryIntervalHours` | `1` | COS-825: hours between hourly-summary runs; must divide 24 (1, 2, 3, 4, 6, 8, 12 or 24) so the cron hour step is uniform — e.g. 4 steps as `M */4 * * *`, and a non-divisor like 5 would wrap the day and overlap windows. The auto-registered cron runs on the fixed-offset `Etc/GMT+6` zone (no DST shifts, so the elapsed-hour summary windows stay aligned with the schedule grid) and the reconciler steps an in-family job's expr to follow `hourlySummaryIntervalHours` at startup — an operator-edited step expr is overwritten at startup, so set `hourlySummaryIntervalHours` to change the cadence instead of editing the expr. The auto-registered cron's reconciler updates an existing auto-registered schedule's routing but never a foreign customized one. The summarizer window spans the WHOLE interval — `[floor(now − interval), floor(now − interval) + interval)` — so a 4h cadence still summarizes every turn once; raise `hourlySummariesMaxTurnsPerRun` if long windows hit the per-run cap. |
 | `conversationIndexEnabled` | `false` | Index transcript chunks for semantic recall |
 | `conversationIndexBackend` | `qmd` | Conversation index backend (`qmd` for QMD collections, `faiss` for the bundled local sidecar) |
 | `conversationIndexQmdCollection` | `openclaw-engram-conversations` | QMD collection for conversation index |
@@ -1195,6 +1203,7 @@ FAISS notes:
 | `untrustedOrigins` | `["tool_output", "import:*", "unknown"]` | Origin classes that receive the authority fence during recall rendering |
 | `memoryRedTeamBenchEnabled` | `false` | Enable typed `memory-red-team` benchmark packs and status accounting for poisoning-defense regression suites |
 | `harmonicRetrievalEnabled` | `false` | Enable harmonic retrieval and construct abstraction nodes after extraction |
+| `harmonicGraphCacheTtlMs` | `300000` | Time-to-live in ms for the shared harmonic graph cache; writes invalidate it immediately. Integer in [1000, 3600000] |
 | `abstractionAnchorsEnabled` | `false` | Enable cue-anchor storage, status, and retrieval |
 | `abstractionNodeStoreDir` | `{memoryDir}/state/abstraction-nodes` | Root directory for abstraction-node artifacts |
 | `verifiedRecallEnabled` | `false` | Inject prompt-relevant memory boxes only when their cited source memories verify as non-archived episodes |
@@ -1215,7 +1224,7 @@ FAISS notes:
 Current foundation slice:
 - `openclaw engram benchmark-status` scans `benchmarks/**.json` and `runs/**.json`, validates manifests/run summaries, and reports the latest completed run.
 - When `benchmarkBaselineSnapshotsEnabled` is on, Remnic also tracks typed `baselines/*.json` artifacts under the eval store and surfaces the latest stored baseline snapshot in `openclaw engram benchmark-status`.
-- When both eval flags are on, live recall also writes `shadow/YYYY-MM-DD/<trace-id>.json` records with hashes, counts, chosen source, and recalled memory IDs.
+- When both eval flags are on, live recall also writes `shadow/YYYY-MM-DD/<sha256(trace-id)[:24]>.json` records (raw trace ID stays in the payload) with hashes, counts, chosen source, and recalled memory IDs.
 - `openclaw engram benchmark-validate <path>` validates a manifest JSON file or a pack directory with a root `manifest.json`.
 - `openclaw engram benchmark-import <path> [--force]` validates first, then imports into `benchmarks/<benchmarkId>/`.
 - `openclaw engram benchmark-baseline-snapshot --snapshot-id <id>` captures a versioned baseline snapshot of the latest completed benchmark runs under `baselines/<snapshotId>.json`.
@@ -1618,7 +1627,7 @@ retain the guarantee.
 
 | Setting | Default | Description |
 |---------|---------|-------------|
-| `memoryLifecycleLedgerCompactBytes` | `67108864` | Auto-compact `state/memory-lifecycle-ledger.jsonl` when it exceeds this many bytes, triggered off the debounced maintenance path. The compactor archives the original verbatim under `archive/memory-lifecycle-ledger/<stamp>/` before an atomic rewrite. Set `0` to disable (never coerced to a default). Default 64MB. |
+| `memoryLifecycleLedgerCompactBytes` | `67108864` | Auto-compact `state/memory-lifecycle-ledger.jsonl` when it exceeds this many bytes, triggered off the debounced maintenance path. The compactor archives the original verbatim under `archive/memory-lifecycle-ledger/<stamp>/` before an atomic rewrite. It keeps all valid history up to the read/decrypt cap, so when the compacted ledger would still be at or above this size and no row passes the cap, it skips the rewrite and the archive copy. A history that is valid and larger than this size therefore stays as it is until it nears the cap. Set `0` to disable (never coerced to a default). Default 64MB. |
 | `memoryLifecycleLedgerCompactMinIntervalMs` | `21600000` | Minimum interval between auto-compactions of the lifecycle ledger, so the heavy rebuild cannot run back-to-back. Minimum enforced at `60000` ms. Default 6 hours. |
 | `recallImpressionsRotateBytes` | `33554432` | Rotate `state/recall_impressions.jsonl` to `.1..N` once it exceeds this many bytes. The active file name and format are unchanged; only historical rows move to archives. Rotated files are excluded from offline-sync push. Set `0` to disable. Default 32MB. |
 | `recallImpressionsRotateKeep` | `5` | Number of rotated recall-impression archives to keep (`.1 .. .N`). Minimum enforced at `1` when rotation is enabled. Default 5. |
@@ -1653,7 +1662,7 @@ retain the guarantee.
 | `extractionJudgeEnabled` | `false` | Enable the LLM-as-judge post-extraction durability filter |
 | `extractionJudgeModel` | `""` | Model override for judge; empty = use configured local model |
 | `extractionJudgeBatchSize` | `20` | Max candidates per LLM batch call |
-| `extractionJudgeTimeoutMs` | `20000` | Per-call judge LLM timeout (ms); compact verdict measures 2.1-2.5 s on a small fast judge model (13-22 s, 41 s verbose, on the big shared core model) |
+| `extractionJudgeTimeoutMs` | `90000` | Per-call judge LLM timeout (ms); compact verdict measures 2.1-2.5 s on a small fast judge model (13-22 s, 41 s verbose, on the big shared core model; 20s+ per attempt under queue contention) |
 | `extractionJudgeShadow` | `false` | Shadow mode: log verdicts without filtering |
 
 ## Semantic Chunking (issue #368)
@@ -2270,6 +2279,7 @@ value matches the shipped default.
 | `extractionMinChars` | `40` | `40` |
 | `extractionMinUserTurns` | `1` | `1` |
 | `extractionMaxTurnChars` | `4000` | `4000` |
+| `extractionPromptMaxChars` | `5000` | `5000` |
 | `extractionMaxFactsPerRun` | `12` | `12` |
 | `extractionMaxEntitiesPerRun` | `6` | `6` |
 | `extractionMaxQuestionsPerRun` | `3` | `3` |
@@ -2302,6 +2312,7 @@ value matches the shipped default.
 | `extractionRetryMaxBackoffMs` | `21600000` | `21600000` |
 | `extractionRetryJitterRatio` | `0.2` | `0.2` |
 | `extractionParseEmptyMaxAttempts` | `3` | `3` |
+| `extractionProviderPermanentMaxAttempts` | `3` | `3` |
 | `extractionBreakerFailureThreshold` | `5` | `5` |
 | `extractionBreakerCooldownMs` | `300000` | `300000` |
 | `extractionBreakerAuthCooldownMs` | `1800000` | `1800000` |
@@ -2319,6 +2330,10 @@ value matches the shipped default.
 | `hourlySummariesIncludeToolStats` | `false` | `false` |
 | `hourlySummariesIncludeSystemMessages` | `false` | `false` |
 | `hourlySummariesMaxTurnsPerRun` | `200` | `200` |
+| `extractionOversizeSkipEnabled` | `false` | `false` |
+| `extractionOversizeMaxChars` | `6000` | `6000` |
+| `extractionOversizeSampleRate` | `0` | `0` |
+| `hourlySummaryIntervalHours` | `1` | `1` |
 | `conversationIndexEnabled` | `false` | `false` unless you want transcript semantic recall |
 | `conversationIndexBackend` | `qmd` | `qmd` |
 | `conversationIndexQmdCollection` | `openclaw-engram-conversations` | `openclaw-engram-conversations` |
@@ -2357,6 +2372,7 @@ value matches the shipped default.
 | `memoryPoisoningDefenseEnabled` | `false` | `false` |
 | `memoryRedTeamBenchEnabled` | `false` | `false` |
 | `harmonicRetrievalEnabled` | `false` | `false` |
+| `harmonicGraphCacheTtlMs` | `300000` | `300000` |
 | `episodicContextEnabled` | `false` | `false` |
 | `abstractionAnchorsEnabled` | `false` | `false` |
 | `abstractionNodeStoreDir` | `~/.openclaw/workspace/memory/local/state/abstraction-nodes` | `~/.openclaw/workspace/memory/local/state/abstraction-nodes` |
@@ -2537,7 +2553,7 @@ value matches the shipped default.
 | `extractionJudgeEnabled` | `false` | `false` |
 | `extractionJudgeModel` | `""` | `""` |
 | `extractionJudgeBatchSize` | `20` | `20` |
-| `extractionJudgeTimeoutMs` | `20000` | `20000` |
+| `extractionJudgeTimeoutMs` | `90000` | `90000` |
 | `extractionJudgeShadow` | `false` | `false` |
 | `semanticChunkingEnabled` | `false` | `false` |
 | `semanticChunkingConfig` | `{"targetTokens":200,"minTokens":100,"maxTokens":400,"smoothingWindowSize":3,"boundaryThresholdStdDevs":1.0,"embeddingBatchSize":32,"fallbackToRecursive":true}` | `{"targetTokens":200,"minTokens":100,"maxTokens":400,"smoothingWindowSize":3,"boundaryThresholdStdDevs":1.0,"embeddingBatchSize":32,"fallbackToRecursive":true}` |

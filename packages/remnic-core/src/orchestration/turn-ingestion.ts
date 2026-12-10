@@ -45,10 +45,11 @@ import { groupTurnsByExtractionScope, bufferTurnsEqual } from "../buffer-turn-he
 import { ingestReplayBatchBuffered } from "./turn-ingestion-buffered.js";
 import { ExtractionDrain } from "./extraction-drain.js";
 import { skipClaimedSession } from "./buffer-drain-gate.js";
-import { queueBufferedCaptureScopeGroups, type CaptureScopeGroupQueueOptions, type ExtractionTaskExecutionContext } from "./extraction-task-queueing.js";
+import { createPendingScopeTask, fanOutPendingSettlers, firePendingDurableCommits, PendingScopeRegistry, queueBufferedCaptureScopeGroups, pendingScopeKey, type CaptureScopeGroupQueueOptions, type ExtractionTaskExecutionContext, type PendingScopeTask } from "./extraction-task-queueing.js";
 import { automaticSnapshotSharingEligible, ExtractionSnapshotSharingRegistry, materializeChain, type SnapshotChain } from "./extraction-queue-snapshot-sharing.js";
 import { resolveScopeProfilePlan, type ResolvedScopeProfilePlan, hasExplicitNamespacePolicy } from "../namespaces/scope-profiles.js";
 import { resolveCodingNamespaceOverlay, combineNamespaces } from "../coding/coding-namespace.js";
+import { reauthorizeCaptureTurns } from "./extraction-capture-reauth.js";
 import { canWriteNamespace, defaultNamespaceForPrincipal } from "../namespaces/principal.js";
 import { resolvePrincipal } from "../namespaces/principal.js";
 import {
@@ -159,6 +160,13 @@ export class TurnIngestionCoordinator {
   private readonly drain: ExtractionDrain; // chunked trigger-drain (extraction-drain.ts)
   /** Queued automatic-snapshot chains: bounded-queue retention via structural sharing. */
   readonly snapshotSharing = new ExtractionSnapshotSharingRegistry();
+  /**
+   * Unstarted automatic tasks later same-scope enqueues fold into (#3701):
+   * keyed by scope + execution signature, an entry leaves the map when its
+   * task starts (its window freezes) or settles early. Claim-backed
+   * contexts, replay, import, and force-flush are never registered here.
+   */
+  private readonly pendingScopes = new PendingScopeRegistry();
   constructor(private readonly deps: TurnIngestionDeps) {
     this.drain = new ExtractionDrain(deps);
   }
@@ -284,6 +292,8 @@ export class TurnIngestionCoordinator {
       onExtractionQueued?: (extraction: Promise<void>) => void;
       /** #3368: durable observe retry — skip buffer add when key already admitted. */
       bufferAdmissionIdempotencyKey?: string;
+      transcriptDurableByTurn?: readonly boolean[];
+      failOnExtractionFailure?: boolean;
       /**
        * #3251: the ALREADY-resolved native coding context for this capture
        * (buffered mode). Pinned on the durable turns so drains re-resolve
@@ -317,6 +327,10 @@ export class TurnIngestionCoordinator {
         sourceFormat: turn.sourceFormat,
         sourceConnector: turn.sourceConnector,
         ...(turn.originRole ? { originRole: turn.originRole } : {}),
+        replayCapture: turn.replayCapture === true || undefined,
+        codingContext: turn.codingContext,
+        scopeProfileIdentity: turn.scopeProfileIdentity,
+        writeNamespaceOverride: turn.writeNamespaceOverride,
       });
       bySession.set(key, list);
     }
@@ -369,41 +383,47 @@ export class TurnIngestionCoordinator {
       }
     }
 
-    const replayTasks = replaySlices
-      .sort((a, b) => {
-        if (a.targetValidAtMs < b.targetValidAtMs) return -1;
-        if (a.targetValidAtMs > b.targetValidAtMs) return 1;
-        if (a.order === b.order) return 0;
-        return a.order < b.order ? -1 : 1;
-      })
-      .map(
-        ({ bufferKey, turns: sessionSlice }) =>
-          new Promise<void>((resolve, reject) => {
-            void this.deps.queueBufferedExtraction(sessionSlice, "trigger_mode", {
-              skipDedupeCheck: true,
-              forceExtractionAttempt: true,
-              clearBufferAfterExtraction: false,
-              skipCharThreshold: true,
-              skipUserTurnThreshold: true,
-              bufferKey,
-              extractionDeadlineMs: options.deadlineMs,
-              abortSignal: options.abortSignal,
-              writeNamespaceOverride: options.writeNamespaceOverride,
-              principalOverride: options.principalOverride,
-              scopeProfileWritePlan: options.scopeProfileWritePlan,
-              onTaskSettled: (err) => (err ? reject(err) : resolve()),
-            }).catch(reject);
-          }),
-      );
-    if (replayTasks.length > 0) {
-      const settled = await Promise.allSettled(replayTasks);
-      const firstRejected = settled.find(
-        (result): result is PromiseRejectedResult =>
-          result.status === "rejected",
-      );
-      if (firstRejected) {
-        throw firstRejected.reason;
-      }
+    // #3532's bounded queue runs different-key slices in parallel, so firing
+    // every sorted slice at once lets a later one extract before an earlier
+    // one stalls mid-flight. Submit them one at a time — the same serialized
+    // slice loop ingestBulkImportBatch uses — so the global source-valid_at
+    // order is the execution order, not just the enqueue order.
+    const sortedSlices = replaySlices.sort((a, b) => {
+      if (a.targetValidAtMs < b.targetValidAtMs) return -1;
+      if (a.targetValidAtMs > b.targetValidAtMs) return 1;
+      if (a.order === b.order) return 0;
+      return a.order < b.order ? -1 : 1;
+    });
+    for (const { bufferKey, turns: sessionSlice } of sortedSlices) {
+      await new Promise<void>((resolve, reject) => {
+        void this.deps.queueBufferedExtraction(sessionSlice, "trigger_mode", {
+          skipDedupeCheck: true,
+          forceExtractionAttempt: true,
+          clearBufferAfterExtraction: false,
+          skipCharThreshold: true,
+          skipUserTurnThreshold: true,
+          bufferKey,
+          extractionDeadlineMs: options.deadlineMs,
+          failOnExtractionFailure: options.failOnExtractionFailure === true,
+          abortSignal: options.abortSignal,
+          writeNamespaceOverride: options.writeNamespaceOverride,
+          principalOverride: options.principalOverride,
+          scopeProfileWritePlan: options.scopeProfileWritePlan,
+          // A SKIPPED result (claimed_by_buffer_drain etc.) is not an
+          // extraction: under failOnExtractionFailure it rejects so replay
+          // never marks unextracted turns complete (review).
+          onTaskSettled: (err, result) =>
+            err ||
+            (options.failOnExtractionFailure === true && result !== undefined && result.status !== "completed")
+              ? reject(
+                  err ??
+                    new Error(
+                      `replay extraction did not complete: ${result?.status ?? "unknown"}${result?.reason ? ` (${result.reason})` : ""}`,
+                    ),
+                )
+              : resolve(),
+        }).catch(reject);
+      });
     }
   }
 
@@ -745,9 +765,12 @@ export class TurnIngestionCoordinator {
     // The execution context owns the gate's buffer view: a claim-backed task
     // reads its own claim (never "claimed"), not the live buffer's gate.
     if (skipClaimedSession(options.execution?.buffer ?? this.deps.buffer, bufferKey, (result) => options.onTaskSettled?.(undefined, result))) return;
+    // Peek only: the fingerprint commits after the queue accepts the task,
+    // so a refused enqueue leaves no marker and a later heartbeat with the
+    // same turns can retry once capacity returns.
     if (
       !options.skipDedupeCheck &&
-      !this.deps.shouldQueueExtraction(turnsToExtract, { bufferKey })
+      !this.deps.shouldQueueExtraction(turnsToExtract, { bufferKey, commit: false })
     ) {
       log.debug(`extraction dedupe skip: preserving buffer (${reason})`);
       options.onTaskSettled?.(undefined, {
@@ -780,17 +803,42 @@ export class TurnIngestionCoordinator {
         abortHandler = undefined;
       }
     };
-    const settleTask = (
-      error?: unknown,
-      result?: ExtractionRunResult,
-    ): boolean => {
+    // #3701: same-scope automatic enqueues fold into one unstarted pending
+    // task — declared before settleTask so an early settle fans out correctly.
+    const coalesceKey =
+      automaticSnapshotSharingEligible(options) && turnsToExtract.length > 0
+        ? pendingScopeKey(bufferKey, reason, options, turnsToExtract)
+        : undefined;
+    let pendingScope: PendingScopeTask | undefined;
+    // Folded callers still waiting on the pending task's run outcome.
+    const foldedWaiting = (): boolean =>
+      pendingScope !== undefined && pendingScope.settlers.length > 0;
+    const fanOutFolded = (cause?: unknown, result?: ExtractionRunResult): void => {
+      if (pendingScope !== undefined) fanOutPendingSettlers(pendingScope, cause, result);
+    };
+    const settleTask = (cause?: unknown, result?: ExtractionRunResult): boolean => {
       if (settled) return false;
       settled = true;
       clearQueueWaitTimer();
       clearAbortListener();
-      options.onTaskSettled?.(error, result);
+      // #3701: free the coalesce slot ONLY while this task still owns it (a
+      // started task already released the key; a successor may have re-
+      // registered it). On an ERROR settle with folded callers waiting the
+      // slot stays open: the queued entry still extracts their union — the
+      // leader's abort/deadline is its own, never theirs.
+      if (pendingScope !== undefined && coalesceKey !== undefined && (cause === undefined || !foldedWaiting())) {
+        this.pendingScopes.releaseOwned(coalesceKey, pendingScope);
+      }
+      if (pendingScope !== undefined && cause === undefined) fanOutFolded(undefined, result);
+      options.onTaskSettled?.(cause, result);
       exit.settled();
       return true;
+    };
+    // The run's outcome goes to whoever still waits on it.
+    const deliverTaskOutcome = (cause?: unknown, result?: ExtractionRunResult): boolean => {
+      if (settleTask(cause, result)) return true;
+      fanOutFolded(cause, result);
+      return false;
     };
     if (options.abortSignal) {
       const signal = options.abortSignal;
@@ -823,6 +871,29 @@ export class TurnIngestionCoordinator {
     }
     if (settled) return;
     const preemptable = options.preemptable === true && options.preemptRunning !== true;
+    // #3701: an unstarted same-scope task absorbs this call's window instead
+    // of growing the FIFO — turns move into the pending task's set (never
+    // dropped, scopes never mix), this caller's settle forwards to the task's.
+    const folded =
+      coalesceKey !== undefined ? this.pendingScopes.pending(coalesceKey) : undefined;
+    if (folded !== undefined) {
+      for (const turn of turnsToExtract) {
+        if (folded.covered.addIfAbsent(turn)) folded.extras.push(turn);
+      }
+      folded.settlers.push(settleTask);
+      if (options.onDurableCommit) folded.durableCommits.push(options.onDurableCommit);
+      // The fold commits this window to the pending task, so it counts as
+      // accepted work: commit the fingerprint the peek above deferred, or a
+      // later heartbeat could re-enqueue the same window.
+      if (!options.skipDedupeCheck) {
+        this.deps.shouldQueueExtraction(turnsToExtract, { bufferKey });
+      }
+      return;
+    }
+    if (coalesceKey !== undefined) {
+      pendingScope = createPendingScopeTask(turnsToExtract);
+      this.pendingScopes.register(coalesceKey, pendingScope);
+    }
     const sharingNode =
       automaticSnapshotSharingEligible(options) && turnsToExtract.length > 0
         ? this.snapshotSharing.admit(bufferKey, turnsToExtract)
@@ -830,19 +901,31 @@ export class TurnIngestionCoordinator {
     // Discriminated source so the task closure never captures the caller's
     // snapshot array when sharing: a textual reference would retain every
     // overlapping copy and defeat the bound.
-    const queuedTurnsSource: { chain: SnapshotChain } | { direct: BufferTurn[] } =
-      sharingNode ? { chain: sharingNode } : { direct: turnsToExtract };
+    const queuedTurnsSource: { chain: SnapshotChain; extras?: BufferTurn[] } | { direct: BufferTurn[] } =
+      sharingNode ? { chain: sharingNode, extras: pendingScope?.extras } : { direct: turnsToExtract };
     const accepted = this.deps.extractionQueueCoordinator.enqueue(async (preemptHandle) => {
       exit.start();
+      // #3701: a started task's window is frozen — later same-scope turns
+      // need a subsequent pass of their own. Ownership-guarded like the
+      // settle path.
+      if (pendingScope !== undefined && coalesceKey !== undefined) {
+        this.pendingScopes.releaseOwned(coalesceKey, pendingScope);
+      }
       try {
-        await this.deps.extractionQueueCoordinator.runPreemptable(preemptHandle, preemptable, options.abortSignal, async (abortSignal) => {
-      if (settled) return;
+        // Folded callers' turns ride this entry even when the leader is
+        // gone — the leader's own abort must not kill work it no longer owns.
+        await this.deps.extractionQueueCoordinator.runPreemptable(preemptHandle, preemptable,
+          foldedWaiting() ? undefined : options.abortSignal, async (abortSignal) => {
+      // A leader that already settled leaves the entry to its folded
+      // callers: return only when nobody waits on this run.
+      if (settled && !foldedWaiting()) return;
       if (
+        !settled &&
         typeof extractionDeadlineMs === "number" &&
         extractionDeadlineMs <= Date.now()
       ) {
         settleTask(new ExtractionDeadlineError("queue_wait"));
-        return;
+        if (!foldedWaiting()) return;
       }
       clearQueueWaitTimer();
       // Execution-time claim recheck (review round): the scheduler's
@@ -854,7 +937,7 @@ export class TurnIngestionCoordinator {
       // claim-backed buffer and bypass this gate by construction.
       if (
         options.execution === undefined &&
-        skipClaimedSession(this.deps.buffer, bufferKey, (result) => settleTask(undefined, result))
+        skipClaimedSession(this.deps.buffer, bufferKey, (result) => deliverTaskOutcome(undefined, result))
       ) return;
       try {
         // #3251 shared execution boundary for accepted captures (trigger and
@@ -864,131 +947,38 @@ export class TurnIngestionCoordinator {
         // WITHOUT clearing, and the plan is never retargeted.
         let effectiveTurns =
           "chain" in queuedTurnsSource
-            ? materializeChain(queuedTurnsSource.chain)
+            ? materializeChain(queuedTurnsSource.chain).concat(queuedTurnsSource.extras ?? [])
             : queuedTurnsSource.direct;
         let effectiveScopePlan = options.scopeProfileWritePlan;
         const executionBuffer = options.execution?.buffer;
-        if (effectiveTurns.some((turn) => turn.acceptedCapture === true)) {
-          const liveTurns = (executionBuffer ?? this.deps.buffer)
-            .getTurns(bufferKey)
-            .filter((live) => effectiveTurns.some((snapshotted) => bufferTurnsEqual(live, snapshotted)));
-          if (liveTurns.length === 0) {
-            settleTask(undefined, {
+        if (
+          effectiveTurns.some((turn) => turn.acceptedCapture === true) ||
+          effectiveTurns.some((turn) => turn.replayCapture === true)
+        ) {
+          const reauth = reauthorizeCaptureTurns({
+            config: this.deps.config,
+            getBufferTurns: (key) => (executionBuffer ?? this.deps.buffer).getTurns(key),
+            bufferKey,
+            effectiveTurns,
+            scopeProfileWritePlan: options.scopeProfileWritePlan,
+            principalOverride: options.principalOverride,
+            failOnExtractionFailure: options.failOnExtractionFailure === true,
+          });
+          if (reauth.kind === "deliver") {
+            if (reauth.error) {
+              deliverTaskOutcome(reauth.error);
+              return;
+            }
+            deliverTaskOutcome(undefined, {
               status: "skipped",
-              reason: "already_drained",
+              reason: reauth.skipReason,
               persistedCount: 0,
               durableOutputCount: 0,
             });
             return;
           }
-          effectiveTurns = liveTurns;
-          // Pinned-namespace guard (#3251): if namespaces are now DISABLED, a
-          // non-default pinned namespace can no longer be honored as a
-          // separate store — skip + preserve rather than silently flattening
-          // the capture into the default store.
-          const namespacesOn = resolveNamespaceCapabilities(this.deps.config).namespaces === true;
-          const acceptedTurn = effectiveTurns.find((turn) => turn.acceptedCapture === true);
-          const pinnedNamespace = acceptedTurn?.writeNamespaceOverride;
-          // #3251: policy-preserving skips reject when the caller demands
-          // failure (forceflush) so retained cleanup never deletes preserved
-          // captures; background triggers soft-skip and keep the data.
-          const policySkipError = (reason: string): Error | undefined =>
-            options.failOnExtractionFailure === true
-              ? new Error(`accepted capture preserved: ${reason} (${bufferKey})`)
-              : undefined;
-          if (
-            !namespacesOn &&
-            pinnedNamespace !== undefined &&
-            pinnedNamespace !== this.deps.config.defaultNamespace
-          ) {
-            const err = policySkipError("pinned_namespace_unavailable");
-            if (err) { settleTask(err); return; }
-            settleTask(undefined, {
-              status: "skipped",
-              reason: "pinned_namespace_unavailable",
-              persistedCount: 0,
-              durableOutputCount: 0,
-            });
-            return;
-          }
-          // Current-policy write re-auth for pinned namespaces (#3251): the
-          // grant at capture time may have been revoked. Project-derived
-          // namespaces honor native base-inheritance (never blanket
-          // canWriteNamespace on the combined name); explicit-policy and
-          // default pins re-check directly — default may be revoked too.
-          const firstSessionKey = effectiveTurns[0]?.sessionKey ?? "";
-          const principal =
-            options.principalOverride !== undefined && options.principalOverride.length > 0
-              ? options.principalOverride
-              : resolvePrincipal(firstSessionKey, this.deps.config);
-          if (namespacesOn && pinnedNamespace !== undefined && !effectiveScopePlan) {
-            const originalContext = acceptedTurn?.codingContext ?? null;
-            const overlay = originalContext
-              ? resolveCodingNamespaceOverlay(
-                  originalContext,
-                  this.deps.config.codingMode,
-                  this.deps.config.defaultNamespace,
-                )
-              : null;
-            const baseNamespace = defaultNamespaceForPrincipal(principal, this.deps.config);
-            const projectNamespace =
-              overlay && this.deps.config.codingMode
-                ? combineNamespaces(baseNamespace, overlay.namespace)
-                : undefined;
-            const writeAuthorized =
-              projectNamespace === pinnedNamespace
-                ? hasExplicitNamespacePolicy(pinnedNamespace, this.deps.config)
-                  ? canWriteNamespace(principal, pinnedNamespace, this.deps.config)
-                  : canWriteNamespace(principal, baseNamespace, this.deps.config)
-                : canWriteNamespace(principal, pinnedNamespace, this.deps.config);
-            if (!writeAuthorized) {
-              const err = policySkipError("namespace_write_revoked");
-              if (err) { settleTask(err); return; }
-              settleTask(undefined, {
-                status: "skipped",
-                reason: "namespace_write_revoked",
-                persistedCount: 0,
-                durableOutputCount: 0,
-              });
-              return;
-            }
-          }
-          if (effectiveScopePlan) {
-            // #3251: re-resolve with the ORIGINAL coding binding (stored
-            // natively on the turn) so project-scoped captures re-authorize
-            // against CURRENT policy without losing their project identity.
-            const originalContext = acceptedTurn?.codingContext ?? null;
-            const codingOverlay = originalContext
-              ? resolveCodingNamespaceOverlay(
-                  originalContext,
-                  this.deps.config.codingMode,
-                  this.deps.config.defaultNamespace,
-                )
-              : null;
-            const fresh = resolveScopeProfilePlan({
-              config: this.deps.config,
-              principal,
-              codingContext: originalContext,
-              codingOverlay,
-            });
-            const identityHolds =
-              fresh !== null &&
-              fresh.profileId === effectiveScopePlan.profileId &&
-              fresh.writeLayer === effectiveScopePlan.writeLayer &&
-              fresh.writeNamespace === effectiveScopePlan.writeNamespace;
-            if (!identityHolds) {
-              const err = policySkipError("scope_profile_revoked");
-              if (err) { settleTask(err); return; }
-              settleTask(undefined, {
-                status: "skipped",
-                reason: "scope_profile_revoked",
-                persistedCount: 0,
-                durableOutputCount: 0,
-              });
-              return;
-            }
-            effectiveScopePlan = fresh;
-          }
+          effectiveTurns = reauth.effectiveTurns;
+          effectiveScopePlan = reauth.effectiveScopePlan;
         }
         const result = await (options.execution?.drain ?? this.drain).run(effectiveTurns, {
           clearBufferAfterExtraction:
@@ -996,8 +986,12 @@ export class TurnIngestionCoordinator {
           clearMatchingTurns: options.clearMatchingTurns === true,
           skipCharThreshold: options.skipCharThreshold ?? false,
           skipUserTurnThreshold: options.skipUserTurnThreshold ?? false,
-          deadlineMs: extractionDeadlineMs,
+          // A dead leader's deadline must not bound the folded callers' run.
+          deadlineMs: settled ? undefined : extractionDeadlineMs,
           bufferKey,
+          // Folded callers' commits fire only after the WHOLE window
+          // persists — their folded extras land in the tail chunks, so a
+          // per-chunk commit would report them durable too early.
           onDurableCommit: options.onDurableCommit,
           onBeforePersist: () => preemptHandle?.disarm(),
           abortSignal,
@@ -1007,11 +1001,15 @@ export class TurnIngestionCoordinator {
           scopeProfileWritePlan: effectiveScopePlan,
           forceExtractionAttempt: options.forceExtractionAttempt === true,
         }, preemptable, preemptHandle);
-        settleTask(undefined, result);
+        // A completed run committed the WHOLE union window (skipped/failed fire nothing).
+        if (pendingScope !== undefined && result.status === "completed") {
+          firePendingDurableCommits(pendingScope);
+        }
+        deliverTaskOutcome(undefined, result);
       } catch (err) {
         const reason = abortSignal.reason;
         const settledError = reason instanceof Error && isPreemptedExtraction(reason) ? reason : err;
-        if (settleTask(settledError)) {
+        if (deliverTaskOutcome(settledError)) {
           throw settledError;
         }
       }
@@ -1020,14 +1018,34 @@ export class TurnIngestionCoordinator {
         if (sharingNode) this.snapshotSharing.release(sharingNode);
         exit.report();
       }
-    }, { front: options.preemptRunning === true, key: bufferKey });
+    }, {
+      front: options.preemptRunning === true,
+      key: bufferKey,
+      // Claim/drain tasks (options.execution carries the claim-backed buffer)
+      // take the backlog lane: biased to fill all-but-foreground-floor slots.
+      backlog: options.execution !== undefined,
+    });
     if (!accepted) {
       if (sharingNode) this.snapshotSharing.release(sharingNode);
-      settleTask(new Error("extraction queue is stopped"));
+      // Refused either because the queue is stopped or past its depth bound
+      // (#10689) — the coordinator logs the full-queue case; settle the same
+      // either way since no entry will run this work.
+      const stoppedError = new Error("extraction queue refused task (stopped or full)");
+      settleTask(stoppedError);
+      // No entry exists to extract the union — settle folded callers now.
+      if (pendingScope !== undefined && coalesceKey !== undefined) {
+        this.pendingScopes.releaseOwned(coalesceKey, pendingScope);
+        fanOutFolded(stoppedError);
+      }
       exit.report();
       return;
     }
 
+    // Commit the dedupe fingerprint only for accepted work. The check above
+    // ran with commit:false so a refusal leaves no marker behind.
+    if (!options.skipDedupeCheck) {
+      this.deps.shouldQueueExtraction(turnsToExtract, { bufferKey });
+    }
     log.debug(`queued extraction from ${reason}`);
   }
 

@@ -28,12 +28,16 @@ import type {
 } from "./types.js";
 import { parseBackgroundGeneration } from "./background-generation-config.js";
 import { parseSearchBackend } from "./config-search-backend.js";
+import { parseExtractionDemandConfig } from "./config-extraction-demand.js";
+export { HOURLY_SUMMARY_CRON_TZ, summariesRecallLookbackHours } from "./config-extraction-demand.js";
+import { warnDeprecatedCausalImpactWeight } from "./config-deprecations.js";
 import { parseLocalLlmConfig } from "./local-llm-config.js";
 import { parseCorrectionConfig } from "./correction/correction-config.js";
 import { parseConvergeConfig } from "./converge-config.js";
 import { parseExternalWikiRecallGuard } from "./external-wiki-guard.js";
 import { log } from "./logger.js";
 import { cloneDefaultSessionObserverBands } from "./session-observer-bands.js";
+import { FALLBACK_MAX_TURNS_PER_SESSION } from "./buffer-session-cap.js";
 import { readEnvVar, resolveHomeDir } from "./runtime/env.js";
 import { normalizeEntitySchemas } from "./entity-schema.js";
 import { expandTildePath } from "./utils/path.js";
@@ -528,7 +532,6 @@ function normalizeOpenaiBaseUrl(value: string | undefined, source: "config" | "e
   while (url.endsWith("/")) url = url.slice(0, -1);
   return url;
 }
-
 
 function normalizeMemoryRelativeDir(raw: unknown, fallback: string): string {
   if (typeof raw !== "string") return fallback;
@@ -1592,12 +1595,13 @@ export function parseConfig(
     bufferMaxTurns:
       typeof cfg.bufferMaxTurns === "number" ? cfg.bufferMaxTurns : 5,
     bufferMaxSessions: parsePositiveInteger(cfg.bufferMaxSessions, "bufferMaxSessions") ?? 1000,
-    // Per-session retained-turn cap (#3415 bound). Far above the extraction
-    // trigger, so healthy sessions never touch it; a full session refuses live
-    // capture (retryable) instead of growing without bound during an outage.
-    bufferMaxTurnsPerSession: parsePositiveInteger(cfg.bufferMaxTurnsPerSession, "bufferMaxTurnsPerSession") ?? 200,
+    // Per-session retained-turn cap (#3415 bound): far above the extraction
+    // trigger; a full session refuses live capture instead of growing unbounded.
+    bufferMaxTurnsPerSession: parsePositiveInteger(cfg.bufferMaxTurnsPerSession, "bufferMaxTurnsPerSession") ?? FALLBACK_MAX_TURNS_PER_SESSION,
     extractionQueueConcurrency:
       parsePositiveInteger(cfg.extractionQueueConcurrency, "extractionQueueConcurrency") ?? 2,
+    extractionQueueMaxDepth:
+      parsePositiveInteger(cfg.extractionQueueMaxDepth, "extractionQueueMaxDepth") ?? 256,
     bufferMaxMinutes:
       typeof cfg.bufferMaxMinutes === "number" ? cfg.bufferMaxMinutes : 15,
     // Surprise-gated buffer flush (issue #563, D-MEM). See types.ts for
@@ -1690,6 +1694,7 @@ export function parseConfig(
     qmdSearchStrategy: parseQmdSearchStrategy(cfg.qmdSearchStrategy),
     qmdSubprocessStrategy: parseQmdSubprocessStrategy(cfg.qmdSubprocessStrategy),
     qmdDaemonTimeoutMs: parseQmdDaemonTimeoutMs(cfg.qmdDaemonTimeoutMs),
+    qmdDaemonSlowHybridHedgeEnabled: coerceBooleanLike(cfg.qmdDaemonSlowHybridHedgeEnabled) ?? false,
     qmdIndexName: parseOptionalNonEmptyString(cfg.qmdIndexName),
     qmdForceCpu: coerceBooleanLike(cfg.qmdForceCpu) ?? false,
     qmdGpuBackend: parseQmdGpuBackend(cfg.qmdGpuBackend),
@@ -1759,12 +1764,7 @@ export function parseConfig(
     ),
     sessionObserverBands,
     injectQuestions: cfg.injectQuestions === true,
-    commitmentDecayDays: parseIntegerAtLeast(
-      cfg.commitmentDecayDays,
-      90,
-      1,
-      "commitmentDecayDays",
-    ),
+    commitmentDecayDays: parseIntegerAtLeast(cfg.commitmentDecayDays, 90, 1, "commitmentDecayDays"),
     workspaceDir:
       typeof cfg.workspaceDir === "string" && cfg.workspaceDir.length > 0
         ? expandTildePath(cfg.workspaceDir)
@@ -2383,12 +2383,9 @@ export function parseConfig(
       ) ||
       gatewayTaskModel(explicitModel) ||
       taskModelFallback,
-    // v2.4 Extended hourly summaries (default off)
-    hourlySummariesExtendedEnabled: cfg.hourlySummariesExtendedEnabled === true,
-    hourlySummariesIncludeToolStats: cfg.hourlySummariesIncludeToolStats === true,
-    hourlySummariesIncludeSystemMessages: cfg.hourlySummariesIncludeSystemMessages === true,
-    hourlySummariesMaxTurnsPerRun:
-      typeof cfg.hourlySummariesMaxTurnsPerRun === "number" ? cfg.hourlySummariesMaxTurnsPerRun : 200,
+    // v2.4 Extended hourly summaries + COS-825 extraction demand cut
+    // (config-extraction-demand.ts).
+    ...parseExtractionDemandConfig(cfg),
     // v2.4 Conversation index (default off)
     conversationIndexEnabled: cfg.conversationIndexEnabled === true,
     conversationIndexBackend: cfg.conversationIndexBackend === "faiss" ? "faiss" : "qmd",
@@ -2479,6 +2476,8 @@ export function parseConfig(
     memoryPoisoningDefenseEnabled: cfg.memoryPoisoningDefenseEnabled === true,
     memoryRedTeamBenchEnabled: cfg.memoryRedTeamBenchEnabled === true,
     harmonicRetrievalEnabled: cfg.harmonicRetrievalEnabled === true,
+    harmonicGraphCacheTtlMs: parseIntegerInClosedRange(
+      cfg.harmonicGraphCacheTtlMs, 1_000, 3_600_000, 300_000, "harmonicGraphCacheTtlMs"),
     episodicContextEnabled: cfg.episodicContextEnabled === true,
     abstractionAnchorsEnabled: cfg.abstractionAnchorsEnabled === true,
     verifiedRecallEnabled: cfg.verifiedRecallEnabled === true,
@@ -2693,14 +2692,15 @@ export function parseConfig(
     extractionSourceGroundingEnabled: coerceBool(cfg.extractionSourceGroundingEnabled) !== false,
     extractionDedupeWindowMs:
       typeof cfg.extractionDedupeWindowMs === "number" ? cfg.extractionDedupeWindowMs : 5 * 60_000,
-    extractionMinChars:
-      typeof cfg.extractionMinChars === "number" ? cfg.extractionMinChars : 40,
+    extractionMinChars: coerceNumber(cfg.extractionMinChars) ?? 40,
     extractionMinUserTurns:
       typeof cfg.extractionMinUserTurns === "number" ? cfg.extractionMinUserTurns : 1,
     extractionTelemetryPrefilterEnabled:
       coerceBool(cfg.extractionTelemetryPrefilterEnabled) !== false,
     extractionMaxTurnChars:
       typeof cfg.extractionMaxTurnChars === "number" ? cfg.extractionMaxTurnChars : 4000,
+    // Per-call prompt budget; a bigger claim splits across sequential calls. 0 disables.
+    extractionPromptMaxChars: coerceNumber(cfg.extractionPromptMaxChars) ?? 5000,
     extractionMaxFactsPerRun:
       typeof cfg.extractionMaxFactsPerRun === "number" ? cfg.extractionMaxFactsPerRun : 12,
     extractionMaxEntitiesPerRun:
@@ -2741,15 +2741,15 @@ export function parseConfig(
     // Judge LLM timeout (issue #376 follow-up, Studio 2026-10-29; tightened in
     // PR 3264): the judge requests a compact verdict with a batch-scaled
     // completion budget (24 tokens per candidate, up to 2048). Measured
-    // 2.1-2.5 s per call on a small fast judge
-    // model; the big shared core model measured 13-22 s per compact call,
-    // 41 s verbose. The 20s default assumes the fast model, stays fail-open
-    // on timeout, and needs a raise if extractionJudgeModel points at the
-    // slow core model. Non-positive / unusable values fall back to the
+    // 2.1-2.5 s per call on a small fast judge model; the big shared core
+    // model measured 13-22 s per compact call, 41 s verbose, and 20s+ per
+    // attempt under queue contention (the 20s default assumed the fast
+    // model and aborted 300 judge calls in one observed hour). Stays
+    // fail-open on timeout; non-positive / unusable values fall back to the
     // default rather than a 1ms timeout that would silently disable judging.
     extractionJudgeTimeoutMs: ((): number => {
       const coerced = coerceNumber(cfg.extractionJudgeTimeoutMs);
-      if (coerced === undefined || coerced < 1) return 20_000;
+      if (coerced === undefined || coerced < 1) return 90_000;
       return Math.min(3_600_000, Math.floor(coerced));
     })(),
     extractionJudgeShadow: cfg.extractionJudgeShadow === true,
@@ -2865,6 +2865,8 @@ export function parseConfig(
       typeof cfg.extractionParseEmptyMaxAttempts === "number" &&
       Number.isInteger(cfg.extractionParseEmptyMaxAttempts) && cfg.extractionParseEmptyMaxAttempts > 0
         ? cfg.extractionParseEmptyMaxAttempts : 3,
+    extractionProviderPermanentMaxAttempts:
+      parsePositiveInteger(cfg.extractionProviderPermanentMaxAttempts, "extractionProviderPermanentMaxAttempts") ?? 3,
     extractionBreakerFailureThreshold:
       typeof cfg.extractionBreakerFailureThreshold === "number" &&
       Number.isInteger(cfg.extractionBreakerFailureThreshold) && cfg.extractionBreakerFailureThreshold > 0
@@ -3081,7 +3083,7 @@ export function parseConfig(
     cmcBehaviorMinFrequency: typeof cfg.cmcBehaviorMinFrequency === "number" ? cfg.cmcBehaviorMinFrequency : 3,
     cmcBehaviorMinSessions: typeof cfg.cmcBehaviorMinSessions === "number" ? cfg.cmcBehaviorMinSessions : 2,
     cmcBehaviorConfidenceThreshold: typeof cfg.cmcBehaviorConfidenceThreshold === "number" ? cfg.cmcBehaviorConfidenceThreshold : 0.6,
-    cmcLifecycleCausalImpactWeight: typeof cfg.cmcLifecycleCausalImpactWeight === "number" ? cfg.cmcLifecycleCausalImpactWeight : 0.05,
+    cmcLifecycleCausalImpactWeight: warnDeprecatedCausalImpactWeight(coerceNumber(cfg.cmcLifecycleCausalImpactWeight)),
 
     // PEDC (Prediction-Error-Driven Calibration) — model-user alignment
     calibrationEnabled: cfg.calibrationEnabled === true,

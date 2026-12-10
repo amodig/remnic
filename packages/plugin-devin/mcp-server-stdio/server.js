@@ -42,6 +42,20 @@ function readEnv(name, fallback) {
   return v;
 }
 
+// Operator-facing messages must never echo credentials or raw input: mask
+// userinfo, drop path/query/fragment, and log protocol+hostname only. Even an
+// unparseable URL is reduced to scheme + <unparseable> so raw input — which
+// may carry secrets — never reaches stderr or the JSON-RPC error envelope.
+function redactUrl(raw) {
+  try {
+    const u = new URL(raw);
+    return `${u.protocol}//${u.hostname}${u.port ? `:${u.port}` : ""}`;
+  } catch {
+    const scheme = /^\s*([a-z][a-z0-9+.-]*):/i.exec(String(raw));
+    return scheme ? `${scheme[1]}://<unparseable>` : "<unparseable URL>";
+  }
+}
+
 function fatal(msg) {
   process.stderr.write(`remnic-mcp-proxy: ${msg}\n`);
   process.exit(2);
@@ -130,7 +144,7 @@ let parsed;
 try {
   parsed = new URL(daemonUrl);
 } catch {
-  fatal(`REMNIC_PLUGIN_DAEMON_URL is not a parseable URL: ${daemonUrl}`);
+  fatal(`REMNIC_PLUGIN_DAEMON_URL is not a parseable URL: ${redactUrl(daemonUrl)}`);
 }
 if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
   fatal(
@@ -425,9 +439,14 @@ function forward(msg, isNotification) {
         });
       }
     );
-    req.setTimeout(REQUEST_TIMEOUT_MS, () => {
+    // One deadline for connect plus the full response. req.setTimeout() is an
+    // idle timer: it does not arm until the socket connects and restarts on
+    // every byte, so a daemon front that drops packets or trickles a reply
+    // held the tool call open far past REQUEST_TIMEOUT_MS.
+    const deadline = setTimeout(() => {
       req.destroy(new Error(`request timed out after ${REQUEST_TIMEOUT_MS}ms`));
-    });
+    }, REQUEST_TIMEOUT_MS);
+    req.on("close", () => clearTimeout(deadline));
     req.on("error", (err) => {
       respond(() => {
         if (isNotification) {
