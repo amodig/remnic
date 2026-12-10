@@ -95,6 +95,7 @@ function qmdOptions(config: PluginConfig, shutdownSignal?: AbortSignal): QmdClie
       thresholdMs: config.slowLogThresholdMs,
     },
     updateTimeoutMs: config.qmdUpdateTimeoutMs,
+    embedTimeoutMs: config.qmdEmbedTimeoutMs,
     updateMinIntervalMs: config.qmdUpdateMinIntervalMs,
     qmdPath: config.qmdPath,
     daemonUrl: resolveQmdCapabilities(config).qmdDaemon ? config.qmdDaemonUrl : undefined,

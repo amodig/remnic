@@ -555,16 +555,17 @@ test("probe attempts daemon connectivity even when CLI probe fails", async () =>
 });
 
 test("embed retries with force re-embed after vector dimension mismatch", async () => {
-  const client = new QmdClient("openclaw-engram", 5) as any;
-  client.available = true;
+  const client = new QmdClient("openclaw-engram", 5, { embedTimeoutMs: 900_000 });
   const calls: string[][] = [];
-  client.runQmdCommand = async (args: string[]) => {
+  const runQmdCommand = async (args: string[], timeoutMs: number) => {
+    assert.equal(timeoutMs, 900_000);
     calls.push(args);
     if (args[0] === "embed" && args[1] === "-c") {
       throw new Error("vector dimension mismatch: vectors_vec expects float[3072]");
     }
     return { stdout: "", stderr: "" };
   };
+  Object.assign(client, { available: true, runQmdCommand });
 
   await client.embed();
 
@@ -572,6 +573,18 @@ test("embed retries with force re-embed after vector dimension mismatch", async 
     ["embed", "-c", "openclaw-engram"],
     ["embed", "-f", "-c", "openclaw-engram"],
   ]);
+});
+
+test("prioritized embedding extends only the embed step, not the preceding update", async () => {
+  const client = new QmdClient("memory", 5, { embedTimeoutMs: 900_000 });
+  const commands: [string, number][] = [];
+  const runQmdCommand = async (args: string[], ms: number) => {
+    commands.push([args[0], ms]);
+    return { stdout: "", stderr: "" };
+  };
+  Object.assign(client, { runQmdCommand });
+  assert.equal(await client.embedFiles(["new.md"]), true);
+  assert.deepEqual(commands, [["update", 300_000], ["embed", 900_000]]);
 });
 
 test("embedCollection retries with force re-embed against the same collection", async () => {

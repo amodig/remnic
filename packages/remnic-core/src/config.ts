@@ -2809,6 +2809,7 @@ export function parseConfig(
     qmdAutoEmbedEnabled: cfg.qmdAutoEmbedEnabled === true,
     qmdEmbedMinIntervalMs:
       typeof cfg.qmdEmbedMinIntervalMs === "number" ? cfg.qmdEmbedMinIntervalMs : 60 * 60_000,
+    qmdEmbedTimeoutMs: parseIntegerInClosedRange(cfg.qmdEmbedTimeoutMs, 1_000, 3_600_000, 300_000, "qmdEmbedTimeoutMs"),
     qmdUpdateTimeoutMs:
       typeof cfg.qmdUpdateTimeoutMs === "number" ? cfg.qmdUpdateTimeoutMs : 90_000,
     qmdUpdateMinIntervalMs:

@@ -1660,6 +1660,7 @@ export interface PluginConfig
   maintenanceNamespaceLockStaleMs: number;
   qmdAutoEmbedEnabled: boolean;
   qmdEmbedMinIntervalMs: number;
+  qmdEmbedTimeoutMs?: number;
   qmdUpdateTimeoutMs: number;
   qmdUpdateMinIntervalMs: number;
   // Local LLM resilience

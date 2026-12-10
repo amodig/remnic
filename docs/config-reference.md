@@ -2286,6 +2286,7 @@ value matches the shipped default.
 | `maintenance.namespaceLockStaleMs` / `maintenanceNamespaceLockStaleMs` | `600000` | Stale threshold for per-job/per-namespace maintenance locks under `state/maintenance-locks/`. |
 | `qmdAutoEmbedEnabled` | `false` | `false` |
 | `qmdEmbedMinIntervalMs` | `3600000` | `3600000` |
+| `qmdEmbedTimeoutMs` | `300000` | Wall-clock limit per QMD embed invocation, including a forced retry (1000–3600000 ms). Increase for large documents that are still committing chunks at the deadline. Does not change update timeouts or the backlog warning. |
 | `qmdEmbeddingBacklogThreshold` | `1000` | `1000` |
 | `qmdUpdateTimeoutMs` | `90000` | `90000` |
 | `qmdUpdateMinIntervalMs` | `900000` | `900000` |
