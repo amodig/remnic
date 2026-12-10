@@ -173,12 +173,13 @@ export async function embedQmdFiles(
   runQmdCommand: QmdCommandRunner,
   collection: string,
   _filePaths: string[],
-  timeoutMs: number,
+  updateTimeoutMs: number,
+  embedTimeoutMs: number,
   embedArgs?: string[],
 ): Promise<{ ok: boolean; error?: string }> {
   try {
-    await runQmdCommand(["update", "-c", collection], timeoutMs);
-    await runQmdCommand(embedArgs ?? ["embed", "-c", collection], timeoutMs);
+    await runQmdCommand(["update", "-c", collection], updateTimeoutMs);
+    await runQmdCommand(embedArgs ?? ["embed", "-c", collection], embedTimeoutMs);
     return { ok: true };
   } catch (error) {
     return { ok: false, error: error instanceof Error ? error.message : String(error) };

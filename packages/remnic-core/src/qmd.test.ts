@@ -489,6 +489,17 @@ test("QmdClient auto-upgrade throttle key is scoped by qmd target", async () => 
   assert.notEqual((base as any).autoUpgradeTargetKey(), (otherRuntime as any).autoUpgradeTargetKey());
 });
 
+test("QMD embed timeout keeps the five-minute default and rejects unsafe budgets", () => {
+  assert.equal(parseConfig({}).qmdEmbedTimeoutMs, 300_000);
+  for (const ms of [1_000, 900_000, 3_600_000]) {
+    assert.equal(parseConfig({ qmdEmbedTimeoutMs: ms }).qmdEmbedTimeoutMs, ms);
+  }
+  for (const ms of [0, 999, 1_000.5, 3_600_001, Infinity]) {
+    assert.throws(() => parseConfig({ qmdEmbedTimeoutMs: ms }), /qmdEmbedTimeoutMs/);
+    assert.throws(() => new QmdClient("test", 5, { embedTimeoutMs: ms }), /embedTimeoutMs/);
+  }
+});
+
 test("parseConfig exposes qmd 2.5 integration defaults and opt-in auto upgrade", () => {
   const defaults = parseConfig({});
   assert.equal(defaults.qmdSupportedVersion, "2.8.3");

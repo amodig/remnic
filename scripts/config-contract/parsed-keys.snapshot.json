@@ -884,6 +884,7 @@
     "qmdEmbedMinIntervalMs",
     "qmdEmbedModel",
     "qmdEmbedParallelism",
+    "qmdEmbedTimeoutMs",
     "qmdEmbeddingBacklogThreshold",
     "qmdEnabled",
     "qmdExplainEnabled",

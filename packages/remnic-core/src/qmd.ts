@@ -52,6 +52,7 @@ export interface QmdClientOptions {
   shutdownSignal?: AbortSignal;
   slowLog?: { enabled: boolean; thresholdMs: number };
   updateTimeoutMs?: number;
+  embedTimeoutMs?: number;
   updateMinIntervalMs?: number;
   qmdPath?: string;
   daemonUrl?: string;
@@ -843,6 +844,7 @@ export class QmdClient implements SearchBackend {
   }
 
   private readonly updateTimeoutMs: number;
+  private readonly embedTimeoutMs: number;
   private readonly shutdownSignal?: AbortSignal;
   private readonly updateMinIntervalMs: number;
   private readonly slowLog?: { enabled: boolean; thresholdMs: number };
@@ -901,6 +903,10 @@ export class QmdClient implements SearchBackend {
     this.slowLog = opts?.slowLog;
     this.shutdownSignal = opts?.shutdownSignal;
     this.updateTimeoutMs = opts?.updateTimeoutMs ?? 120_000;
+    this.embedTimeoutMs = opts?.embedTimeoutMs ?? 300_000;
+    if (!Number.isInteger(this.embedTimeoutMs) || this.embedTimeoutMs < 1_000 || this.embedTimeoutMs > 3_600_000) {
+      throw new RangeError("embedTimeoutMs must be an integer in [1000, 3600000]");
+    }
     this.updateMinIntervalMs = Math.max(0, opts?.updateMinIntervalMs ?? 15 * 60_000);
     this.configuredQmdPath = opts?.qmdPath?.trim() ? opts.qmdPath.trim() : undefined;
     this.qmdSupportedVersion =
@@ -2530,6 +2536,7 @@ export class QmdClient implements SearchBackend {
       this.collection,
       filePaths,
       300_000,
+      this.embedTimeoutMs,
       this.buildEmbedArgs(this.collection)
     );
     if (result.ok) clearQmdResultCaches();
@@ -2588,7 +2595,7 @@ export class QmdClient implements SearchBackend {
     }
     try {
       const startedAtMs = Date.now();
-      await this.runQmdCommand(this.buildEmbedArgs(name), 300_000);
+      await this.runQmdCommand(this.buildEmbedArgs(name), this.embedTimeoutMs);
       const durationMs = Date.now() - startedAtMs;
       if (this.slowLog?.enabled && durationMs >= this.slowLog.thresholdMs) {
         log.warn(`SLOW QMD embed: durationMs=${durationMs}`);
@@ -2607,7 +2614,7 @@ export class QmdClient implements SearchBackend {
       if (isVectorDimensionMismatchError(err)) {
         try {
           log.warn(`QMD embed for collection ${name} hit a vector dimension mismatch; retrying with force re-embed`);
-          await this.runQmdCommand(this.buildEmbedArgs(name, true), 300_000);
+          await this.runQmdCommand(this.buildEmbedArgs(name, true), this.embedTimeoutMs);
           const recoveredAt = Date.now();
           if (options.perCollectionThrottle) {
             globalState.lastEmbedByCollectionMs[name] = recoveredAt;

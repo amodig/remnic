@@ -4891,6 +4891,13 @@
         "maximum": 8,
         "description": "Optional QMD_EMBED_PARALLELISM override, clamped to 1-8"
       },
+      "qmdEmbedTimeoutMs": {
+        "type": "integer",
+        "minimum": 1000,
+        "maximum": 3600000,
+        "default": 300000,
+        "description": "Wall-clock timeout for each QMD embed command, in milliseconds."
+      },
       "qmdEnabled": {
         "type": "boolean",
         "default": true,
