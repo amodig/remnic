@@ -113,6 +113,8 @@ export function createRecallSectionMetricRecorder(options: {
  * kills the request outright.
  */
 const CORE_SECTION_MAX_SHARE_OF_REQUEST = 0.8;
+// A cold verbatim scan must leave time for assembly even on long requests.
+const ARTIFACT_SECTION_MAX_MS = 5_000;
 
 /**
  * Epoch-ms floor separating the two `deadlineMs` readings: anything at or
@@ -348,7 +350,9 @@ export function createBoundedCoreSectionRunner(options: {
   ): Promise<T> => {
     const startedAtMs = now();
     const deadlineMs = resolveRecallCoreSectionDeadlineMs({
-      configuredCoreDeadlineMs: options.configuredDeadlineMs,
+      configuredCoreDeadlineMs: section === "artifacts"
+        ? Math.min(options.configuredDeadlineMs, ARTIFACT_SECTION_MAX_MS)
+        : options.configuredDeadlineMs,
       remainingOuterMs:
         options.outerDeadlineAtMs === null ? null : options.outerDeadlineAtMs - startedAtMs,
     });
