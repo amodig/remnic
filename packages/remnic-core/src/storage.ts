@@ -6633,11 +6633,12 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
   /** Resolve existing active memory IDs through a lightweight directory scan. */
   async findExistingMemoryPaths(
     ids: string[],
-    preferredPaths: Map<string, string[]> = new Map()
+    preferredPaths: Map<string, string[]> = new Map(),
+    options?: CorpusReadOptions,
   ): Promise<Map<string, string[]>> {
     if (ids.length === 0) return new Map();
     const wantedIds = new Set(ids);
-    const filePaths = await this.collectActiveMemoryPaths();
+    const filePaths = await this.collectActiveMemoryPaths(options);
     const pathsById = new Map<string, string[]>();
     const filePathsById = new Map<string, string[]>();
     for (const filePath of filePaths) {

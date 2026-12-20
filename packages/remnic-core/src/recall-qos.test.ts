@@ -318,6 +318,8 @@ test("a bounded core section resolves its budget from the budget left when it st
   await runSection("entityRetrieval", null as string | null, async () => "section body");
 
   assert.equal(metrics[0]?.deadlineMs, 44_000);
+  await runSection("artifacts", [], async () => []);
+  assert.equal(metrics[1]?.deadlineMs, 5_000);
 });
 
 test("a bounded core section degrades on cancellation rather than rejecting", async () => {

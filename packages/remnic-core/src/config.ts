@@ -3355,8 +3355,7 @@ export function parseConfig(
     verbatimArtifactsEnabled: cfg.verbatimArtifactsEnabled === true,
     verbatimArtifactsMinConfidence:
       typeof cfg.verbatimArtifactsMinConfidence === "number"
-        ? cfg.verbatimArtifactsMinConfidence
-        : 0.8,
+        ? cfg.verbatimArtifactsMinConfidence : 0.8,
     verbatimArtifactsMaxRecall:
       typeof cfg.verbatimArtifactsMaxRecall === "number" ? cfg.verbatimArtifactsMaxRecall : 5,
     verbatimArtifactCategories: Array.isArray(cfg.verbatimArtifactCategories)

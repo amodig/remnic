@@ -19,7 +19,7 @@ import { RECALL_FALLBACK_DIRS } from "../utils/category-dir.js";
 import { isErrnoCode } from "../utils/errno.js";
 import { isPopulatedUnnamedEntityRecord } from "../utils/malformed-entity-record.js";
 import { isMacOsReplicationJunkBasename } from "../utils/macos-replication-junk.js";
-import { isAbortError } from "../abort-error.js";
+import { mapInBatches } from "../map-in-batches.js";
 import { checkCorpusReadAbort, type CorpusReadOptions } from "../corpus-read-cancellation.js";
 import { filterWindowPathsByUpdatedAfter, orderWindowPaths } from "./windowed-memory-read.js";
 import { isValidTranscriptDate } from "../wearables/day-store.js";
@@ -160,44 +160,18 @@ export class MemoryReadStore {
       return this.deps.artifactIndexCache.memories;
     }
 
-    const scanArtifacts = async (): Promise<MemoryFile[]> => {
-      const artifacts: MemoryFile[] = [];
-      const readDir = async (dir: string) => {
-        try {
-          const entries = await readdir(dir, { withFileTypes: true });
-          for (const entry of entries) {
-            // Per-entry, so a tree of any shape has a checkpoint: this scan has no
-            // in-flight dedup, so every abandoned recall used to start another
-            // full walk of it (issue #2307).
-            checkCorpusReadAbort(options);
-            if (isMacOsReplicationJunkBasename(entry.name)) continue;
-            const fullPath = path.join(dir, entry.name);
-            if (entry.isDirectory()) {
-              await readDir(fullPath);
-              continue;
-            }
-            if (!entry.name.endsWith(".md")) continue;
-            const memory = await this.deps.readMemoryByPath(fullPath);
-            if (!memory) continue;
-            artifacts.push(memory);
-          }
-        } catch (err) {
-          // A cancelled scan must surface, not be swallowed as "directory doesn't
-          // exist yet" — otherwise a partial walk would be cached as complete.
-          if (isAbortError(err)) throw err;
-          // Directory doesn't exist yet
-        }
-      };
-      await readDir(this.deps.artifactsDir);
-      return artifacts;
-    };
-
     const MAX_REBUILD_RETRIES = 2;
     let latestArtifacts: MemoryFile[] = [];
     for (let attempt = 0; attempt <= MAX_REBUILD_RETRIES; attempt += 1) {
       checkCorpusReadAbort(options);
       const versionBefore = this.deps.getArtifactWriteVersion();
-      const artifacts = await scanArtifacts();
+      const paths = await this.collectContainedMarkdownPaths([this.deps.artifactsDir], false, options);
+      // Bound concurrent opens and preserve scan order for equal-score artifacts.
+      const loaded = await mapInBatches(paths, async (filePath) => {
+        checkCorpusReadAbort(options);
+        return this.deps.readMemoryByPath(filePath);
+      });
+      const artifacts = loaded.filter(memory => memory !== null);
       const versionAfter = this.deps.getArtifactWriteVersion();
       latestArtifacts = artifacts;
       // A signal that fired during the last file read of the walk would otherwise

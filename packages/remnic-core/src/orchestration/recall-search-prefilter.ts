@@ -81,8 +81,6 @@ export async function fetchActiveArtifactsForNamespace(
           ),
       ),
     );
-    // The status snapshot rebuild reads every memory in the namespace; do not
-    // start one for a recall that has already been abandoned.
     throwIfRecallAborted(options.abortSignal);
     const sourceStatus =
       sourceIds.length > 0
@@ -109,10 +107,7 @@ export async function fetchActiveArtifactsForNamespace(
     if (filtered.length > bestFiltered.length) {
       bestFiltered = filtered;
     }
-    if (rawResults.length === 0) return filtered;
-    if (rawResults.length < fetchLimit && filtered.length > 0)
-      return filtered;
-    if (fetchLimit >= maxFetchLimit) return filtered;
+    if (rawResults.length < fetchLimit || fetchLimit >= maxFetchLimit) return filtered;
 
     const growth = Math.max(targetCount * 2, 12);
     fetchLimit = Math.min(maxFetchLimit, fetchLimit + growth);

@@ -61,7 +61,7 @@ jobs:
         uses: actions/github-script@v7
         env:
           REQUIRED_AI_REVIEWER_GROUPS: >-
-            cursor-bugbot[bot]|cursor[bot]|cursor-bugbot|cursor|coderabbitai[bot]|coderabbitai
+            cursor-bugbot[bot]|cursor[bot]|cursor-bugbot|cursor|coderabbitai[bot]|coderabbitai|chatgpt-codex-connector[bot]
           TRUSTED_AI_AGENT_REVIEWERS: ${{ vars.TRUSTED_AI_AGENT_REVIEWERS }}
         with:
           script: |
@@ -85,7 +85,44 @@ jobs:
               pathToFileURL(`${process.env.GITHUB_WORKSPACE}/scripts/github-transient-retry.mjs`).href
             );
             const IGNORE_MANIFEST_PATH = ".github/ai-review-ignore";
+            const codexLogin = 'chatgpt-codex-connector[bot]';
+            const isCodex = login => login?.trim().toLowerCase() === codexLogin;
 
+            // Only the structured summary can approve. Keep negative reviews and
+            // failed checks in the base evaluator so they still block a clean summary.
+            function genericEvidence(reviews, issueComments, reviewComments, checkRuns) {
+              const otherComment = c => !isCodex(c.user?.login);
+              return {
+                reviews: reviews.filter(r => !isCodex(r.user?.login) || r.state !== 'APPROVED'),
+                issueComments: issueComments.filter(otherComment),
+                reviewComments: reviewComments.filter(otherComment),
+                checkRuns: checkRuns.filter(c =>
+                  ![c.app?.slug, c.app?.name].some(isCodex) ||
+                  !['success', 'neutral'].includes(c.conclusion?.trim().toLowerCase())
+                ),
+              };
+            }
+
+            // Codex edits one summary across pushes. Trust its structured verdict, not
+            // the creation date, the abbreviated receipt, or prose quoting "LGTM".
+            function hasCleanCodexReview(comments, headSha, authorLogin) {
+              if (!authorLogin || isCodex(authorLogin) || !/^[a-f0-9]{40}$/.test(headSha)) return false;
+              const summary = comments.findLast(c =>
+                c.user?.login === codexLogin && c.user.type === 'Bot' &&
+                c.performed_via_github_app?.slug === 'chatgpt-codex-connector' &&
+                c.body?.startsWith('<!-- codex-pull-request-review-summary -->')
+              );
+              const line = summary?.body.split('\n', 2)[1]?.trim();
+              const prefix = '<!-- codex-review-state:v1 ';
+              if (!line?.startsWith(prefix) || !line.endsWith(' -->')) return false;
+              try {
+                const review = JSON.parse(line.slice(prefix.length, -4))?.code_review;
+                return review?.commit_sha === headSha && review.status === 'completed' &&
+                  review.has_any_findings === false && review.has_unresolved_findings === false;
+              } catch {
+                return false;
+              }
+            }
 
             // Load the manifest from the PR's BASE ref: a PR can never exempt
             // itself by editing the manifest in the same PR — pattern changes
@@ -218,10 +255,7 @@ jobs:
                   headCommittedAt,
                   authorLogin: pullRequest.data.user?.login,
                   trustedAgentLogins,
-                  reviews,
-                  issueComments,
-                  reviewComments: prComments,
-                  checkRuns,
+                  ...genericEvidence(reviews, issueComments, prComments, checkRuns),
                 });
 
                 core.info(
@@ -246,6 +280,11 @@ jobs:
                 }
 
                 if (!result.ok && result.blockers.length === 0) {
+                  if (result.missing.length === 1 && result.missing[0].includes(codexLogin) &&
+                      hasCleanCodexReview(issueComments, headSha, pullRequest.data.user?.login)) {
+                    core.notice(`PR #${pr}: Codex completed review of ${headSha} without findings.`);
+                    continue;
+                  }
                   const files = await github.paginate(github.rest.pulls.listFiles, {
                     owner,
                     repo,

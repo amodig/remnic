@@ -19,6 +19,7 @@ import { stat } from "node:fs/promises";
 import path from "node:path";
 import { resolveNamespaceCapabilities } from "../capabilities.js";
 import { StorageManager } from "../index.js";
+import { mapInBatches } from "../map-in-batches.js";
 import { NamespaceCatalog } from "../namespaces/catalog.js";
 import { namespaceIdentityFromToken, namespaceIdentityToken, normalizeNamespaceIdentity } from "../namespaces/identity.js";
 import { NamespaceSearchRouter } from "../namespaces/search.js";
@@ -247,98 +248,51 @@ export class NamespaceReadFanoutCoordinator {
     sourceIds: string[],
     options?: CorpusReadOptions,
   ): Promise<Map<string, "active" | "superseded" | "archived" | "missing">> {
-    checkCorpusReadAbort(options);
-    const currentStatusVersion = storage.getMemoryStatusVersion();
-    const cached = this.deps.artifactSourceStatusCache.get(storage);
-    let snapshot = cached;
-    const isFresh =
-      snapshot !== undefined &&
-      Date.now() - snapshot.loadedAtMs <=
-        ARTIFACT_STATUS_CACHE_TTL_MS &&
-      snapshot.statusVersion === currentStatusVersion;
+    const statuses = new Map<string, "active" | "superseded" | "archived" | "missing">();
+    for (let attempt = 0; attempt < 3; attempt++) {
+      checkCorpusReadAbort(options);
+      const statusVersion = storage.getMemoryStatusVersion();
+      const cached = this.deps.artifactSourceStatusCache.get(storage);
+      const fresh = cached?.statusVersion === statusVersion &&
+        Date.now() - cached.loadedAtMs <= ARTIFACT_STATUS_CACHE_TTL_MS ? cached : undefined;
+      const needed: string[] = [];
+      for (const id of sourceIds) {
+        const status = fresh?.statuses.get(id);
+        statuses.set(id, status ?? "missing");
+        if (!status) needed.push(id);
+      }
+      if (needed.length === 0) return statuses;
 
-    const rebuildSnapshot = async () => {
-      const MAX_STABLE_READ_ATTEMPTS = 3;
-      let latestStatuses = new Map<
-        string,
-        "active" | "superseded" | "archived" | "missing"
-      >();
-      let latestVersionAfter = storage.getMemoryStatusVersion();
-
-      for (let attempt = 0; attempt < MAX_STABLE_READ_ATTEMPTS; attempt += 1) {
-        // Each attempt is a full corpus read; an abandoned caller must not buy a
-        // second or third one (issue #2307).
+      // Only open candidate files from the namespace's contained hot-tier walk.
+      const paths = await storage.findExistingMemoryPaths(needed, undefined, options);
+      await mapInBatches(needed, async (id) => {
         checkCorpusReadAbort(options);
-        const versionBefore = storage.getMemoryStatusVersion();
-        const allMemories = await storage.readAllMemories(options);
-        // An abort landing between the read and the publish below would otherwise
-        // cache and return a snapshot to a caller that had already cancelled
-        // (issue #2307 review).
-        checkCorpusReadAbort(options);
-        const versionAfter = storage.getMemoryStatusVersion();
-        latestVersionAfter = versionAfter;
-        latestStatuses = new Map(
-          allMemories.map((m) => [
-            m.frontmatter.id,
-            (m.frontmatter.status ?? "active") as
-              | "active"
-              | "superseded"
-              | "archived"
-              | "missing",
-          ]),
-        );
-
-        if (versionAfter === versionBefore) {
-          const rebuilt = {
-            loadedAtMs: Date.now(),
-            statusVersion: versionAfter,
-            statuses: latestStatuses,
-          };
-          this.deps.artifactSourceStatusCache.set(storage, rebuilt);
-          return rebuilt;
+        const matches = paths.get(id);
+        if (matches?.length !== 1) return;
+        const memory = await storage.readMemoryByPath(matches[0]);
+        if (memory?.frontmatter.id !== id) return;
+        const status = memory.frontmatter.status ?? "active";
+        if (status === "active" || status === "archived" || status === "superseded") {
+          statuses.set(id, status);
         }
-      }
+      });
+      checkCorpusReadAbort(options);
+      if (storage.getMemoryStatusVersion() !== statusVersion) continue;
 
-      // Sustained write churn: return latest read without caching a potentially torn snapshot.
-      return {
-        loadedAtMs: Date.now(),
-        statusVersion: latestVersionAfter,
-        statuses: latestStatuses,
-      };
-    };
-
-    if (!isFresh) {
-      snapshot = await rebuildSnapshot();
-    } else {
-      // Warm cache may miss brand-new sourceMemoryId values created after snapshot build.
-      // Refresh once on-demand when unseen IDs are requested.
-      const hasUnknownSourceIds = sourceIds.some(
-        (id) => !snapshot?.statuses.has(id),
-      );
-      if (hasUnknownSourceIds) {
-        snapshot = await rebuildSnapshot();
-      }
-    }
-
-    // Persist negative lookups in the cached snapshot so stale source IDs do not
-    // trigger repeated full snapshot rebuilds on every matching recall.
-    for (const id of sourceIds) {
-      if (!snapshot?.statuses.has(id)) {
-        snapshot?.statuses.set(id, "missing");
-      }
-    }
-
-    const statuses = new Map<
-      string,
-      "active" | "superseded" | "archived" | "missing"
-    >();
-    for (const id of sourceIds) {
-      const status = snapshot?.statuses.get(id);
-      if (status) {
-        statuses.set(id, status);
+      // Filling unseen IDs must not extend the TTL of earlier positive or negative hits.
+      if (fresh) {
+        for (const [id, status] of statuses) fresh.statuses.set(id, status);
       } else {
-        statuses.set(id, "missing");
+        this.deps.artifactSourceStatusCache.set(storage, {
+          loadedAtMs: Date.now(), statusVersion, statuses: new Map(statuses),
+        });
       }
+      return statuses;
+    }
+
+    // Never authorize an artifact from a snapshot that raced a lifecycle change.
+    for (const [id, status] of statuses) {
+      if (status === "active") statuses.set(id, "missing");
     }
     return statuses;
   }
