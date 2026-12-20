@@ -1,12 +1,28 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { planGuardReruns } from "../scripts/check-unsticker.mjs";
+import { hasLateCodexSummary, planGuardReruns } from "../scripts/check-unsticker.mjs";
 
 const run = (createdAt, conclusion, status = "completed", id = createdAt) => ({
   id,
   created_at: createdAt,
   status,
   conclusion,
+});
+
+test("a late Codex summary can wake the failed PR-head gate once per update", () => {
+  const gate = { head_sha: "a".repeat(40), run_started_at: "2026-08-16T00:00:00Z" };
+  const comment = {
+    user: { login: "chatgpt-codex-connector[bot]", type: "Bot" },
+    performed_via_github_app: { slug: "chatgpt-codex-connector" },
+    created_at: "2026-08-15T00:00:00Z",
+    updated_at: "2026-08-16T00:09:00Z",
+    body: `<!-- codex-pull-request-review-summary -->\n<!-- codex-review-state:v1 {"code_review":{"commit_sha":"${gate.head_sha}"}} -->`,
+  };
+  assert.equal(hasLateCodexSummary([comment], gate), true);
+  assert.equal(hasLateCodexSummary([comment], { ...gate, run_started_at: "2026-08-16T00:10:00Z" }), false);
+  assert.equal(hasLateCodexSummary([comment], { ...gate, head_sha: "b".repeat(40) }), false);
+  assert.equal(hasLateCodexSummary([{ ...comment, performed_via_github_app: null }], gate), false);
+  assert.equal(hasLateCodexSummary([{ ...comment, user: { login: "other", type: "User" } }], gate), false);
 });
 
 test("green guard exits without a rerun or thread lookup", () => {

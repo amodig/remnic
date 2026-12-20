@@ -37,7 +37,8 @@ test("Codex requires a clean bot summary for the exact head, not verdict text", 
   const start = workflow.indexOf("const codexLogin =");
   const end = workflow.indexOf("// Load the manifest", start);
   assert.ok(start >= 0 && end > start);
-  const accepts = Function(`${workflow.slice(start, end)}\nreturn hasCleanCodexReview;`)();
+  const { hasCleanCodexReview: accepts, genericEvidence } =
+    Function(`${workflow.slice(start, end)}\nreturn { hasCleanCodexReview, genericEvidence };`)();
   const sha = "a".repeat(40);
   const login = "chatgpt-codex-connector[bot]";
   const summary = (overrides = {}) => {
@@ -68,6 +69,19 @@ test("Codex requires a clean bot summary for the exact head, not verdict text", 
     assert.equal(accepts([comment], sha, "author"), false);
   }
   assert.equal(accepts([summary(), summary({ status: "in_progress" })], sha, "author"), false);
+
+  const review = { user: { login }, commit_id: sha, state: "APPROVED" };
+  const chatter = { ...review, body: "LGTM" };
+  const check = { app: { name: login }, head_sha: sha, conclusion: "success" };
+  const gate = (state, conclusion) => evaluateAiReviewGate({
+    groups: parseReviewerGroups(`cursor|${login}`), headSha: sha,
+    ...genericEvidence([{ ...review, state }], [chatter], [chatter], [{ ...check, conclusion }]),
+  });
+  assert.equal(gate("APPROVED", "success").ok, false);
+  assert.equal(gate("APPROVED", "neutral").ok, false);
+  assert.equal(gate("CHANGES_REQUESTED", "success").blockers.length, 1);
+  assert.equal(gate("DISMISSED", "neutral").blockers.length, 1);
+  assert.equal(gate("APPROVED", "failure").blockers.length, 1);
 });
 
 test("AI review gate workflow grants Checks write for the neutral supersession conclusion", () => {

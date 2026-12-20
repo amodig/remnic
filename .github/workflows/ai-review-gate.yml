@@ -86,11 +86,27 @@ jobs:
             );
             const IGNORE_MANIFEST_PATH = ".github/ai-review-ignore";
             const codexLogin = 'chatgpt-codex-connector[bot]';
+            const isCodex = login => login?.trim().toLowerCase() === codexLogin;
+
+            // Only the structured summary can approve. Keep negative reviews and
+            // failed checks in the base evaluator so they still block a clean summary.
+            function genericEvidence(reviews, issueComments, reviewComments, checkRuns) {
+              const otherComment = c => !isCodex(c.user?.login);
+              return {
+                reviews: reviews.filter(r => !isCodex(r.user?.login) || r.state !== 'APPROVED'),
+                issueComments: issueComments.filter(otherComment),
+                reviewComments: reviewComments.filter(otherComment),
+                checkRuns: checkRuns.filter(c =>
+                  ![c.app?.slug, c.app?.name].some(isCodex) ||
+                  !['success', 'neutral'].includes(c.conclusion?.trim().toLowerCase())
+                ),
+              };
+            }
 
             // Codex edits one summary across pushes. Trust its structured verdict, not
             // the creation date, the abbreviated receipt, or prose quoting "LGTM".
             function hasCleanCodexReview(comments, headSha, authorLogin) {
-              if (!authorLogin || authorLogin.toLowerCase() === codexLogin || !/^[a-f0-9]{40}$/.test(headSha)) return false;
+              if (!authorLogin || isCodex(authorLogin) || !/^[a-f0-9]{40}$/.test(headSha)) return false;
               const summary = comments.findLast(c =>
                 c.user?.login === codexLogin && c.user.type === 'Bot' &&
                 c.performed_via_github_app?.slug === 'chatgpt-codex-connector' &&
@@ -107,7 +123,6 @@ jobs:
                 return false;
               }
             }
-
 
             // Load the manifest from the PR's BASE ref: a PR can never exempt
             // itself by editing the manifest in the same PR — pattern changes
@@ -240,10 +255,7 @@ jobs:
                   headCommittedAt,
                   authorLogin: pullRequest.data.user?.login,
                   trustedAgentLogins,
-                  reviews,
-                  issueComments: issueComments.filter(c => c.user?.login !== codexLogin),
-                  reviewComments: prComments.filter(c => c.user?.login !== codexLogin),
-                  checkRuns,
+                  ...genericEvidence(reviews, issueComments, prComments, checkRuns),
                 });
 
                 core.info(

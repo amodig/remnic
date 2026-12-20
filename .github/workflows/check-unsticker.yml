@@ -20,9 +20,8 @@ name: Check Unsticker
 #    fewer suites, not more (#2154). Re-evaluation is idempotent (passes iff
 #    reviewers are positive on the current head).
 #
-# Loop safety: the guard is only rerun when threads are verifiably resolved
-# (a rerun then passes), and the gate is only rerun from `cancelled` (a rerun
-# concludes success or failure, both terminal for this sweeper).
+# Loop safety: guard retries require resolved threads. Failed AI gates have
+# a bounded retry count; the gate itself revalidates the verdict on every run.
 
 # The five-minute sweep replaces manual dispatch after thread resolution.
 # Manual dispatch remains available for immediate recovery.
@@ -68,7 +67,7 @@ jobs:
             // Reuse tested decision helpers so stale-red detection cannot drift
             // from the unit-tested scheduler behavior.
             const { pathToFileURL } = require('node:url');
-            const { latestFailedGuardRuns, planGuardReruns } = await import(
+            const { latestFailedGuardRuns, planGuardReruns, hasLateCodexSummary } = await import(
               pathToFileURL(`${process.env.GITHUB_WORKSPACE}/scripts/check-unsticker.mjs`).href
             );
 
@@ -304,13 +303,9 @@ jobs:
               // Failed suites are retried while run_attempt <= 2 — up to two
               // verdict-gated retries, because a premature retry of a CANCELLED
               // suite can itself mint an attempt-2 failure before the reviewer
-              // speaks (codex review on #1615) — and only once the head
-              // demonstrably satisfies the gate: either a sibling gate suite
-              // already re-evaluated to green (covers review/comment-delivered
-              // verdicts, which trigger the gate), or the latest cursor check
-              // run on the head is positive (covers check-only verdicts, whose
-              // gate runs land on the default branch, not the PR head). The
-              // attempt bound prevents rerun loops on legitimately failing gates.
+              // speaks (codex review on #1615). Codex edits an issue comment,
+              // not a PR-head event: rerun the original head-bound gate when a
+              // summary arrives after polling, never mark a verdict here.
               const cancelledGate = gateRuns.filter(
                 (run) => run.status === 'completed' && run.conclusion === 'cancelled',
               );
@@ -324,6 +319,11 @@ jobs:
                 );
                 if (greenSuiteExists || (await hasPositiveCursorCheck(headSha))) {
                   target = staleFailedGate[0];
+                } else {
+                  const comments = await github.paginate(github.rest.issues.listComments, {
+                    owner, repo, issue_number: pull.number, per_page: 100,
+                  });
+                  target = staleFailedGate.find(run => hasLateCodexSummary(comments, run));
                 }
               }
               if (target) {
