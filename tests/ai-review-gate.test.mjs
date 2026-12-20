@@ -27,10 +27,47 @@ test("AI review gate workflow requires the active current-head reviewer group", 
 
   assert.match(
     workflow,
-    /cursor-bugbot\[bot\]\|cursor\[bot\]\|cursor-bugbot\|cursor\|coderabbitai\[bot\]\|coderabbitai/,
+    /cursor-bugbot\[bot\]\|cursor\[bot\]\|cursor-bugbot\|cursor\|coderabbitai\[bot\]\|coderabbitai\|chatgpt-codex-connector\[bot\]/,
   );
   assert.doesNotMatch(workflow, /kilo-code-bot\[bot\].*REQUIRED_AI_REVIEWER_GROUPS/s);
-  assert.doesNotMatch(workflow, /chatgpt-codex-connector.*REQUIRED_AI_REVIEWER_GROUPS/s);
+});
+
+test("Codex requires a clean bot summary for the exact head, not verdict text", () => {
+  const workflow = readFileSync(".github/workflows/ai-review-gate.yml", "utf8");
+  const start = workflow.indexOf("const codexLogin =");
+  const end = workflow.indexOf("// Load the manifest", start);
+  assert.ok(start >= 0 && end > start);
+  const accepts = Function(`${workflow.slice(start, end)}\nreturn hasCleanCodexReview;`)();
+  const sha = "a".repeat(40);
+  const login = "chatgpt-codex-connector[bot]";
+  const summary = (overrides = {}) => {
+    const state = { code_review: {
+      commit_sha: sha, status: "completed", has_any_findings: false, has_unresolved_findings: false,
+      ...overrides,
+    } };
+    return {
+      user: { login, type: "Bot" },
+      performed_via_github_app: { slug: "chatgpt-codex-connector" },
+      body: `<!-- codex-pull-request-review-summary -->\n<!-- codex-review-state:v1 ${JSON.stringify(state)} -->`,
+    };
+  };
+  assert.equal(accepts([summary()], sha, "author"), true);
+  assert.equal(accepts([summary()], sha, login), false);
+  for (const comment of [
+    { ...summary(), user: { login: "other[bot]", type: "Bot" } },
+    { ...summary(), performed_via_github_app: null },
+    { ...summary(), body: `LGTM for ${sha}` },
+    { ...summary(), body: summary().body.replace("{", "!") },
+    summary({ commit_sha: sha.slice(0, 10) }),
+    summary({ commit_sha: "b".repeat(40) }),
+    summary({ status: "in_progress" }),
+    summary({ has_any_findings: true }),
+    summary({ has_unresolved_findings: true }),
+    summary({ has_any_findings: undefined }),
+  ]) {
+    assert.equal(accepts([comment], sha, "author"), false);
+  }
+  assert.equal(accepts([summary(), summary({ status: "in_progress" })], sha, "author"), false);
 });
 
 test("AI review gate workflow grants Checks write for the neutral supersession conclusion", () => {
