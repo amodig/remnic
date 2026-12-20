@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { QmdClient } from "@remnic/core/qmd";
 import { registerTools } from "../src/tools.js";
 import { sealedWriteToLegacyArgs, type SealedMemoryEnvelope } from "@remnic/core/write-envelope";
 import { makeStorageDir } from "./helpers/fake-storage-dir.js";
@@ -29,49 +30,28 @@ function withSealedWrite<T extends { writeMemory: (...args: never[]) => unknown 
  * so new memories were never indexed and never searchable.
  */
 
-test("QmdClient.update() passes collection flag to qmd subprocess", async () => {
-  // We can't easily run the real qmd binary in tests, so we verify the
-  // source code contains the collection-scoped flags.
-  const { readFileSync } = await import("node:fs");
-  const { resolve } = await import("node:path");
-
-  const qmdSource = readFileSync(
-    resolve(import.meta.dirname, "..", "packages", "remnic-core", "src", "qmd.ts"),
-    "utf-8",
-  );
-
-  // update() should route through collection-aware update path
-  assert.match(
-    qmdSource,
-    /async update\(execution\?: SearchExecutionOptions\): Promise<void>\s*\{\s*await this\.runUpdateForCollection\(\s*this\.collection,\s*\{\s*perCollectionThrottle:\s*false\s*\},\s*execution\?\.signal,?\s*\);/s,
-    "update() should route through runUpdateForCollection(this.collection)",
-  );
-
-  // runUpdateForCollection() must still pass -c collection to qmd
-  assert.match(
-    qmdSource,
-    /runQmd(?:Command)?\(\["update",\s*"-c",\s*name\]/,
-    "runUpdateForCollection() should pass -c name to scope updates to the target collection",
-  );
-
-  // embed() must route through the collection-aware helper.
-  assert.match(
-    qmdSource,
-    /async embed\(\): Promise<void>\s*\{\s*await this\.runEmbedForCollection\(this\.collection,\s*\{\s*perCollectionThrottle:\s*false\s*\}\);/s,
-    "embed() should route through runEmbedForCollection(this.collection)",
-  );
-
-  assert.match(
-    qmdSource,
-    /await this\.runQmdCommand\(this\.buildEmbedArgs\(name\),\s*300_000\);/,
-    "runEmbedForCollection() should build embed args from the target collection name",
-  );
-
-  assert.match(
-    qmdSource,
-    /private buildEmbedArgs\(collection: string,\s*force = false\): string\[\]\s*\{\s*const args = \["embed"\];[\s\S]*?args\.push\("-c",\s*collection\);/,
-    "buildEmbedArgs() should pass -c collection to scope embedding to the target collection",
-  );
+test("update and embed scope the worker to the same collection and use separate deadlines", async () => {
+  const client = new QmdClient("scoped", 3, {
+    updateMinIntervalMs: 0, updateTimeoutMs: 60_000, embedTimeoutMs: 900_000,
+  });
+  const calls: [string[], number][] = [];
+  Object.assign(client, {
+    async runQmdCommand(args: string[], timeoutMs: number) {
+      calls.push([args, timeoutMs]);
+      return { stdout: "", stderr: "" };
+    },
+  });
+  try {
+    await client.update();
+    await client.embed();
+    assert.deepEqual(calls, [
+      [["update", "-c", "scoped"], 60_000],
+      [["embed", "-c", "scoped"], 900_000],
+    ]);
+  } finally {
+    client.resetUpdateThrottles();
+    await client.dispose();
+  }
 });
 
 test("memory_store queues orchestrator-maintained QMD sync after write", async (t) => {
