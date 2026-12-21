@@ -2,6 +2,11 @@ import { createHash } from "node:crypto";
 import { lstat, realpath } from "node:fs/promises";
 import path from "node:path";
 
+export async function storageFileStamp(file: string): Promise<string | undefined> {
+  const st = await lstat(file, { bigint: true }).catch(() => undefined);
+  if (st?.isFile()) return `${st.dev}:${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}`;
+}
+
 export function encodeStoragePathSegment(value: string, fallback = "unknown"): string {
   const raw = value.length > 0 ? value : fallback;
   try {

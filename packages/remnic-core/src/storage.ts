@@ -2437,9 +2437,9 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
    * Bump only — NOT invalidateAllForDir (that would drop the very hot
    * entry the write path just patched).
    */
-  protected bumpMemoryCorpusVersion(opts?: { indexedText?: boolean }): void {
+  protected bumpMemoryCorpusVersion(opts?: { indexedText?: boolean; changedPath?: string }): void {
     this.bumpSharedVersion("memory-corpus", StorageManager.memoryCorpusVersionByDir);
-    if (opts?.indexedText !== false && !entityMentionEpoch.suppressed()) entityMentionEpoch.bump(this.baseDir);
+    if (opts?.indexedText !== false && !entityMentionEpoch.suppressed()) entityMentionEpoch.bump(this.baseDir, opts?.changedPath);
     deleteInFlightReadsForDir(this.baseDir);
   }
   getArchiveMutationVersion(): number { return archive.getArchiveMutationVersionForDir(this.baseDir); }
@@ -2450,7 +2450,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
    * patchHotMemoriesCache refuse to re-key its locally patched corpus at a
    * version already reflecting a peer's still-unread concurrent append.
    */
-  private bumpMemoryCorpusVersionExclusive(opts?: { indexedText?: boolean }): { produced: number; exclusive: boolean } {
+  private bumpMemoryCorpusVersionExclusive(opts?: { indexedText?: boolean; changedPath?: string }): { produced: number; exclusive: boolean } {
     const filePath = this.versionFilePath("memory-corpus");
     try {
       mkdirSync(this.stateDir, { recursive: true });
@@ -2463,13 +2463,13 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
       appendFileSync(filePath, "x");
       const produced = statSync(filePath).size;
       StorageManager.memoryCorpusVersionByDir.set(this.baseDir, produced);
-      if (opts?.indexedText !== false && !entityMentionEpoch.suppressed()) entityMentionEpoch.bump(this.baseDir);
+      if (opts?.indexedText !== false && !entityMentionEpoch.suppressed()) entityMentionEpoch.bump(this.baseDir, opts?.changedPath);
       // Exclusive iff exactly our single byte landed between the two stats.
       return { produced, exclusive: produced === before + 1 };
     } catch {
       const next = (StorageManager.memoryCorpusVersionByDir.get(this.baseDir) ?? 0) + 1;
       StorageManager.memoryCorpusVersionByDir.set(this.baseDir, next);
-      if (opts?.indexedText !== false && !entityMentionEpoch.suppressed()) entityMentionEpoch.bump(this.baseDir);
+      if (opts?.indexedText !== false && !entityMentionEpoch.suppressed()) entityMentionEpoch.bump(this.baseDir, opts?.changedPath);
       return { produced: next, exclusive: true };
     }
   }
@@ -4510,7 +4510,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
    *  exclusively by invalidateColdMemoriesCache(), which is called only when
    *  cold content actually changes (hot→cold demotions, writeMemoryFileAtomic
    *  inside cold/, archiveMemory, etc.). */
-  protected invalidateAllMemoriesCache(opts?: { indexedText?: boolean }): void {
+  protected invalidateAllMemoriesCache(opts?: { indexedText?: boolean; changedPath?: string }): void {
     deleteInFlightReadsForDir(this.baseDir);
     // Bulk/ambiguous mutations drop the hot layer wholesale (below); bump the
     // corpus sentinel too so PEER processes rescan instead of serving a warm
@@ -4582,7 +4582,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     // serving the pre-write corpus or joining a pre-write in-flight scan.
     // memory-status is deliberately NOT bumped here so plain creates/content
     // edits don't invalidate the entity cache (issue #1902).
-    const { produced, exclusive } = this.bumpMemoryCorpusVersionExclusive();
+    const { produced, exclusive } = this.bumpMemoryCorpusVersionExclusive({ changedPath: opts.addedPath ?? opts.removedPath });
     if (scope === "memory-create" || opts.removedPath !== undefined) bumpCorpusMembershipVersion(this.baseDir);
     deleteInFlightReadsForDir(this.baseDir);
     let patchedOk = warm;
@@ -5119,7 +5119,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
         if (!deleted) return null;
         markDurable();
         markProjectedMemoryPathInvalid(this.baseDir, current.frontmatter.id);
-        this.invalidateAllMemoriesCache();
+        this.invalidateAllMemoriesCache({ changedPath: current.path });
         await this.appendGeneratedMemoryLifecycleEventFailOpen(
           "storage.archiveMemory",
           {
@@ -5149,6 +5149,10 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
   /** Alias of listEntityNames (kept for legacy callers; sorted). */
   async readEntities(): Promise<string[]> {
     return this.entityStore.listEntityNames();
+  }
+
+  async readMentionEntity(file: string): Promise<EntityFile> {
+    return parseEntityFile(await this.readStorageSecureFile(file), this.entitySchemas);
   }
 
   async readEntity(name: string): Promise<string> {
@@ -5235,7 +5239,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
         afterDelete: async () => {
           markDurable();
           markProjectedMemoryPathInvalid(this.baseDir, id);
-          this.invalidateAllMemoriesCache();
+          this.invalidateAllMemoriesCache({ changedPath: current.path });
           bumpCorpusMembershipVersion(this.baseDir);
           if (this.isColdOrArchiveTierPath(current.path)) this.invalidateColdMemoriesCache();
           await this.rebuildTombstoneBlockedCaptureAfterInvalidation(rebuildMarker);
@@ -5379,7 +5383,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
         onFailRestore: memory,
       });
     }
-    if (mentionReentry && !entityMentionEpoch.neutral(memory.frontmatter, updated)) entityMentionEpoch.bump(this.baseDir);
+    if (mentionReentry && !entityMentionEpoch.neutral(memory.frontmatter, updated)) entityMentionEpoch.bump(this.baseDir, memory.path);
     await this.patchHotMemoriesCache({ addedPath: memory.path });
     if (memory.path.includes(`${path.sep}cold${path.sep}`)) {
       this.invalidateColdMemoriesCache();

@@ -992,6 +992,7 @@ const ENCRYPTABLE_STATE_SIDECARS = new Set([
   "state/compression-guideline-state.json",
   "state/compression-guidelines.draft.md",
   "state/compression-guidelines.md",
+  "state/entity-mention-index.json.inputs",
   "state/entity-synthesis-queue.json",
   "state/fact-hashes.txt",
   "state/memory-actions.jsonl",

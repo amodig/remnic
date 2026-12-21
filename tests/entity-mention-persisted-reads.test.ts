@@ -15,6 +15,7 @@ import test from "node:test";
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { parseConfig } from "@remnic/core/config";
 import { buildEntityRecallSection, type BuildEntityRecallSectionOptions } from "@remnic/core/entity-retrieval";
+import { entityMentionEpoch } from "../packages/remnic-core/src/entity-mention-epoch.js";
 import { StorageManager } from "@remnic/core/storage";
 import type { PluginConfig } from "@remnic/core/types";
 import {
@@ -56,7 +57,8 @@ async function recall(
   config: PluginConfig,
   storage: StorageManager,
   query: string,
-  scope?: Pick<BuildEntityRecallSectionOptions, "recallNamespaces" | "namespaceStorage" | "abortSignal">,
+  scope?: Partial<Pick<BuildEntityRecallSectionOptions,
+    "recallNamespaces" | "namespaceStorage" | "abortSignal" | "maxHints" | "originAuthorityEnabled" | "untrustedOrigins">>,
 ) {
   return buildEntityRecallSection({
     config,
@@ -351,7 +353,8 @@ test("cold scoped recall rejects changed namespace, aliases, key fingerprint and
   t.mock.method(storage, "secureStoreKeyFingerprint", () => "secure-store:sha256:rotated");
   await checkMiss("key");
   await storage.writeMemory("fact", "Tide tables arrive every Tuesday.", {});
-  await checkMiss("epoch");
+  entityMentionEpoch.bump(memoryDir); // Out-of-band write with no tracked path.
+  await checkMiss("untracked epoch");
 });
 
 test("a mixed scope cannot overwrite a single-store index, including when both names resolve to one root", async (t) => {
@@ -379,7 +382,7 @@ test("a mixed scope cannot overwrite a single-store index, including when both n
   }
 });
 
-test("a persisted index stale at restart still rebuilds from the corpus", async () => {
+test("a persisted index with an untracked edit still rebuilds from the corpus", async () => {
   const { memoryDir, workspaceDir, config, storage } = await buildHarness("remnic-restart-stale");
   try {
     await seed(storage);
@@ -388,7 +391,7 @@ test("a persisted index stale at restart still rebuilds from the corpus", async 
 
     // A write after the publish moves the mention epoch, so the persisted
     // index no longer matches live identity at the next process start.
-    await storage.writeMemory("fact", "The tide tables arrive every Tuesday.", {});
+    entityMentionEpoch.bump(memoryDir);
     resetEntityMentionIndexMemoryForTest();
     const restartedStorage = new StorageManager(memoryDir, config.entitySchemas);
 
@@ -419,7 +422,7 @@ test("a carried-snippet rebuild never stamps a cold-servable sidecar", async () 
     // the next warm recall takes the entity-only rebuild path and carries the
     // previous index's snippets rather than rescanning the corpus, so the
     // index it publishes cannot claim the post-write mention identity.
-    await storage.writeMemory("fact", "The tide tables arrive every Tuesday.", {});
+    entityMentionEpoch.bump(memoryDir);
     await storage.writeEntity("Fern Relay", "project", ["Fern Relay watches the fog line."]);
 
     // Hold the corpus reads the armed follow-up full rebuild needs, so the
@@ -454,4 +457,137 @@ test("a carried-snippet rebuild never stamps a cold-servable sidecar", async () 
     releaseMemories();
     await removeHarness(memoryDir, workspaceDir);
   }
+});
+
+test("cold scoped replay tracks both ends of a moved link, peer edits and removal without a bulk read", async (t) => {
+  const { memoryDir, workspaceDir, config, storage } = await buildHarness("remnic-delta");
+  t.after(() => removeHarness(memoryDir, workspaceDir));
+  config.namespacesEnabled = true;
+  const peer = new StorageManager(memoryDir, config.entitySchemas);
+  const scope = { recallNamespaces: [config.defaultNamespace], namespaceStorage: async () => storage };
+  const cedar = await peer.writeEntity("Cedar Lattice", "project", ["Cedar Lattice watches the pier."]);
+  const fern = await peer.writeEntity("Fern Relay", "project", ["Fern Relay watches the fog line."]);
+  const tide = await peer.writeEntity("Tide Tables", "project", ["Tide Tables track ebb tides."]);
+  const other = await peer.writeMemory("fact", "Unrelated tidal marker.", { entityRef: tide });
+  const linked = await peer.writeMemory("fact", "The brass lantern is lit.", { entityRef: cedar });
+  assert.match(await recall(config, storage, QUERY, scope) ?? "", /brass lantern/);
+  const entityScans = t.mock.method(storage, "readAllEntityFiles");
+  const memoryScans = t.mock.method(storage, "readAllMemories");
+  const reads = t.mock.method(storage, "readMemoryByPath");
+  const pages = t.mock.method(storage, "readMentionEntity");
+  const restart = async (q: string) => {
+    resetEntityMentionIndexMemoryForTest();
+    return (await recall(config, storage, q, scope)) ?? "";
+  };
+  await peer.writeMemoryFrontmatter(linked.memory, { entityRef: fern });
+  await peer.addEntityRelationship(fern, { target: "North Pier", label: "supports" });
+  const moved = await restart("Who is Fern Relay?");
+  assert.match(moved, /brass lantern/);
+  assert.match(moved, /North Pier/);
+  assert.doesNotMatch(await restart(QUERY), /brass lantern/);
+  assert.equal(pages.mock.callCount(), 1);
+  assert.equal(reads.mock.callCount(), 1, "unchanged restart re-read a memory");
+  assert.ok(await peer.updateMemory(linked.id, "The silver lantern is lit."));
+  const edited = await restart("Who is Fern Relay?");
+  assert.match(edited, /silver lantern/);
+  assert.doesNotMatch(edited, /brass lantern/);
+  assert.ok(await peer.invalidateMemory(linked.id));
+  const removed = await restart("Who is Fern Relay?");
+  assert.doesNotMatch(removed, /silver lantern/);
+  assert.equal(entityScans.mock.callCount(), 0);
+  assert.equal(memoryScans.mock.callCount(), 0);
+  assert.ok(reads.mock.calls.every(c => c.arguments[0] !== other.memory.path));
+  dropEntityMentionIndexCache();
+  assert.equal(await recall(config, storage, "Who is Fern Relay?", scope), removed);
+});
+
+test("cancelled replay never publishes; corrupt dependencies rebuild instead of trusting a stale negative", async (t) => {
+  const { memoryDir, workspaceDir, config, storage } = await buildHarness("remnic-replay-fallback");
+  t.after(() => removeHarness(memoryDir, workspaceDir));
+  await seed(storage);
+  await recall(config, storage, QUERY);
+  const file = path.join(memoryDir, "state", "entity-mention-index.json");
+  const before = await readFile(`${file}.meta`, "utf8");
+  const peer = new StorageManager(memoryDir, config.entitySchemas);
+  const linked = await peer.writeMemory("fact", "The west light glows purple.", { entityRef: "project-fern-relay" });
+  await peer.writeEntity("Fern Relay", "project", ["Fern Relay lights the west channel."]);
+  resetEntityMentionIndexMemoryForTest();
+  const controller = new AbortController();
+  const read = storage.readMemoryByPath.bind(storage);
+  const lookup = t.mock.method(storage, "readMemoryByPath", async (name: string) => {
+    controller.abort();
+    return read(name);
+  });
+  const question = "Who is Fern Relay?";
+  await assert.rejects(recall(config, storage, question, { abortSignal: controller.signal }), { name: "AbortError" });
+  lookup.mock.restore();
+  assert.equal(await readFile(`${file}.meta`, "utf8"), before);
+  await writeFile(`${file}.inputs`, '{"files":[],"links":[]}');
+  const scans = t.mock.method(storage, "readAllMemories");
+  assert.match((await recall(config, storage, question)) ?? "", /glows purple/);
+  assert.equal(scans.mock.callCount(), 1);
+  assert.ok(await peer.archiveMemory(linked.memory));
+  resetEntityMentionIndexMemoryForTest();
+  assert.doesNotMatch((await recall(config, storage, question)) ?? "", /glows purple/);
+  assert.equal(scans.mock.callCount(), 1, "archiving a tracked source should only refresh its entity");
+});
+
+test("tracked writes do not hide direct memory edits, additions or removals across restarts", async (t) => {
+  const { memoryDir, workspaceDir, config, storage } = await buildHarness("remnic-delta-external");
+  t.after(() => removeHarness(memoryDir, workspaceDir));
+  const entityRef = await storage.writeEntity("Cedar Lattice", "project", ["Cedar Lattice watches the pier."]);
+  const { memory } = await storage.writeMemory("fact", "The west light glows purple.", { entityRef });
+  await recall(config, storage, QUERY);
+  const text = await readFile(memory.path, "utf8");
+  await writeFile(memory.path, text.replace("purple", "yellow"));
+  const extra = path.join(path.dirname(memory.path), "extra.md");
+  await writeFile(extra, text.replace(memory.frontmatter.id, "extra").replace("purple", "silver"));
+  await storage.writeMemory("fact", "Unrelated tidal marker.", {});
+  resetEntityMentionIndexMemoryForTest();
+  const edited = await recall(config, storage, QUERY) ?? "";
+  assert.match(edited, /yellow/);
+  assert.match(edited, /silver/);
+  assert.doesNotMatch(edited, /purple/);
+  await rm(memory.path);
+  await storage.writeMemory("fact", "Another unrelated marker.", {});
+  resetEntityMentionIndexMemoryForTest();
+  assert.doesNotMatch(await recall(config, storage, QUERY) ?? "", /yellow/);
+});
+
+test("duplicate memory snippets with conflicting origins remain fenced on replay", async (t) => {
+  const { memoryDir, workspaceDir, config, storage } = await buildHarness("remnic-delta-origin");
+  t.after(() => removeHarness(memoryDir, workspaceDir));
+  const entityRef = await storage.writeEntity("Cedar Lattice", "project", ["Cedar Lattice watches the pier."]);
+  const content = "The west light glows purple.";
+  await storage.writeMemory("preference", content, { entityRef, origin: "tool_output" });
+  await recall(config, storage, QUERY);
+  await storage.writeMemory("fact", content, { entityRef, origin: "assistant" });
+  resetEntityMentionIndexMemoryForTest();
+  const section = await recall(config, storage, QUERY, { originAuthorityEnabled: true, untrustedOrigins: ["tool_output", "unknown"] });
+  assert.match(section ?? "", /> The west light glows purple/);
+});
+
+test("a broken category does not block recall from a healthy category during replay", async (t) => {
+  const { memoryDir, workspaceDir, config, storage } = await buildHarness("remnic-delta-category");
+  t.after(() => removeHarness(memoryDir, workspaceDir));
+  const entityRef = await storage.writeEntity("Cedar Lattice", "project", ["Cedar Lattice watches the pier."]);
+  await recall(config, storage, QUERY);
+  await storage.writeMemory("preference", "The west light glows purple.", { entityRef });
+  const facts = path.join(memoryDir, "facts");
+  await rm(facts, { recursive: true, force: true });
+  await writeFile(facts, "not a directory");
+  resetEntityMentionIndexMemoryForTest();
+  assert.match(await recall(config, storage, QUERY) ?? "", /glows purple/);
+});
+
+test("editing one of two same-named entities preserves the tie-break", async (t) => {
+  const { memoryDir, workspaceDir, config, storage } = await buildHarness("remnic-delta-order");
+  t.after(() => removeHarness(memoryDir, workspaceDir));
+  const person = await storage.writeEntity("Cedar Lattice", "person", ["Person by the pier."]);
+  await storage.writeEntity("Cedar Lattice", "project", ["Project by the pier."]);
+  const query = "Who is Cedar Lattice?";
+  assert.match(await recall(config, storage, query, { maxHints: 1 }) ?? "", /\(person\)/);
+  await storage.addEntityRelationship(person, { target: "North Pier", label: "supports" });
+  resetEntityMentionIndexMemoryForTest();
+  assert.match(await recall(config, storage, query, { maxHints: 1 }) ?? "", /\(person\)/);
 });

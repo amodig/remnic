@@ -1,6 +1,9 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import { createHash } from "node:crypto";
+import { open } from "node:fs/promises";
 import { appendFileSync, mkdirSync, statSync } from "node:fs";
 import path from "node:path";
+import { resolveSafeStoragePath } from "./storage-paths.js";
 
 /**
  * Entity-mention freshness, separate from the hot-memories corpus sentinel.
@@ -51,14 +54,45 @@ function localEpoch(key: string, disk: number): { extra: number; disk: number } 
   return created;
 }
 
-function bump(dir: string): void {
+// Keep the byte-offset version contract. A path hash and its invalidation are
+// one append, so a peer can never see a version without its corresponding edit.
+export function mentionPathHash(dir: string, file: string): string {
+  return createHash("sha256").update(path.relative(dir, file)).digest("hex");
+}
+
+export async function changedMentionPaths(dir: string, start: number, end: number): Promise<Set<string> | null> {
+  const length = end - start;
+  if (!Number.isSafeInteger(start) || start < 0 || length < 0 || length > 1024 * 1024 || length % 65 !== 0) return null;
+  if (!length) return new Set();
+  if (fallbackByDir.get(path.resolve(dir))?.extra) return null;
+  try {
+    const file = await open(await resolveSafeStoragePath(dir, epochFile(dir)), "r");
+    try {
+      const buf = Buffer.alloc(length);
+      if ((await file.stat()).size !== end || (await file.read(buf, 0, length, start)).bytesRead !== length) return null;
+      const changes = new Set<string>();
+      for (let offset = 0; offset < length; offset += 65) {
+        const record = buf.toString("latin1", offset, offset + 65);
+        if (!/^[a-f0-9]{64}\n$/.test(record)) return null;
+        changes.add(record.slice(0, -1));
+      }
+      return changes;
+    } finally {
+      await file.close();
+    }
+  } catch {
+    return null;
+  }
+}
+
+function bump(dir: string, changedPath?: string): void {
   const key = path.resolve(dir);
   const filePath = epochFile(dir);
   const before = diskSize(filePath);
   let appended = false;
   try {
     mkdirSync(path.dirname(filePath), { recursive: true });
-    appendFileSync(filePath, "x");
+    appendFileSync(filePath, changedPath ? `${mentionPathHash(dir, changedPath)}\n` : "x");
     appended = true;
   } catch {
     // The file can still be stat-able (read-only, or the disk is full). The
@@ -118,3 +152,5 @@ export const entityMentionEpoch = {
   registerReset,
   reset,
 };
+
+export { mentionField };

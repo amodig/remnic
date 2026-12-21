@@ -23,9 +23,11 @@ import {
   yieldEntityRecallScan,
   yieldEntityRecallScanEvery,
 } from "./entity-recall-cancellation.js";
+import { linkMemory, mentionSources, replayMentionChanges } from "./entity-mention-delta.js";
 import { applyCarriedMemorySnippets } from "./entity-mention-carry.js";
 import {
   entityMentionCacheGeneration,
+  entityMentionPersistedIndexReadable,
   entityMentionIdentity,
   entityMentionScopeKey,
   noteWarmPersistedMentionIndex,
@@ -38,6 +40,7 @@ import {
   entitiesDigest,
   readCurrentPersistedEntityIndex,
   readEntityIndexState,
+  readPersistedMentionMeta,
   summarizeEntityIndex,
   writeEntityIndexState,
   type EntityMentionIndex,
@@ -348,12 +351,25 @@ async function buildEntityMentionIndex(
   const persistGeneration = storage ? entityMentionCacheGeneration(storage.dir) : 0;
   const entityStatusVersionBefore = storage?.getMemoryStatusVersion();
   const mentionIdentityBefore = storage ? entityMentionIdentity(storages) : undefined;
-  const [previous, entityFileSets, memorySets] = await Promise.all([
-    storage ? readEntityIndexState(storage, abortSignal) : Promise.resolve(null),
+  const previous = storage ? await readEntityIndexState(storage, abortSignal) : null;
+  // Native aliases may attach to multiple entries. Rebuild that graph as a unit.
+  const sources = storage && !nativeChunks.length ? await mentionSources(storage, abortSignal) : null;
+  const files = sources?.files;
+  const meta = files && storage && previous && entityMentionPersistedIndexReadable(storage.dir)
+    ? await readPersistedMentionMeta(storage.dir, previous, scopeKey) : null;
+  checkEntityRecallAbort(abortSignal);
+  const delta = storage && previous && meta?.inputsDigest && mentionIdentityBefore && sources &&
+    persistGeneration === entityMentionCacheGeneration(storage.dir) && scopeKey === currentScopeKey()
+    ? await replayMentionChanges(storage, previous.index, meta.inputsDigest, Number(meta.mentionIdentity.mentionEpoch),
+        Number(mentionIdentityBefore.mentionEpoch), sources, abortSignal)
+    : null;
+  if (delta) carrySnippets = undefined;
+  const [entityFileSets, memorySets] = delta ? [[delta.edited], [delta.memories]] : await Promise.all([
     Promise.all(storages.map((scopedStorage) => scopedStorage.readAllEntityFiles({ abortSignal }))),
     carrySnippets
       ? Promise.resolve([])
-      : Promise.all(storages.map((scopedStorage) => scopedStorage.readAllMemories({ abortSignal }))),
+      // Never bind current file stamps to old hot-cache content.
+      : Promise.all(storages.map((scopedStorage) => scopedStorage.readAllMemories({ abortSignal, retainRaw: !sources }))),
   ]);
   // The bulk reads now stop at their own scan boundaries (issue #2307); this
   // checkpoint still guards the (larger) indexing pass over their results.
@@ -370,7 +386,7 @@ async function buildEntityMentionIndex(
   // explicit yield they hold the event loop and no recall section deadline can
   // fire during them (issue #2291).
   let scanned = 0;
-  const entities = new Map<string, EntityMentionIndexEntry>();
+  const entities = delta?.entities ?? new Map<string, EntityMentionIndexEntry>();
   for (const { entity, storage: entityStorage } of entityRecords) {
     scanned += 1;
     await yieldEntityRecallScanEvery(scanned, abortSignal);
@@ -420,14 +436,23 @@ async function buildEntityMentionIndex(
   const pendingSnippetReconcile = carrySnippets
     ? applyCarriedMemorySnippets(entities.values(), carrySnippets)
     : false;
+  const links = delta?.links ?? new Map<string, string>();
   if (!carrySnippets) {
     for (const memory of memories) {
       scanned += 1;
       await yieldEntityRecallScanEvery(scanned, abortSignal);
+      if (files && storage && !delta) linkMemory(links, storage.dir, memory);
       const entry = typeof memory.frontmatter.entityRef === "string" ? entities.get(memory.frontmatter.entityRef) : undefined;
       if (!entry) continue;
       const snippet = await readMemorySnippet(memory);
-      if (entry.memorySnippets.includes(snippet)) continue;
+      const duplicate = entry.memorySnippets.indexOf(snippet);
+      if (duplicate !== -1) {
+        // Conflicting provenance is unknown, regardless of contributor order.
+        if (entry.memorySnippetOrigins && entry.memorySnippetOrigins[duplicate] !== memory.frontmatter.origin) {
+          entry.memorySnippetOrigins[duplicate] = undefined;
+        }
+        continue;
+      }
       entry.memorySnippets.push(snippet);
       entry.memorySnippetOrigins = [...(entry.memorySnippetOrigins ?? []), memory.frontmatter.origin];
     }
@@ -458,7 +483,8 @@ async function buildEntityMentionIndex(
   }
 
   await yieldEntityRecallScan(abortSignal);
-  const sortedEntities = [...entities.values()].sort((left, right) => left.name.localeCompare(right.name));
+  const sortedEntities = [...entities.values()].sort((left, right) =>
+    left.name.localeCompare(right.name) || left.canonicalId.localeCompare(right.canonicalId));
   await yieldEntityRecallScan(abortSignal);
   const nextDigest = entitiesDigest(sortedEntities);
   const canPersistIndex = storage && mentionIdentityBefore &&
@@ -477,6 +503,8 @@ async function buildEntityMentionIndex(
   };
   if (canPersistIndex) {
     checkEntityRecallAbort(abortSignal);
+    const inputs = !carrySnippets && sources && files && files.size === entities.size && sortedEntities.every(e => files.has(e.canonicalId))
+      ? { files, links, stamps: sources.stamps } : undefined;
     await writeEntityIndexState(
       storage,
       index,
@@ -488,6 +516,7 @@ async function buildEntityMentionIndex(
       // cold-servable identity; a carried build's sidecar must stay absent.
       carrySnippets ? undefined : mentionIdentityBefore,
       scopeKey,
+      inputs,
     );
   }
   if (pendingSnippetReconcile) index.pendingSnippetReconcile = true;

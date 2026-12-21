@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { readFile, writeFile } from "node:fs/promises";
 import { z } from "zod";
 import { raceAbort } from "./abort-error.js";
+import { writeMentionInputs, type MentionInputs } from "./entity-mention-delta.js";
 import { checkEntityRecallAbort } from "./entity-recall-cancellation.js";
 import {
   entityMentionCacheGeneration,
@@ -111,6 +112,7 @@ export async function readEntityIndexState(
 const persistedMentionIndexMetaSchema = z.object({
   key: z.string(),
   scopeKey: z.string(),
+  inputsDigest: z.string().optional(),
   mentionIdentity: z.object({
     mentionEpoch: z.string(),
     entityMutation: z.string(),
@@ -123,23 +125,23 @@ const persistedMentionIndexMetaSchema = z.object({
  * bytes. Only a matching identity lets a cold process serve the file without
  * rescanning the corpus.
  */
-async function readPersistedMentionIdentity(
+export async function readPersistedMentionMeta(
   dir: string,
-  expectedKey: string,
+  state: { index: EntityMentionIndex; digest: string },
   expectedScopeKey: string,
-): Promise<EntityMentionIdentity | null> {
+) {
   try {
     const parsed = persistedMentionIndexMetaSchema.safeParse(
       JSON.parse(await readFile(persistedMentionIndexMetaFile(dir), "utf-8")),
     );
     if (
       !parsed.success ||
-      parsed.data.key !== expectedKey ||
+      parsed.data.key !== persistedIndexKey(state.index, state.digest) ||
       parsed.data.scopeKey !== expectedScopeKey
     ) {
       return null;
     }
-    return parsed.data.mentionIdentity;
+    return parsed.data;
   } catch {
     return null;
   }
@@ -155,11 +157,12 @@ export async function readCurrentPersistedEntityIndex(
   const generation = entityMentionCacheGeneration(storage.dir);
   const state = await readEntityIndexState(storage, abortSignal);
   if (!state || state.index.entityStatusVersion !== storage.getMemoryStatusVersion()) return null;
-  const identity = await raceAbort(
-    readPersistedMentionIdentity(storage.dir, persistedIndexKey(state.index, state.digest), scopeKey),
+  const meta = await raceAbort(
+    readPersistedMentionMeta(storage.dir, state, scopeKey),
     abortSignal,
     "entity recall aborted",
   );
+  const identity = meta?.mentionIdentity;
   // Both positive and negative answers need the same proof after the last await.
   if (
     !identity ||
@@ -177,6 +180,7 @@ export async function writeEntityIndexState(
   persistGeneration: number,
   mentionIdentity: EntityMentionIdentity | undefined,
   scopeKey: string | undefined,
+  inputs?: MentionInputs,
 ): Promise<void> {
   const key = persistedIndexKey(index, digest);
   await writePersistedEntityMentionIndex(
@@ -195,9 +199,11 @@ export async function writeEntityIndexState(
     // rebuild — so an unwritable meta file must not fail the build that just
     // produced a correct index.
     try {
+      const inputsDigest = inputs ? await writeMentionInputs(storage, inputs) : undefined;
+      if (entityMentionCacheGeneration(storage.dir) !== persistGeneration) return;
       await writeFile(
         persistedMentionIndexMetaFile(storage.dir),
-        JSON.stringify({ key, mentionIdentity, scopeKey }),
+        JSON.stringify({ key, mentionIdentity, scopeKey, inputsDigest }),
         "utf-8",
       );
     } catch {

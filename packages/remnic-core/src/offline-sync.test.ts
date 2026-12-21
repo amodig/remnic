@@ -913,6 +913,9 @@ test("offline sync includes durable runtime state and excludes only transient sy
     await write(root, "state/buffer.json.tmp-123-456", "tmp");
     await write(root, "state/embeddings.json", '{"version":1,"provider":"openai","model":"m","entries":{}}');
     await write(root, "state/entity-mention-index.json", "entities");
+    await write(root, "state/entity-mention-index.json.meta", "scope");
+    await write(root, "state/entity-mention-index.json.inputs", "links");
+    await write(root, "state/.entity-mention-epoch.log", "epoch");
     await write(root, "state/index_tags.json", "tags");
     await write(root, "state/index_time.json", "time");
     await write(root, "state/memory-lifecycle-ledger.jsonl", "ledger");
@@ -1014,12 +1017,8 @@ test("offline sync includes durable runtime state and excludes only transient sy
       }],
     });
 
-    // 21 = the 13 durable local-only files plus the 8 node-local excluded
-    // artifacts (the 6 prior ones plus the lifecycle lock and pending spill
-    // file), which the corrected apply-side view (#1793 review) now SEES and
-    // deliberately leaves untouched (counted as skipped) instead of hiding
-    // from enumeration entirely.
-    assert.equal(pull.skipped, 21);
+    // Apply sees but preserves 13 durable files and 11 node-local artifacts.
+    assert.equal(pull.skipped, 24);
     assert.equal(await readUtf8(root, "state/memory-lifecycle-ledger.jsonl"), "ledger");
   } finally {
     await rm(root, { recursive: true, force: true });

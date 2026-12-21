@@ -1,7 +1,8 @@
-import { readdir, stat } from "node:fs/promises";
+import { readdir } from "node:fs/promises";
 import { checkCorpusReadAbort, type CorpusReadOptions } from "../corpus-read-cancellation.js";
 import path from "node:path";
 import { isTrustedEntitiesRoot } from "./entity-migration-completion-cache.js";
+import { storageFileStamp } from "../storage-paths.js";
 import { log } from "../logger.js";
 import {
   warnIgnoredMacOsReplicationJunk,
@@ -44,14 +45,8 @@ export async function scanEntitiesDir(
   for (let i = 0; i < names.length; i += BATCH) {
     checkCorpusReadAbort(options);
     await Promise.all(names.slice(i, i + BATCH).map(async (name) => {
-      try {
-        const st = await stat(path.join(deps.entitiesDir, name));
-        listing.set(name, `${st.mtimeMs}:${st.size}`);
-      } catch {
-        // A racing rename/delete: mark unreadable so any mismatch against a
-        // stored snapshot forces a rebuild — never a false validation pass.
-        listing.set(name, "missing");
-      }
+      const stamp = await storageFileStamp(path.join(deps.entitiesDir, name));
+      listing.set(name, stamp ?? "missing");
     }));
   }
   return { names, listing };

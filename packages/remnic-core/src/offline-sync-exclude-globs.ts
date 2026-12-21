@@ -23,6 +23,9 @@ export const DEFAULT_OFFLINE_SYNC_EXCLUDE_GLOBS: readonly string[] = [
   "**/state/*.sqlite-*",
   "**/state/index_tags.json",
   "**/state/entity-mention-index.json",
+  "**/state/entity-mention-index.json.meta",
+  "**/state/entity-mention-index.json.inputs",
+  "**/state/.entity-mention-epoch.log",
   "**/state/memory-governance/runs/**",
   // Rotated recall-impression archives (issue #1910). The active
   // recall_impressions.jsonl stays remote-authoritative; only the .1..N
