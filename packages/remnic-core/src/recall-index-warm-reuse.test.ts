@@ -213,20 +213,20 @@ test("a real entity mutation still invalidates the warm indexes (#3529)", async 
     const counts = gateCorpusReads(t);
 
     await service.recall({ query: "What do you know about Alice?", sessionKey: "ki-mutate:session" });
-    const baseline = { ...counts };
+    const reads = t.mock.method(StorageManager.prototype, "readMentionEntity");
+    const baseline = counts.entityFiles;
 
     // A mutation through the orchestrator's own storage: the same write path
     // the daemon's remember/observe surface takes.
     await orchestrator.storage.writeEntity("Bob", "person", ["Bob owns the rollout"]);
 
     const afterMutation = await service.recall({
-      query: "What do you know about Alice?",
+      query: "What do you know about Bob?",
       sessionKey: "ki-mutate:session",
     });
-    assert.ok(
-      counts.entityFiles > baseline.entityFiles,
-      "an entity mutation must force a fresh corpus read for the index",
-    );
+    assert.equal(counts.entityFiles, baseline, "a new entity should not require a full corpus read");
+    assert.deepEqual(reads.mock.calls.map(call => path.basename(call.arguments[0])), ["person-bob.md"]);
+    assert.match(section(afterMutation.context, "entity_answer_hints") ?? "", /Bob owns the rollout/);
     assert.ok(
       section(afterMutation.context, "Knowledge Index")?.includes("Bob"),
       "post-mutation recall sees the new entity",
