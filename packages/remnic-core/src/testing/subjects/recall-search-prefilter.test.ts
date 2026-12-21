@@ -101,9 +101,17 @@ const subject: LifecycleSubject<RecallSearchPrefilterState> = {
     assert.ok(memFile, "stored memory file must exist for embedding test");
     const memPath = memFile.path;
 
+    const writer = new StorageManager(state.memoryDir);
+    const quoteId = await writer.writeArtifact("rollback checklist", { sourceMemoryId: writtenMem.id });
+    assert.equal((await state.storage.searchArtifacts("rollback", 1))[0]?.frontmatter.id, quoteId);
     if (row.dimensions.restart) {
       state.storage = new StorageManager(state.memoryDir);
     }
+
+    const quote = (await state.storage.searchArtifacts("rollback", 1))[0];
+    assert.equal(quote?.frontmatter.sourceMemoryId, writtenMem.id);
+    const added = await writer.writeArtifact("revised rollback checklist");
+    assert.equal((await state.storage.searchArtifacts("revised", 1))[0]?.frontmatter.id, added);
 
     const mockArtifacts: MemoryFile[] = [
       {
