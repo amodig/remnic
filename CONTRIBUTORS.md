@@ -38,12 +38,12 @@ sections above are maintained by hand and never touched by automation.
 
 <!-- BEGIN GENERATED CONTRIBUTORS (contributors.yml; do not hand-edit) -->
 
-- [@100menotu001](https://github.com/100menotu001)
 - [@dfein38347g](https://github.com/dfein38347g)
 - [@earlvanze](https://github.com/earlvanze)
 - [@Fancyhe1](https://github.com/Fancyhe1)
 - [@geekbozu](https://github.com/geekbozu)
 - [@hanming5](https://github.com/hanming5)
+- [@joshuaswarren](https://github.com/joshuaswarren)
 - [@KenFab](https://github.com/KenFab)
 - [@kopertop](https://github.com/kopertop)
 - [@MrGPUs](https://github.com/MrGPUs)
