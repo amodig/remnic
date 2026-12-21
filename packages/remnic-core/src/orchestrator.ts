@@ -1476,12 +1476,11 @@ export class Orchestrator {
   }
 
   constructor(config: PluginConfig, serviceIdOrStop?: string | AbortSignal) {
-    const serviceId = typeof serviceIdOrStop === "string" ? serviceIdOrStop : undefined;
-    const serverStopSignal = typeof serviceIdOrStop === "string" ? undefined : serviceIdOrStop;
+    const serverStopSignal = serviceIdOrStop instanceof AbortSignal ? serviceIdOrStop : undefined;
     // Admission waits must end before the server awaits readiness and scheduler teardown.
     const writerStop = serverStopSignal ? AbortSignal.any([serverStopSignal, this.shutdownSignal]) : this.shutdownSignal;
     this.config = config;
-    this.serviceId = serviceId;
+    this.serviceId = serviceIdOrStop instanceof AbortSignal ? undefined : serviceIdOrStop;
     // Thread the hot-memories cache escape hatch (issue #1902) to the storage
     // layer BEFORE any StorageManager is constructed below, so every instance
     // — including the ephemeral ones recall sub-stages build over the same dir

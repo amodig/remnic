@@ -10,7 +10,7 @@ import { gunzipSync } from "node:zlib";
 import { currentCorrelationId, runWithCorrelationId } from "./access-correlation.js";
 import { log } from "./logger.js";
 import { respondBufferAdmissionError } from "./access-http-admission.js";
-import { qmdWriterAdminAction } from "./access-http-qmd-writers.js";
+import { handleQmdWriterAdmin } from "./access-http-qmd-writers.js";
 import { resolveNamespaceCapabilities } from "./capabilities.js";
 import { WriteRateLimiter, type WriteRateLimitReservation } from "./write-rate-limiter.js";
 import { startEngramAccessHttpLagMonitor } from "./event-loop-lag.js";
@@ -897,17 +897,10 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
       return;
     }
 
-    const writerAction = qmdWriterAdminAction(req.method, pathname);
-    if (writerAction) {
-      // Connector credentials can be unrestricted too; only the configured primary bearer owns this switch.
+    if (handleQmdWriterAdmin(req.method, pathname, res, () => {
       const matched = this.resolveMatchedEntry(req, pathname);
-      if (!this.authToken || !matched || !this.timingSafeStringEqual(matched.token, this.authToken)) {
-        throw new EngramAccessForbiddenError("QMD writer control requires the primary operator token");
-      }
-      res.setHeader("cache-control", "no-store");
-      return this.respondJson(res, 200, writerAction());
-    }
-
+      return !!this.authToken && !!matched && this.timingSafeStringEqual(matched.token, this.authToken);
+    }, status => this.respondJson(res, 200, status))) return;
     if (
       req.method === "GET" &&
       (pathname === "/engram/v1/admin/dashboard" || pathname === "/remnic/v1/admin/dashboard")
