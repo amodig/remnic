@@ -591,3 +591,35 @@ test("editing one of two same-named entities preserves the tie-break", async (t)
   resetEntityMentionIndexMemoryForTest();
   assert.match(await recall(config, storage, query, { maxHints: 1 }) ?? "", /\(person\)/);
 });
+
+test("targeted entity read failures fall back except for cancellation and resource exhaustion", async (t) => {
+  const { memoryDir, workspaceDir, config, storage } = await buildHarness("remnic-delta-race");
+  t.after(() => removeHarness(memoryDir, workspaceDir));
+  await seed(storage);
+  await recall(config, storage, QUERY);
+  await storage.writeEntity("Fern Relay", "project", ["Fern Relay watches the fog line."]);
+  const bulk = t.mock.method(storage, "readAllEntityFiles");
+  const read = t.mock.method(storage, "readMentionEntity");
+  for (const error of [new DOMException("cancelled", "AbortError"), Object.assign(new Error("too many files"), { code: "EMFILE" })]) {
+    resetEntityMentionIndexMemoryForTest();
+    read.mock.mockImplementationOnce(async () => { throw error; });
+    await assert.rejects(recall(config, storage, QUERY), error);
+  }
+  assert.equal(bulk.mock.callCount(), 0);
+  resetEntityMentionIndexMemoryForTest();
+  read.mock.mockImplementationOnce(async () => { throw Object.assign(new Error("renamed"), { code: "ENOENT" }); });
+  assert.match(await recall(config, storage, QUERY) ?? "", /harbor lights/);
+  assert.equal(bulk.mock.callCount(), 1);
+});
+
+test("a partial scan cannot certify an unread memory as unchanged on replay", async (t) => {
+  const { memoryDir, workspaceDir, config, storage } = await buildHarness("remnic-delta-partial");
+  t.after(() => removeHarness(memoryDir, workspaceDir));
+  await seed(storage);
+  const reads = t.mock.method(storage, "readAllMemories");
+  reads.mock.mockImplementationOnce(async () => []);
+  assert.doesNotMatch(await recall(config, storage, QUERY) ?? "", /nightly/);
+  await storage.writeMemory("fact", "An unrelated update.", {});
+  resetEntityMentionIndexMemoryForTest();
+  assert.match(await recall(config, storage, QUERY) ?? "", /nightly/);
+});

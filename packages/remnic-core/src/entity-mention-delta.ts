@@ -8,6 +8,7 @@ import { checkEntityRecallAbort } from "./entity-recall-cancellation.js";
 import { mapInBatches } from "./map-in-batches.js";
 import { resolveSafeStoragePath, storageFileStamp } from "./storage-paths.js";
 import { scanEntitiesDir } from "./storage/entity-listing.js";
+import { isErrnoCode } from "./utils/errno.js";
 import type { EntityMentionIndex, EntityMentionIndexEntry } from "./entity-mention-index-state.js";
 import type { StorageManager } from "./storage.js";
 import type { EntityFile, MemoryFile } from "./types.js";
@@ -83,9 +84,9 @@ async function mentionFiles(storage: StorageManager, abortSignal?: AbortSignal):
   return files;
 }
 
-export function linkMemory(links: Map<string, string>, dir: string, memory: MemoryFile): void {
+export function linkMemory(links: Map<string, string>, key: string, memory: MemoryFile): void {
   const ref = mentionField(memory.frontmatter.entityRef);
-  if (ref !== undefined) links.set(mentionPathHash(dir, memory.path), hash(ref));
+  if (ref !== undefined) links.set(key, hash(ref));
 }
 
 export async function replayMentionChanges(
@@ -117,7 +118,15 @@ export async function replayMentionChanges(
       continue;
     }
     checkEntityRecallAbort(signal);
-    const entity = await storage.readMentionEntity(path.join(storage.dir, "entities", `${id}.md`));
+    let entity: EntityFile;
+    try {
+      entity = await storage.readMentionEntity(path.join(storage.dir, "entities", `${id}.md`));
+    } catch (error) {
+      checkEntityRecallAbort(signal);
+      if (isAbortError(error) || error instanceof SecureStoreLockedError || error instanceof SecureStoreDecryptError ||
+          isErrnoCode(error, "EMFILE") || isErrnoCode(error, "ENFILE")) throw error;
+      return null; // Let the bulk reader resolve racing renames and isolate bad entries.
+    }
     // Historical renames and canonical collisions need the full store's resolver.
     if (!entity.name.trim() || !entity.type.trim() || storage.normalizeEntityName(entity.name, entity.type) !== id) return null;
     edited.push(entity);
@@ -141,7 +150,7 @@ export async function replayMentionChanges(
     if (memory === undefined) continue;
     if (!memory) return null;
     loaded.set(key, memory);
-    linkMemory(links, storage.dir, memory);
+    linkMemory(links, key, memory);
     const after = links.get(key);
     if (after) dirty.add(after);
   }

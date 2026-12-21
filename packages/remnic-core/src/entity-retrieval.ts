@@ -24,6 +24,7 @@ import {
   yieldEntityRecallScanEvery,
 } from "./entity-recall-cancellation.js";
 import { linkMemory, mentionSources, replayMentionChanges } from "./entity-mention-delta.js";
+import { mentionPathHash } from "./entity-mention-epoch.js";
 import { applyCarriedMemorySnippets } from "./entity-mention-carry.js";
 import {
   entityMentionCacheGeneration,
@@ -441,7 +442,11 @@ async function buildEntityMentionIndex(
     for (const memory of memories) {
       scanned += 1;
       await yieldEntityRecallScanEvery(scanned, abortSignal);
-      if (files && storage && !delta) linkMemory(links, storage.dir, memory);
+      if (sources && storage && !delta) {
+        const key = mentionPathHash(storage.dir, memory.path);
+        sources.active.delete(key);
+        linkMemory(links, key, memory);
+      }
       const entry = typeof memory.frontmatter.entityRef === "string" ? entities.get(memory.frontmatter.entityRef) : undefined;
       if (!entry) continue;
       const snippet = await readMemorySnippet(memory);
@@ -488,6 +493,8 @@ async function buildEntityMentionIndex(
   await yieldEntityRecallScan(abortSignal);
   const nextDigest = entitiesDigest(sortedEntities);
   const canPersistIndex = storage && mentionIdentityBefore &&
+    // A best-effort bulk read can skip files. Never certify their unread bytes.
+    (!sources || delta || carrySnippets || (sources.active.size === 0 && sources.stamps.size === memories.length)) &&
     entityStatusVersionBefore === storage.getMemoryStatusVersion() &&
     persistGeneration === entityMentionCacheGeneration(storage.dir) &&
     scopeKey === currentScopeKey() &&
