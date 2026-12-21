@@ -482,7 +482,7 @@ export class BufferDrainClaims {
    * skips them), then the summary, then the inbox delete. Callers hold the
    * claim lock, so no append can land between the read and the delete.
    */
-  private async writeClaimBody(
+  protected async writeClaimBody(
     key: string,
     claim: DrainClaimFile,
     consumed: readonly string[] = [],
@@ -541,12 +541,8 @@ export class BufferDrainClaims {
     } catch {
       return null;
     }
-    try {
-      const cached = summarySchema.parse(JSON.parse(await readFile(`${bodyPath}${COUNT_SUFFIX}`, "utf8")));
-      if (cached.size === identity.size && cached.mtimeMs === identity.mtimeMs) return cached;
-    } catch {
-      // No usable summary: fall through to the body.
-    }
+    const cached = await this.readCachedSummary(bodyPath, identity);
+    if (cached) return cached;
     let claim: DrainClaimFile | null;
     try {
       claim = parseBody(await this.io.read(bodyPath));
@@ -555,6 +551,34 @@ export class BufferDrainClaims {
       return null;
     }
     return claim ? await this.writeSummary(bodyPath, claim, identity) : null;
+  }
+
+  /** The sidecar summary, only while it still matches the body's size and mtime; never parses the body. */
+  private async readCachedSummary(bodyPath: string, identity: { size: number; mtimeMs: number }): Promise<ClaimSummary | null> {
+    try {
+      const cached = summarySchema.parse(JSON.parse(await readFile(`${bodyPath}${COUNT_SUFFIX}`, "utf8")));
+      return cached.size === identity.size && cached.mtimeMs === identity.mtimeMs ? cached : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Pending turns of the claim when that is knowable WITHOUT parsing the body (a body can be hundreds of MB,
+   * and every full `load` puts all of it in the heap): the `.count` sidecar must still match the body's size
+   * and mtime, and no inbox record may be waiting, because an inbox folds into the count by identity and the
+   * body's own count would undercount it. Null means unknown: the caller loads the claim.
+   */
+  async pendingTurnCountIfCached(key: string): Promise<number | null> {
+    if ((await this.bytesOf(this.inboxFor(key))) !== 0) return null;
+    const bodyPath = this.fileFor(key);
+    let identity;
+    try {
+      identity = await stat(bodyPath);
+    } catch {
+      return null;
+    }
+    return (await this.readCachedSummary(bodyPath, identity))?.pending ?? null;
   }
 
   private async readLease(key: string): Promise<DrainLease | null> {
@@ -625,21 +649,20 @@ export class BufferDrainClaims {
         // No claim exists, so an inbox here is an orphan from a crash between
         // a release's deletes: the new claim must not replay it.
         await unlink(this.inboxFor(key)).catch(() => {});
-        try {
-          await rename(sessionPath, this.fileFor(key));
-        } catch (err) {
-          // The session file is gone: either it never existed, or another
-          // drainer claimed it first.
-          if (!existsSync(sessionPath)) {
-            if (this.isClaimed(key)) return "already_claimed";
-            return "empty";
-          }
-          throw err;
+        const claim = await this.stageSessionClaimContent(key);
+        if (claim === null) {
+          // Under the lock no other drainer can create a claim, so a claim
+          // file present here is the content this call just staged: the
+          // session file (or row body) existed but did not parse. Leaving it
+          // would pin the key to already_claimed forever — remove it and
+          // report the session empty, like the pre-WAL path did.
+          if (this.isClaimed(key)) await unlink(this.fileFor(key)).catch(() => {});
+          return this.isClaimed(key) ? "already_claimed" : "empty";
         }
-        const claim = await this.readClaimBody(key);
-        if (!claim || pendingTurns(claim.entry) === 0) {
-          // Empty content: nothing to drain. Delete the moved file so the
-          // empty entry keeps living with its owner, not as a stale claim.
+        if (pendingTurns(claim.entry) === 0) {
+          // Empty content: nothing to drain. Delete the moved claim file so
+          // the empty entry keeps living with its owner, not as a stale
+          // claim.
           await unlink(this.fileFor(key)).catch(() => {});
           return "empty";
         }
@@ -648,6 +671,24 @@ export class BufferDrainClaims {
         return "claimed";
       },
     );
+  }
+
+  /**
+   * Under the claim lock: make the session's persisted content the claim
+   * body at `fileFor(key)` and return it — `null` when no content existed.
+   * The file backend renames the session file into the drain dir; a
+   * row-backed session store (issue #3867) overrides this to write the
+   * claim from its row and retire the row once the claim is durable.
+   */
+  protected async stageSessionClaimContent(key: string): Promise<DrainClaimFile | null> {
+    const sessionPath = path.join(this.stateDir, "buffer", bufferSessionFileName(key));
+    try {
+      await rename(sessionPath, this.fileFor(key));
+    } catch (err) {
+      if (!existsSync(sessionPath)) return null;
+      throw err;
+    }
+    return await this.readClaimBody(key);
   }
 
   /**

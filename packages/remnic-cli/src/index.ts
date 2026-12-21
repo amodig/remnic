@@ -10,6 +10,7 @@
  *   who-knows <topic> Rank entities by expertise on a topic
  *   wearables <cmd>   Wearable transcript sources (Limitless / Bee / Omi)
  *   location <cmd>    Location day sync (status | check | sync | backfill | day)
+ *   backfill [cmd]    Replay host session histories into memory; `check` scores recall delta
  *   doctor            Run diagnostics
  *   config            Show current config
  *   daemon <cmd>      start | stop | restart | status | install | uninstall the system service
@@ -184,7 +185,7 @@ import {
   validateCapabilitiesForMint,
 } from "@remnic/core";
 import { PLUGIN_ID as REMNIC_OPENCLAW_PLUGIN_ID, resolveRemnicPluginEntry } from "@remnic/core/plugin-id.js";
-import { runMeetingsBinaryCommand } from "./commands/meetings.js"; import { runTimelineBinaryCommand } from "./commands/timeline.js"; import { runWearablesBinaryCommand } from "./commands/wearables.js"; import { runLocationBinaryCommand } from "./commands/location.js";
+import { runMeetingsBinaryCommand } from "./commands/meetings.js"; import { runTimelineBinaryCommand } from "./commands/timeline.js"; import { runWearablesBinaryCommand } from "./commands/wearables.js"; import { runLocationBinaryCommand } from "./commands/location.js"; import { runBackfillBinaryCommand } from "./commands/backfill.js";
 import { initCliLogger } from "./cli-logger.js";
 import { joinStartupSyncOrWarn } from "./startup-sync-join.js";
 import { BUFFER_DRAIN_USAGE, runBufferDrain } from "./buffer-drain-cmd.js";
@@ -253,6 +254,7 @@ import {
   tryLoadBenchModule,
 } from "./optional-bench.js";
 import { cmdSecurity } from "./cmd-security.js";
+import { cmdQmd } from "./cmd-qmd.js";
 import {
   LAUNCHD_LABEL,
   LAUNCHD_LABEL_CANDIDATES,
@@ -470,12 +472,14 @@ type CommandName =
   | "training:export"
   | "import"
   | "import-lossless-claw"
+  | "backfill"
   | "action-confidence"
   | "xray"
   | "why"
   | "who-knows"
   | "promotion-candidates"
   | "security"
+  | "qmd"
   | "wearables"
   | "meetings" | "timeline" | "okf" | "location" | "export" | "standup" | "journal" | "journal-vault" | "activity-privacy" | "activity-export" | "activity-status" | "vault-publish" | "codegraph"
   | "external-wiki"
@@ -4715,14 +4719,12 @@ export function summarizeQueryExplainFallbackResults(result: {
   });
 }
 
-export function buildQueryRecallRequest(queryText: string): {
-  query: string;
-  mode: "auto";
-  sessionKey: string;
-} {
+export function buildQueryRecallRequest(queryText: string) {
+  // Omit mode so planning stays automatic: a pinned "auto" is
+  // indistinguishable from implicit hook traffic downstream, which the
+  // explicit-minimum fallback must skip.
   return {
     query: queryText,
-    mode: "auto",
     sessionKey: `remnic-cli:query:${process.pid}`,
   };
 }
@@ -12720,6 +12722,9 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
     case "security":
       await cmdSecurity(rest);
       break;
+    case "qmd":
+      await cmdQmd(rest);
+      break;
     case "doctor":
       await cmdDoctor();
       break;
@@ -13099,6 +13104,9 @@ Other:
     }
     case "location":
       await runLocationBinaryCommand(rest);
+      break;
+    case "backfill":
+      await runBackfillBinaryCommand(rest);
       break;
     case "okf":
       await runOkfBinaryCommand(rest);
@@ -13506,6 +13514,14 @@ Usage:
   remnic import-lossless-claw --src <path> [--dry-run] [--session-filter <id>]
     Migrate a lossless-claw LCM database into Remnic's LCM mode. Run
     'remnic import-lossless-claw --help' for full usage.
+  remnic backfill [--source <id>] [--dir <path>] [--limit <n>]
+                  [--since <date>] [--until <date>] [--dry-run] [--json]
+    Replay past session histories (Hermes/OpenClaw/Claude/Codex) into Remnic
+    memory. Run 'remnic backfill --help' for full usage.
+  remnic backfill status [--dir <path>] [--json]
+    Show imported sessions, turns sent, the live watermark, and remaining work.
+  remnic backfill check --questions <file> [--baseline] [--json]
+    Score recall before/after a backfill over a multilingual question set.
   remnic capsule fork <archive> --target <dir> --fork-id <id>
     Fork a capsule archive into a memory root. Records land under
     forks/<source-capsule-id>/ and a lineage breadcrumb is written to

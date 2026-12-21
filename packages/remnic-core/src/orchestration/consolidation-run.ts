@@ -41,6 +41,7 @@ import {
   resolveCapabilities,
   resolveConsolidationCapabilities,
   resolveCreationMemoryCapabilities,
+  resolveGraphConstructionCapabilities,
   resolveIndexingCapabilities,
   resolveMemoryLifecycleCapabilities,
   resolvePipelineProcessingCapabilities,
@@ -706,10 +707,14 @@ export class ConsolidationRunCoordinator {
       }
     }
 
+    // Retention deletes are the primary's decision: on a failover replica
+    // (`consolidationEnabled: false`) an expired commitment or fact stays until
+    // the primary removes it and converge carries the deletion over (#3833).
+    const retentionDeletesEnabled = resolveConsolidationCapabilities(config).consolidationEnabled !== false;
     // Clean expired commitments
-    const deletedCommitments = await storage.cleanExpiredCommitments(
-      config.commitmentDecayDays,
-    );
+    const deletedCommitments = retentionDeletesEnabled
+      ? await storage.cleanExpiredCommitments(config.commitmentDecayDays)
+      : [];
     if (deletedCommitments.length > 0) {
       memoryItemMutated = true;
       log.info(`cleaned ${deletedCommitments.length} expired commitments`);
@@ -734,7 +739,10 @@ export class ConsolidationRunCoordinator {
         const lifecycle = await applyCommitmentLedgerLifecycle({
           memoryDir: config.memoryDir,
           commitmentLedgerDir: config.commitmentLedgerDir,
+          // The open -> expired transition is not a delete and ran on every
+          // daemon before the gate existed; only the decay unlink follows it.
           enabled: true,
+          deletesEnabled: retentionDeletesEnabled,
           decayDays: config.commitmentDecayDays,
         });
         if (
@@ -752,7 +760,7 @@ export class ConsolidationRunCoordinator {
     }
 
     // Clean memories past their TTL (speculative memories auto-expire)
-    const deletedTTL = await storage.cleanExpiredTTL();
+    const deletedTTL = retentionDeletesEnabled ? await storage.cleanExpiredTTL() : [];
     if (deletedTTL.length > 0) {
       memoryItemMutated = true;
       log.info(`cleaned ${deletedTTL.length} TTL-expired memories`);
@@ -870,10 +878,28 @@ export class ConsolidationRunCoordinator {
               `[semantic-consolidation] post-run telemetry refresh failed (non-fatal): ${err}`,
             );
           }
+          let dreamWeeklyNotes = "";
+          try {
+            const { runWeeklyDreamMissingLinkSynthesis } = await import(
+              "../maintenance/dream-weekly-synthesis.js"
+            );
+            const dreamWeekly = await runWeeklyDreamMissingLinkSynthesis(config.memoryDir, {
+              // Honor the operator's graph gates: a disabled graph must not be
+              // traversed (or written from) by scheduled REM synthesis either.
+              graphCaps: resolveGraphConstructionCapabilities(config),
+            });
+            if (dreamWeekly.missingLinks.length > 0) {
+              dreamWeeklyNotes = `; dream weekly synthesis flagged ${dreamWeekly.missingLinks.length} cross-domain missing link(s)`;
+            }
+          } catch (dreamWeeklyErr) {
+            log.debug(
+              `[dream-weekly-synthesis] REM hook failed (non-fatal): ${dreamWeeklyErr}`,
+            );
+          }
           await this.recordScheduledDreamsPhaseRun(
             "rem",
             remItemsProcessed,
-            `scheduled REM consolidation found ${semResult.clustersFound} clusters`,
+            `scheduled REM consolidation found ${semResult.clustersFound} clusters${dreamWeeklyNotes}`,
             {
               startedAt: remStartedAt,
               completedAt: new Date().toISOString(),

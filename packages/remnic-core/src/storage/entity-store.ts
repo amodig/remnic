@@ -17,6 +17,7 @@ import { normalizeEntityStructuredSection, sortStructuredSectionsBySchema } from
 import { withEntityCanonicalMutationLock } from "./entity-canonical-id-lock.js";
 import { assertSafeEntityId } from "./entity-id-safety.js";
 import { entitiesListingUnchanged, scanEntitiesDir } from "./entity-listing.js";
+import { createStoreFileScanner } from "../secure-store/entity-file-read.js";
 import {
   EntityMigrationCompletionCache,
   readEntityFileResolvingRename,
@@ -26,6 +27,7 @@ import { log } from "../logger.js";
 import { entityCacheStats, getCachedEntities, setCachedEntities } from "../memory-cache.js";
 import type { VersionTrigger } from "../page-versioning.js";
 import { SecureStoreDecryptError, SecureStoreLockedError } from "../secure-store/secure-fs.js";
+import { KnowledgeIndexSwr } from "./knowledge-index-swr.js";
 import type {
   EntityActivityEntry,
   EntityFile,
@@ -75,7 +77,9 @@ export interface EntityStoreDeps {
   getEntityMutationVersion(): number;
   getMemoryStatusVersion(): number;
   invalidateKnowledgeIndexCache(): void;
-  knowledgeIndexCache: { result: string; builtAt: number } | null;
+  /** Incrementally upsert a just-written entity into the cached scored corpus (#3817). */
+  patchKnowledgeIndexCache(entity: EntityFile, preBumpRevision: number): void;
+  knowledgeIndexCache: { scored: ScoredEntity[]; builtAt: number; revision: number; keyId: string } | null;
   okfConformanceEnabled(): boolean;
   normalizeEntityName(raw: string, type: string): string;
   readAllEntityFiles(): Promise<EntityFile[]>;
@@ -164,8 +168,9 @@ export class EntityStore {
           serializeEntityFile(located.entity, this.deps.entitySchemas, this.deps.okfConformanceEnabled()),
         );
         reconcileIfJournalMovedSync(stateDir, idsAtResolve, this.deps.currentHistoricalIds());
-        this.deps.invalidateKnowledgeIndexCache();
+        const preBumpRevision = this.deps.getEntityMutationVersion();
         this.deps.bumpEntityMutationVersion();
+        this.deps.patchKnowledgeIndexCache(located.entity, preBumpRevision);
         return true;
       }
       // The journal kept moving under us. A silent false would DROP the
@@ -372,9 +377,10 @@ export class EntityStore {
 
     await this.deps.snapshotBeforeWrite(filePath, "write");
     await this.deps.writeStorageSecureFile(filePath, serializeEntityFile(entity, this.deps.entitySchemas, this.deps.okfConformanceEnabled()));
-    this.deps.invalidateKnowledgeIndexCache();
     this.deps.bumpMemoryStatusVersion(); // invalidate entity cache
+    const preBumpRevision = this.deps.getEntityMutationVersion();
     this.deps.bumpEntityMutationVersion();
+    this.deps.patchKnowledgeIndexCache(entity, preBumpRevision);
     log.debug(`wrote entity ${normalized}`);
     return normalized;
   }
@@ -658,9 +664,10 @@ export class EntityStore {
     await this.deps.removeEntitySynthesisQueueEntries([
       ...new Set([name, this.deps.normalizeEntityName(entity.name, entity.type)]),
     ]);
-    this.deps.invalidateKnowledgeIndexCache();
     this.deps.bumpMemoryStatusVersion(); // invalidate entity cache
+    const preBumpRevision = this.deps.getEntityMutationVersion();
     this.deps.bumpEntityMutationVersion();
+    this.deps.patchKnowledgeIndexCache(entity, preBumpRevision);
   }
 
   /**
@@ -705,9 +712,16 @@ export class EntityStore {
 
       // Read all entity files in parallel batches to avoid O(N) sequential I/O.
       // With 3000+ entity files, sequential reads can take 15-20s under load.
-      // Batching at 100 keeps file-descriptor pressure manageable while staying fast.
-      const BATCH_SIZE = 100;
+      // Bound the batch so it stays safe at a low process fd limit (a 1000-wide
+      // batch exceeds a 256-fd limit and drops entries mid-scan, #3821).
+      const BATCH_SIZE = 200;
       const entities: EntityFile[] = [];
+      // Scan-scoped realpath reuse: resolve root/entities realpaths once for the
+      // whole walk instead of the per-file ancestor-lstat + 3 realpaths in
+      // readStoreFileBuffer (#3821 follow-up — the syscall hot path a cold
+      // scan still pays per entity). Seeded into the resolve-roots cache so the
+      // existing read path keeps decrypt/lock semantics unchanged.
+      await createStoreFileScanner(this.deps.baseDir);
       for (let i = 0; i < mdFiles.length; i += BATCH_SIZE) {
         // Per batch, so an abandoned caller stops within one batch of I/O instead
         // of reading every entity file for a result nobody awaits (issue #2307).
@@ -729,9 +743,14 @@ export class EntityStore {
               }
               return await readEntityFileResolvingRename(this.deps, entryPath, entityId);
             } catch (err) {
-              // Lock and decrypt failures abort the corpus read (the store
-              // is unusable or tampered); anything else isolates to this entry.
-              if (err instanceof SecureStoreLockedError || err instanceof SecureStoreDecryptError) throw err;
+              // Lock, decrypt, and fd-exhaustion failures abort the corpus read:
+              // a dropped entity would otherwise be cached as a complete scan
+              // (#3821). Anything else isolates to this entry.
+              // SAFETY: caught values are not typed; reading `.code` off an
+              // ErrnoException is defined even when it is absent (undefined).
+              const code = (err as NodeJS.ErrnoException)?.code;
+              if (err instanceof SecureStoreLockedError || err instanceof SecureStoreDecryptError
+                || code === "EMFILE" || code === "ENFILE") throw err;
               log.warn(`entity read isolated failure for ${entry}: ${err instanceof Error ? err.message : String(err)}`);
               return null;
             }
@@ -751,6 +770,13 @@ export class EntityStore {
           if (!entity.name.trim() || !entity.type.trim()) continue;
           entities.push(entity);
         }
+        // Yield the event loop between batches: parsing 100 entities is
+        // synchronous CPU work, and without a yield the full-corpus scan
+        // pins the loop for 15-20 s under load (the jarvis-ml 102 % CPU /
+        // 1201 ms event-lag P0).
+        const { promise, resolve } = Promise.withResolvers<void>();
+        setImmediate(resolve);
+        await promise;
       }
       // A signal that fired during the last batch's await would otherwise publish
       // and return as if uncancelled (issue #2307 review).
@@ -764,78 +790,32 @@ export class EntityStore {
     }
   }
 
-  /**
-   * Build the Knowledge Index: a compact markdown table of top-scored entities.
-   * Respects maxEntities and maxChars limits from config.
-   */
+  /** The in-flight corpus rebuild, or null when the cache is being served as-is. */
+  whenKnowledgeIndexFresh(): Promise<void> | null {
+    return this.knowledgeIndexSwr().whenFresh();
+  }
+
   async buildKnowledgeIndex(
     config: PluginConfig,
     overrides?: { maxEntities?: number; maxChars?: number },
   ): Promise<{ result: string; cached: boolean }> {
-    const useDefaultLimits =
-      overrides?.maxEntities === undefined &&
-      overrides?.maxChars === undefined;
-    // Return cached index if still fresh
-    if (
-      useDefaultLimits &&
-      this.deps.knowledgeIndexCache &&
-      Date.now() - this.deps.knowledgeIndexCache.builtAt < this.deps.storageManagerClass.KNOWLEDGE_INDEX_CACHE_TTL_MS
-    ) {
-      return { result: this.deps.knowledgeIndexCache.result, cached: true };
-    }
-
-    const entities = await this.deps.readAllEntityFiles();
-    if (entities.length === 0) {
-      if (useDefaultLimits) this.deps.knowledgeIndexCache = { result: "", builtAt: Date.now() };
-      return { result: "", cached: false };
-    }
-
-    const now = new Date();
-    const scored: ScoredEntity[] = entities.map((e) => ({
-      name: e.name,
-      type: e.type,
-      score: this.deps.storageManagerClass.scoreEntity(e, now),
-      factCount: e.facts.length,
-      summary: e.synthesis ?? e.summary,
-      topRelationships: e.relationships.slice(0, 3).map((r) => r.target),
-    }));
-
-    // Sort by score descending, take top N
-    scored.sort((a, b) => b.score - a.score);
-    const maxEntities = typeof overrides?.maxEntities === "number"
-      ? Math.max(0, Math.floor(overrides.maxEntities))
-      : config.knowledgeIndexMaxEntities;
-    const topN = scored.slice(0, maxEntities);
-
-    if (topN.length === 0) {
-      if (useDefaultLimits) this.deps.knowledgeIndexCache = { result: "", builtAt: Date.now() };
-      return { result: "", cached: false };
-    }
-
-    // Build markdown table
-    const header = "## Knowledge Index\n\n| Entity | Type | Summary | Connected to |\n|--------|------|---------|-------------|";
-    const rows: string[] = [];
-    let totalChars = header.length;
-    const maxChars = typeof overrides?.maxChars === "number"
-      ? Math.max(0, Math.floor(overrides.maxChars))
-      : config.knowledgeIndexMaxChars;
-
-    for (const entity of topN) {
-      const summary = entity.summary || `${entity.factCount} facts`;
-      const connected = entity.topRelationships.length > 0
-        ? entity.topRelationships.join(", ")
-        : "—";
-      const row = `| ${entity.name} | ${entity.type} | ${summary} | ${connected} |`;
-
-      if (totalChars + row.length + 1 > maxChars) break;
-      rows.push(row);
-      totalChars += row.length + 1;
-    }
-
-    const result = rows.length === 0 ? "" : `${header}\n${rows.join("\n")}\n`;
-    if (useDefaultLimits) this.deps.knowledgeIndexCache = { result, builtAt: Date.now() };
-    return { result, cached: false };
+    return this.knowledgeIndexSwr().build(config, overrides);
   }
+
+  /** Incrementally upsert a just-written entity into the cached scored corpus (#3817). */
+  patchKnowledgeIndexCache(entity: EntityFile, preBumpRevision: number): void {
+    this.knowledgeIndexSwr().patchWrittenEntity(entity, preBumpRevision);
+  }
+
+  /** Lazy SWR helper over the live deps (selfDeps stays the single wiring point). */
+  private knowledgeIndexSwr(): KnowledgeIndexSwr {
+    if (!this._knowledgeIndexSwr) {
+      this._knowledgeIndexSwr = new KnowledgeIndexSwr(this.deps);
+    }
+    return this._knowledgeIndexSwr;
+  }
+
+  private _knowledgeIndexSwr: KnowledgeIndexSwr | null = null;
 
   /**
    * Merge fragmented entity files that resolve to the same canonical name.
@@ -1145,6 +1125,10 @@ export class EntityStore {
           continue;
         }
         await this.deps.writeStorageSecureFile(canonicalPath, serializeEntityFile(mergedEntity, this.deps.entitySchemas, this.deps.okfConformanceEnabled()));
+        // Clear before the cleanup loop: a later group's write can throw
+        // after this bump, and the stale pre-merge rows must never survive
+        // into the writing manager's next recall (#3529 freshness).
+        this.deps.invalidateKnowledgeIndexCache();
         this.deps.bumpEntityMutationVersion();
 
         // Remove non-canonical files

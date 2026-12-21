@@ -178,6 +178,13 @@ function extractMcpDispatchMap(): Map<string, string> {
       new URL("./access-mcp-admin-tools.ts", import.meta.url),
       "MCP_ADMIN_OPS_MIGRATED_OPERATIONS",
     ),
+    // Fourth dispatch home (Workbook #204): the core-profile surface adds
+    // `status`/`tools_discover`, whose map fragment lives in
+    // mcp-tool-profile.ts and is merged into the transport's lookups.
+    ...extractMcpOperationMap(
+      new URL("./mcp-tool-profile.ts", import.meta.url),
+      "CORE_SURFACE_MIGRATED_OPERATIONS",
+    ),
   ]);
 }
 
@@ -394,6 +401,25 @@ function extractHttpRouteDispatchMap(): Map<string, Set<string>> {
     ] as const;
     for (const [method, pathname, operation] of browseRoutes) {
       if (browseSource.includes(`"${pathname}"`) && browseSource.includes(`enforceTokenOp("${operation}")`)) {
+        routeOps.set(`${method} ${pathname}`, new Set([operation]));
+      }
+    }
+  }
+
+  // Standing-watchdog routes (issue #14632): access-http.ts is at its line
+  // ratchet, so the route table delegates to respondWatchdogHttp via a
+  // dynamic import; the boundary dispatch markers live in access-http-watchdog.ts.
+  if (/respondWatchdogHttp\(/.test(source)) {
+    const watchdogSource = readFileSync(
+      new URL("./access-http-watchdog.ts", import.meta.url),
+      "utf-8",
+    );
+    const watchdogRoutes = [
+      ["POST", "/engram/v1/watchdog", "watchdog_scan"],
+      ["POST", "/engram/v1/watchdog/rules", "watchdog_rule_upsert"],
+    ] as const;
+    for (const [method, pathname, operation] of watchdogRoutes) {
+      if (watchdogSource.includes(`"${pathname}"`) && watchdogSource.includes(`getOperation("${operation}")`)) {
         routeOps.set(`${method} ${pathname}`, new Set([operation]));
       }
     }

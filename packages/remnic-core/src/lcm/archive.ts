@@ -1,4 +1,10 @@
 import type Database from "better-sqlite3";
+import {
+  FTS_BM25_TWO_PASS_SEED_HITS,
+  buildSecondPassFtsQuery,
+  extractRareNonQueryTermsFromHitBodies,
+  mergeTwoPassRankedResults,
+} from "./fts-bm25-two-pass.js";
 import { log } from "../logger.js";
 import {
   type LcmMessagePartInput,
@@ -53,6 +59,35 @@ export interface LcmStructuredRecallMatch {
 export const estimateTokens = estimateTokenCount;
 
 const PUBLIC_LCM_SEARCH_LIMIT = 100;
+
+/**
+ * Sessions that still hold at least `minTurns` turns (bound twice, in order) past their last depth-0 summary leaf.
+ *
+ * This runs on the main thread at LCM init, so its cost is the cost of a frozen server. The shape matters:
+ * one covering-index pass over the messages gives each session's size; the last leaf end is one seek into
+ * `idx_lcm_summary_leaf_end`; only a session with turns past that end walks its own tail, again on a covering
+ * index. The previous form joined EVERY message row to a materialized subquery through an automatic index
+ * (9.6M probes on the production archive: 88 s with a warm cache, minutes cold) and read the summary table's
+ * full rows to build that subquery. Result sets are identical (pinned against the old statement in
+ * lcm-scan-cost.test.ts).
+ */
+export const UNSUMMARIZED_SESSIONS_SQL = `
+  SELECT s.session_id AS session_id
+  FROM (
+    SELECT t.session_id AS session_id, t.max_turn AS max_turn,
+           COALESCE((SELECT MAX(n.msg_end) FROM lcm_summary_nodes n
+                     WHERE n.session_id = t.session_id AND n.depth = 0), -1) AS last_end
+    FROM (
+      SELECT session_id, MAX(turn_index) AS max_turn
+      FROM lcm_messages
+      GROUP BY session_id
+      HAVING COUNT(*) >= ?
+    ) t
+  ) s
+  WHERE s.max_turn > s.last_end
+    AND (SELECT COUNT(*) FROM lcm_messages m
+         WHERE m.session_id = s.session_id AND m.turn_index > s.last_end) >= ?
+`;
 
 function normalizeSearchLimit(limit: number, fallback = 10, max = PUBLIC_LCM_SEARCH_LIMIT): number {
   if (typeof limit !== "number" || !Number.isFinite(limit)) return fallback;
@@ -237,22 +272,8 @@ export class LcmArchive {
     if (minTurns <= 0) return [];
     // SAFETY: the query returns one `session_id` column per session.
     const rows = this.db
-      .prepare(
-        `
-        SELECT m.session_id AS session_id
-        FROM lcm_messages m
-        LEFT JOIN (
-          SELECT session_id, MAX(msg_end) AS last_end
-          FROM lcm_summary_nodes
-          WHERE depth = 0
-          GROUP BY session_id
-        ) leaves ON leaves.session_id = m.session_id
-        WHERE m.turn_index > COALESCE(leaves.last_end, -1)
-        GROUP BY m.session_id
-        HAVING COUNT(*) >= ?
-      `,
-      )
-      .all(minTurns) as Array<{ session_id: string }>;
+      .prepare(UNSUMMARIZED_SESSIONS_SQL)
+      .all(minTurns, minTurns) as Array<{ session_id: string }>;
     return rows.map((row) => row.session_id);
   }
 
@@ -264,60 +285,27 @@ export class LcmArchive {
       const cappedLimit = normalizeSearchLimit(limit);
       if (cappedLimit === 0) return [];
 
-      let sql: string;
-      const params: unknown[] = [ftsQuery];
+      const queryTermsLower = extractQueryTermsLower(query);
+      const firstPassLimit = Math.min(
+        PUBLIC_LCM_SEARCH_LIMIT,
+        Math.max(cappedLimit, FTS_BM25_TWO_PASS_SEED_HITS),
+      );
+      const rows = this.queryFtsSnippetRows(ftsQuery, firstPassLimit, sessionId, sessionPrefix);
+      const { rows: merged } = this.applyBm25SecondPass(
+        rows,
+        queryTermsLower,
+        cappedLimit,
+        sessionId,
+        sessionPrefix,
+        (expansionQuery, passLimit) => this.queryFtsSnippetRows(expansionQuery, passLimit, sessionId, sessionPrefix),
+      );
 
-      if (sessionId) {
-        sql = `
-          SELECT m.turn_index, m.role, snippet(lcm_messages_fts, 0, '>>>', '<<<', '...', 48) as snippet,
-                 m.session_id, rank
-          FROM lcm_messages_fts f
-          JOIN lcm_messages m ON m.id = f.rowid
-          WHERE lcm_messages_fts MATCH ?
-            AND m.session_id = ?
-          ORDER BY rank
-          LIMIT ?
-        `;
-        params.push(sessionId, cappedLimit);
-      } else if (sessionPrefix) {
-        sql = `
-          SELECT m.turn_index, m.role, snippet(lcm_messages_fts, 0, '>>>', '<<<', '...', 48) as snippet,
-                 m.session_id, rank
-          FROM lcm_messages_fts f
-          JOIN lcm_messages m ON m.id = f.rowid
-          WHERE lcm_messages_fts MATCH ?
-            AND m.session_id LIKE ? ESCAPE '\\'
-          ORDER BY rank
-          LIMIT ?
-        `;
-        params.push(`${escapeSqlLike(sessionPrefix)}%`, cappedLimit);
-      } else {
-        sql = `
-          SELECT m.turn_index, m.role, snippet(lcm_messages_fts, 0, '>>>', '<<<', '...', 48) as snippet,
-                 m.session_id, rank
-          FROM lcm_messages_fts f
-          JOIN lcm_messages m ON m.id = f.rowid
-          WHERE lcm_messages_fts MATCH ?
-          ORDER BY rank
-          LIMIT ?
-        `;
-        params.push(cappedLimit);
-      }
-
-      const rows = this.db.prepare(sql).all(...params) as Array<{
-        turn_index: number;
-        role: string;
-        snippet: string;
-        session_id: string;
-        rank: number;
-      }>;
-
-      return rows.map((r) => ({
+      return merged.map((r) => ({
         turn_index: r.turn_index,
         role: r.role,
         snippet: r.snippet,
         session_id: r.session_id,
-        score: -r.rank, // FTS5 rank is negative; negate for ascending score
+        score: -r.rank,
       }));
     } catch (err) {
       log.debug(`LCM FTS search error: ${err}`);
@@ -381,6 +369,11 @@ export class LcmArchive {
         params.push(cappedLimit);
       }
 
+      const firstPassLimit = Math.min(
+        PUBLIC_LCM_SEARCH_LIMIT,
+        Math.max(cappedLimit, FTS_BM25_TWO_PASS_SEED_HITS),
+      );
+      params[params.length - 1] = firstPassLimit;
       const rows = this.db.prepare(sql).all(...params) as Array<{
         id: number;
         turn_index: number;
@@ -390,17 +383,32 @@ export class LcmArchive {
         rank: number;
       }>;
 
-      // Deduplicate by message id (same message may match multiple terms)
+      const queryTermsLower = new Set(queryWords);
+      const { rows: merged, expansionTerms } = this.applyBm25SecondPass(
+        rows,
+        queryTermsLower,
+        cappedLimit,
+        sessionId,
+        sessionPrefix,
+        (expansionQuery, passLimit) => {
+          const expansionParams = [expansionQuery, ...params.slice(1, -1), passLimit];
+          // SAFETY: expansion reuses the first-pass SELECT shape on lcm_messages rows.
+          return this.db.prepare(sql).all(...expansionParams) as typeof rows;
+        },
+      );
+
       const seen = new Set<number>();
       const results: LcmSearchWithContentResult[] = [];
-      for (const r of rows) {
+      for (const r of merged) {
         if (seen.has(r.id)) continue;
         seen.add(r.id);
         results.push({
           id: r.id,
           turn_index: r.turn_index,
           role: r.role,
-          content: extractExcerpt(r.content, queryWords, excerptChars),
+          // Expansion-only hits may contain no original query word; window on
+          // the expansion terms that actually matched the document instead.
+          content: extractExcerpt(r.content, queryWords, excerptChars, expansionTerms),
           session_id: r.session_id,
           score: -r.rank,
         });
@@ -410,6 +418,94 @@ export class LcmArchive {
       log.debug(`LCM FTS searchWithContent error: ${err}`);
       return [];
     }
+  }
+
+  private queryFtsSnippetRows(
+    ftsQuery: string,
+    limit: number,
+    sessionId?: string,
+    sessionPrefix?: string,
+  ): FtsSnippetRow[] {
+    let sql: string;
+    const params: unknown[] = [ftsQuery];
+
+    if (sessionId) {
+      sql = `
+          SELECT m.id, m.turn_index, m.role, snippet(lcm_messages_fts, 0, '>>>', '<<<', '...', 48) as snippet,
+                 m.session_id, rank
+          FROM lcm_messages_fts f
+          JOIN lcm_messages m ON m.id = f.rowid
+          WHERE lcm_messages_fts MATCH ?
+            AND m.session_id = ?
+          ORDER BY rank
+          LIMIT ?
+        `;
+      params.push(sessionId, limit);
+    } else if (sessionPrefix) {
+      sql = `
+          SELECT m.id, m.turn_index, m.role, snippet(lcm_messages_fts, 0, '>>>', '<<<', '...', 48) as snippet,
+                 m.session_id, rank
+          FROM lcm_messages_fts f
+          JOIN lcm_messages m ON m.id = f.rowid
+          WHERE lcm_messages_fts MATCH ?
+            AND m.session_id LIKE ? ESCAPE '\\'
+          ORDER BY rank
+          LIMIT ?
+        `;
+      params.push(`${escapeSqlLike(sessionPrefix)}%`, limit);
+    } else {
+      sql = `
+          SELECT m.id, m.turn_index, m.role, snippet(lcm_messages_fts, 0, '>>>', '<<<', '...', 48) as snippet,
+                 m.session_id, rank
+          FROM lcm_messages_fts f
+          JOIN lcm_messages m ON m.id = f.rowid
+          WHERE lcm_messages_fts MATCH ?
+          ORDER BY rank
+          LIMIT ?
+        `;
+      params.push(limit);
+    }
+
+    // SAFETY: the statement selects the FTS snippet row shape declared in FtsSnippetRow.
+    return this.db.prepare(sql).all(...params) as FtsSnippetRow[];
+  }
+
+  private fetchMessageBodiesByIds(ids: readonly number[]): string[] {
+    if (ids.length === 0) return [];
+    const placeholders = ids.map(() => "?").join(", ");
+    // SAFETY: the statement selects only `id` and `content` from lcm_messages.
+    const rows = this.db
+      .prepare(`SELECT id, content FROM lcm_messages WHERE id IN (${placeholders})`)
+      .all(...ids) as Array<{ id: number; content: string }>;
+    const byId = new Map(rows.map((r) => [r.id, r.content] as const));
+    return ids.map((id) => byId.get(id) ?? "");
+  }
+
+  private applyBm25SecondPass<T extends { id: number; turn_index: number; session_id: string; rank: number; content?: string }>(
+    firstPass: readonly T[],
+    queryTermsLower: ReadonlySet<string>,
+    cappedLimit: number,
+    _sessionId: string | undefined,
+    _sessionPrefix: string | undefined,
+    runExpansionQuery: (expansionQuery: string, limit: number) => T[],
+  ) {
+    if (firstPass.length === 0) return { rows: [], expansionTerms: [] };
+    const seedRows = firstPass.slice(0, FTS_BM25_TWO_PASS_SEED_HITS);
+    const bodies =
+      seedRows[0]?.content !== undefined
+        ? seedRows.map((r) => r.content ?? "")
+        : this.fetchMessageBodiesByIds(seedRows.map((r) => r.id));
+    const expansionTerms = extractRareNonQueryTermsFromHitBodies(
+      bodies,
+      queryTermsLower,
+      STOPWORDS,
+    );
+    const expansionQuery = buildSecondPassFtsQuery(expansionTerms);
+    if (!expansionQuery) {
+      return { rows: mergeTwoPassRankedResults(firstPass, [], cappedLimit), expansionTerms };
+    }
+    const secondPass = runExpansionQuery(expansionQuery, cappedLimit);
+    return { rows: mergeTwoPassRankedResults(firstPass, secondPass, cappedLimit), expansionTerms };
   }
 
   searchStructuredParts(
@@ -550,17 +646,21 @@ export class LcmArchive {
  * Returns a window of ~excerptChars around the first matching term.
  * If content is shorter than excerptChars, returns the full content.
  */
-function extractExcerpt(content: string, queryWords: string[], excerptChars: number): string {
+function extractExcerpt(content: string, queryWords: string[], excerptChars: number, fallbackWords: string[] = []): string {
   if (content.length <= excerptChars) return content;
 
-  // Find the earliest position of any query word in the content
+  // Find the earliest position of any query word in the content; expansion-only
+  // hits match none of them, so fall back to the terms that produced the hit.
   const contentLower = content.toLowerCase();
   let bestPos = -1;
-  for (const word of queryWords) {
-    const pos = contentLower.indexOf(word);
-    if (pos !== -1 && (bestPos === -1 || pos < bestPos)) {
-      bestPos = pos;
+  for (const words of [queryWords, fallbackWords]) {
+    for (const word of words) {
+      const pos = contentLower.indexOf(word);
+      if (pos !== -1 && (bestPos === -1 || pos < bestPos)) {
+        bestPos = pos;
+      }
     }
+    if (bestPos !== -1) break;
   }
 
   // If no match found (shouldn't happen for FTS results), return start
@@ -715,3 +815,23 @@ function sanitizeFtsQuery(raw: string): string {
   }
   return words.map((w) => `"${w}"`).join(" OR ");
 }
+
+function extractQueryTermsLower(raw: string): Set<string> {
+  return new Set(
+    raw
+      .replace(/[^\w\s]/g, " ")
+      .split(/\s+/)
+      .filter((w) => w.length > 1 && !STOPWORDS.has(w.toLowerCase()))
+      .map((w) => w.toLowerCase()),
+  );
+}
+
+type FtsSnippetRow = {
+  id: number;
+  turn_index: number;
+  role: string;
+  snippet: string;
+  session_id: string;
+  rank: number;
+  content?: string;
+};

@@ -11,7 +11,7 @@ import {
   appendFile,
   open,
 } from "node:fs/promises";
-import { appendFileSync, createReadStream, mkdirSync, readFileSync, statSync } from "node:fs";
+import { appendFileSync, createReadStream, existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 import { computeLegacyContentHash, normalizeContent } from "./content-hash.js";
 import { parseDriftProvenance, serializeDriftProvenance } from "./preferences/drift-types.js";
@@ -25,7 +25,7 @@ import { log } from "./logger.js";
 import { createMemorySnapshot, loadTimeStamps } from "./memory-snapshot.js";
 import { assertMemoryFrontmatterId, warnProjectionFallback } from "./storage-guards.js";
 import { createTombstoneMigrationSourceContents } from "./storage/tombstone-migration-sources.js";
-import { MemoryReadStore, readWindowedMemories, type WindowedMemoryReadOptions, type WindowedMemoryReadResult } from "./storage/memory-read-store.js";
+import { MemoryReadStore, clearQuestionsCacheAndRefreshes, invalidateQuestionsCacheEntry, readWindowedMemories, type WindowedMemoryReadOptions, type WindowedMemoryReadResult } from "./storage/memory-read-store.js";
 import { runCommittedInvalidation } from "./storage/committed-invalidation.js";
 import { renderProfileWithLastUpdated, stripOkfProfileFrontmatter, withOkfProfileFrontmatter } from "./storage/profile-header.js";
 import { appendToProfileSerialized, commitConsolidatedProfileSerialized, type ProfileMutationPorts } from "./storage/profile-mutation.js";
@@ -87,6 +87,7 @@ import {
   updateCacheOnWrite,
   type HotCacheStatsSnapshot,
 } from "./memory-cache.js";
+import { patchRuleCacheAfterSingleFileWrite, ruleCacheEntryWarm } from "./storage/rule-cache-on-write.js";
 import {
   publishCorpusAfterScan,
   readWithStableStat,
@@ -105,6 +106,7 @@ import {
 import { entityMentionEpoch } from "./entity-mention-epoch.js";
 import { holdMentionNeutralFrontmatter } from "./storage/entity-mention-frontmatter-hold.js";
 import * as archive from "./archive-mutation-version.js";
+import { bumpCorpusMembershipVersion } from "./projected-path-cache.js";
 import { rotateMarkdownFileToArchive } from "./hygiene.js";
 import { sanitizeMemoryContent } from "./sanitize.js";
 import { withholdToolScopedFromSharedNamespace } from "./tool-scoped-memory.js";
@@ -126,8 +128,7 @@ import {
   probeEncryptedRegularFileHeader,
   readMaybeEncryptedFileBuffer,
   readMaybeEncryptedFile,
-  readMaybeEncryptedFileChunks,
-  writeMaybeEncryptedFile, writeMaybeEncryptedFileChunks,
+  writeMaybeEncryptedFile,
 } from "./secure-store/secure-fs.js";
 import {
   isConsolidationOperator,
@@ -156,8 +157,9 @@ import {
   type TombstoneStats,
 } from "./lifecycle/tombstones.js";
 import { supersessionKeysForFact } from "./temporal-supersession.js";
-import { BufferSessionFiles } from "./storage/buffer-session-files.js";
+import { createBufferSessionStore, type BufferSessionStore } from "./storage/buffer-session-store.js";
 import { BufferDrainClaims, type BufferSessionSaveOutcome } from "./storage/buffer-drain-claims.js";
+import type { BufferEntryCounts } from "./buffer-turn-helpers.js";
 import { runSupersessionSideEffects, type SupersessionAuditOptions } from "./storage/supersession-side-effects.js";
 import { saveDroppedExtractionChunk as saveDroppedChunk } from "./storage/dropped-extraction-chunk.js";
 import type {
@@ -327,13 +329,15 @@ function serializeFrontmatter(fm: MemoryFrontmatter): string {
     "---",
     `id: ${fm.id}`,
     `category: ${fm.category}`,
-    `created: ${fm.created}`,
     `updated: ${fm.updated}`,
     `source: ${fm.source}`,
     `confidence: ${fm.confidence}`,
     `confidenceTier: ${fm.confidenceTier}`,
     `tags: [${fm.tags.map((t) => `"${t}"`).join(", ")}]`,
   ];
+  // A synthesized `created` (stored file was undated) must not be persisted —
+  // writing the parse-time "now" would fabricate a creation timestamp.
+  if (fm.createdSynthesized !== true) lines.splice(3, 0, `created: ${fm.created}`);
   // OKF v0.1 interop (issue #1946): inert presentation metadata; `category` stays canonical.
   if (fm.language) lines.push(`language: ${fm.language}`);
   if (fm.type !== undefined) lines.push(`type: ${fm.type}`);
@@ -871,7 +875,7 @@ export function parseFrontmatter(raw: string): { frontmatter: MemoryFrontmatter;
     importance = { score, level, reasons, keywords };
   }
 
-  const result: { frontmatter: MemoryFrontmatter; content: string } = {
+  const result = {
     frontmatter: {
       id: fm.id ?? "",
       category: (fm.category ?? "fact") as MemoryCategory,
@@ -961,14 +965,13 @@ export function parseFrontmatter(raw: string): { frontmatter: MemoryFrontmatter;
       sources: parseProvenanceSources(fm.sources),
       provenance: reconcileProvenanceRead(parseProvenanceTag(fm.provenance), parseProvenanceSources(fm.sources)),
       faithfulness: parseFaithfulnessField(fm.faithfulness),
+      links: parseFrontmatterLinks(fmBlock, parseLinkReasonValue) ?? undefined,
     },
     content,
-  };
+  } satisfies { frontmatter: MemoryFrontmatter; content: string };
 
-  const links = parseFrontmatterLinks(fmBlock, parseLinkReasonValue);
-  if (links) {
-    result.frontmatter.links = links;
-  }
+  // Undated stored file — mark parse-time synthesized `created` so rewind checks fail closed (own-key only when synthesized: deepStrictEqual parity for dated files).
+  if (fm.created === undefined) /* SAFETY: createdSynthesized is an optional MemoryFrontmatter marker field. */ (result.frontmatter as MemoryFrontmatter).createdSynthesized = true;
 
   // Enum-like values repeat across nearly every record; share one instance each.
   internFrontmatterValues(result.frontmatter);
@@ -1756,7 +1759,7 @@ export type SealedWriteExtras = Omit<
 >;
 
 export class StorageManager extends TombstoneBlockedCaptureIndexHost {
-  private knowledgeIndexCache: { result: string; builtAt: number } | null = null;
+  private knowledgeIndexCache: { scored: import("./types.js").ScoredEntity[]; builtAt: number; revision: number; keyId: string } | null = null;
   private readonly deletionRevisionStore: DeletionRevisionStore;
   private readonly casRevisions: CasRevisionHost;
   private artifactIndexCache: { memories: MemoryFile[]; loadedAtMs: number; writeVersion: number } | null = null;
@@ -1959,7 +1962,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
    * OUTSIDE `stateDir`, so a data write always touches; a write under `stateDir`
    * is a pure state write and is skipped unless `touchStateWrites` is enabled.
    */
-  protected notifyCatalogWriteForPath(filePath: string): void {
+  notifyCatalogWriteForPath(filePath: string): void {
     if (!this.touchStateWrites && this.isStateFilePath(filePath)) return;
     this.notifyCatalogWrite();
   }
@@ -2001,7 +2004,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
    * Set by the orchestrator after init/unlock; cleared on lock.
    * The key buffer is NEVER logged or serialized.
    */
-  private _secureStoreKey: Buffer | null = null;
+  _secureStoreKey: Buffer | null = null;
 
   /**
    * When true (and `_secureStoreKey` is non-null), new writes are
@@ -2078,6 +2081,19 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
   }
 
   /**
+   * Content-stable counterpart of `hotCacheKeyId()`: a sha256 fingerprint of
+   * the key bytes, so a persisted artifact can tell two keys apart across a
+   * restart — the `secure-store:key:N` id is a process-local sequence that a
+   * different key re-claims in a new process. Plaintext and locked stores
+   * share the "" namespace, same as `hotCacheKeyId()`.
+   */
+  secureStoreKeyFingerprint(): string {
+    return this._secureStoreKey === null
+      ? ""
+      : `secure-store:sha256:${createHash("sha256").update(this._secureStoreKey).digest("hex").slice(0, 24)}`;
+  }
+
+  /**
    * Resolved hot-cache gate for THIS store (issue #1902, Cursor Medium): the
    * per-instance override if one was passed, else the per-dir/process default.
    * Recall sub-stages (verified-recall, semantic-rule) read this to honor the
@@ -2144,7 +2160,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
    * (optional) or throws (required), so a keyless caller can never fabricate an
    * encrypted write.
    */
-  private resolveWriteKey(forceEncrypt = false): Buffer | null {
+  resolveWriteKey(forceEncrypt = false): Buffer | null {
     if (!forceEncrypt && !this._secureStoreEncryptOnWrite) return null;
     if (this._secureStoreKey !== null) return this._secureStoreKey;
     if (this._secureStoreRequired) {
@@ -2217,7 +2233,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
   private readonly hotMemoriesCacheEnabled: boolean;
 
   constructor(
-    private readonly baseDir: string,
+    readonly baseDir: string,
     private readonly entitySchemas?: PluginConfig["entitySchemas"],
     /**
      * Hot-memories result cache gate (issue #1902). When omitted, resolves to
@@ -2348,9 +2364,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     return this._identityContinuityStore;
   }
 
-  get dir(): string {
-    return this.baseDir;
-  }
+  get dir(): string { return this.baseDir; }
 
   private identityFilePath(workspaceDir: string, namespace?: string): string {
     const rawNamespace = typeof namespace === "string" ? namespace.trim() : "";
@@ -2359,9 +2373,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     return path.join(workspaceDir, `IDENTITY.${safeNamespace}.md`);
   }
 
-  private versionFilePath(kind: SharedVersionKind): string {
-    return path.join(this.stateDir, `.${kind}-version.log`);
-  }
+  private versionFilePath(kind: SharedVersionKind): string { return path.join(this.stateDir, `.${kind}-version.log`); }
 
   private bumpSharedVersion(kind: SharedVersionKind, fallbackMap: Map<string, number>): number {
     const filePath = this.versionFilePath(kind);
@@ -2400,9 +2412,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     invalidateAllForDir(this.baseDir);
   }
 
-  getMemoryStatusVersion(): number {
-    return this.readSharedVersion("memory-status", StorageManager.memoryStatusVersionByDir);
-  }
+  getMemoryStatusVersion(): number { return this.readSharedVersion("memory-status", StorageManager.memoryStatusVersionByDir); }
 
   /**
    * Entity content revision used by migration discovery and entity-page cache coherence.
@@ -2422,9 +2432,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
    * version-keyed hot cache stays coherent across processes, WITHOUT
    * invalidating the version-keyed entity cache on every plain fact create.
    */
-  getMemoryCorpusVersion(): number {
-    return this.readSharedVersion("memory-corpus", StorageManager.memoryCorpusVersionByDir);
-  }
+  getMemoryCorpusVersion(): number { return this.readSharedVersion("memory-corpus", StorageManager.memoryCorpusVersionByDir); }
 
   /**
    * Bump only — NOT invalidateAllForDir (that would drop the very hot
@@ -2663,7 +2671,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     }
     return filePath;
   }
-  private readStorageSecureFile(filePath: string): Promise<string> {
+  public readStorageSecureFile(filePath: string): Promise<string> {
     return readMaybeEncryptedFile(filePath, this._secureStoreKey, this.baseDir);
   }
   async readDependencyPropagationQueueFile(filePath: string): Promise<string> {
@@ -2686,7 +2694,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     );
     return this.writeStorageSecureFile(target, content);
   }
-  protected writeStorageSecureFile(
+  public writeStorageSecureFile(
     filePath: string,
     content: string | Buffer,
     forceEncrypt = false,
@@ -2904,7 +2912,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     );
   }
 
-  private async appendStorageSecureFile(filePath: string, content: string): Promise<void> {
+  async appendStorageSecureFile(filePath: string, content: string): Promise<void> {
     const previous = this.secureAppendChains.get(filePath) ?? Promise.resolve();
     const current = previous.catch(() => undefined).then(() => this.appendStorageSecureFileUnlocked(filePath, content));
     const next = current.catch(() => undefined);
@@ -3001,7 +3009,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     await writeMaybeEncryptedFile(filePath, `${existing}${content}`, writeKey, {}, this.baseDir);
     this.notifyCatalogWriteForPath(filePath);
   }
-  private get stateDir(): string {
+  get stateDir(): string {
     return path.join(this.baseDir, "state");
   }
   private get offlineSyncDigestCachePath(): string {
@@ -4487,7 +4495,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
   static clearAllStaticCaches(): void {
     entityMentionEpoch.reset();
     clearInFlightReads();
-    StorageManager.questionsCache.clear();
+    clearQuestionsCacheAndRefreshes(StorageManager.questionsCache);
     StorageManager.coldMemoriesCache.clear(); // also wipe the cold-scan TTL cache
     StorageManager.artifactWriteVersionByDir.clear();
     StorageManager.memoryStatusVersionByDir.clear();
@@ -4588,23 +4596,18 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     // memory-status is deliberately NOT bumped here so plain creates/content
     // edits don't invalidate the entity cache (issue #1902).
     const { produced, exclusive } = this.bumpMemoryCorpusVersionExclusive();
+    if (scope === "memory-create" || opts.removedPath !== undefined) bumpCorpusMembershipVersion(this.baseDir);
     deleteInFlightReadsForDir(this.baseDir);
     let patchedOk = warm;
-    if (warm && opts.addedPath !== undefined && !this.isColdOrArchiveTierPath(opts.addedPath)) {
-      // Re-read + parse the ONE just-written file so the cached object is
-      // exactly what a fresh disk scan would yield — serialize→parse normalizes
-      // fields (e.g. an empty array becomes undefined), and the in-memory write
-      // object would otherwise diverge from disk truth. This is a single O(1)
-      // read (the file is page-cache-hot), NOT the O(corpus) scan the cache
-      // exists to avoid.
-      // Best-effort re-parse: this cache patch runs AFTER the on-disk write and
-      // corpus-version bump have already persisted, so it must never fail the
-      // completed mutation. If the re-read throws (e.g. setSecureStoreKey(null)
-      // locked the store mid-await → SecureStoreLockedError), treat the entry as
-      // unpatchable — leave it version-invalidated so the next read rescans —
-      // rather than propagating and making writeMemory/updateMemory reject an
-      // already-durable write (which a caller would retry, duplicating memories).
-      // Issue #1902, Codex Medium.
+    let parsedWrite: MemoryFile | undefined;
+    // Also re-parse when only the derived rule view is warm: it is patched in place below (#15477).
+    if ((warm || ruleCacheEntryWarm(this.baseDir, prevVersion, keyId, this.hotCacheTtlMs())) && opts.addedPath !== undefined && !this.isColdOrArchiveTierPath(opts.addedPath)) {
+      // Re-read + parse the ONE just-written file so the cached object is exactly
+      // what a fresh disk scan would yield (serialize→parse normalizes fields);
+      // one page-cache-hot read, NOT the O(corpus) scan the cache exists to avoid.
+      // Best-effort: this runs AFTER the write + bump persisted, so a throw (e.g.
+      // a locked secure store) leaves the entry version-invalidated for the next
+      // read to rescan rather than rejecting an already-durable write (#1902).
       let parsed: MemoryFile | undefined;
       try {
         [parsed] = await this.readParsedMemoriesFromPaths([opts.addedPath], 1);
@@ -4612,7 +4615,8 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
         parsed = undefined;
       }
       if (parsed) {
-        updateCacheOnWrite(this.baseDir, parsed, keyId);
+        parsedWrite = parsed;
+        if (warm) updateCacheOnWrite(this.baseDir, parsed, keyId);
       } else {
         // Could not re-parse the write — don't trust the patched entry; leaving
         // it tagged at prevVersion means the version-bumped read rejects it
@@ -4644,18 +4648,18 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
         setCachedMemories(this.baseDir, patched, produced, keyId, this.hotCacheTtlMs(), stats);
       }
     }
-    // Evict the non-hot layers; the hot layer is patched (or intentionally left
-    // to be version-rejected) above, not dropped here. Scope-aware (issue #1904):
-    // a `memory-create` evicts ONLY the derived episode/rule views, keeping the
-    // global QMD result caches and the version-keyed entity cache warm (a create
-    // adds a doc that is not yet in the QMD index and changes no existing doc's
-    // recall visibility). A `memory-mutate` (or scoped-off rollback) still evicts
-    // the derived + global QMD views so a superseded/edited memory cannot resurface
-    // from a stale recall bundle (issue #1535 correctness contract).
-    if (scope === "memory-create" && (StorageManager.scopedCacheInvalidationByDir.get(this.baseDir) ?? true)) {
-      invalidateForScopeExceptHot(this.baseDir, "memory-create");
+    // Evict the non-hot layers (scope-aware, #1904): a create clears only the
+    // derived views (global QMD + entity stay warm); a mutate/rollback also
+    // clears the QMD views so a superseded memory cannot resurface (#1535).
+    // `keepLayers` names layers this write patched + re-keyed itself (#15477).
+    const scopedInvalidation = StorageManager.scopedCacheInvalidationByDir.get(this.baseDir) ?? true;
+    const keepLayers = scopedInvalidation
+      ? patchRuleCacheAfterSingleFileWrite(this.baseDir, this, prevVersion, { produced, exclusive, keyId, added: parsedWrite, removedPath: opts.removedPath })
+      : undefined;
+    if (scope === "memory-create" && scopedInvalidation) {
+      invalidateForScopeExceptHot(this.baseDir, "memory-create", keepLayers);
     } else {
-      invalidateDerivedAndGlobalForDir(this.baseDir);
+      invalidateDerivedAndGlobalForDir(this.baseDir, keepLayers);
     }
     if (this.tombstoneStore) {
       this.tombstoneStore.invalidate();
@@ -5049,6 +5053,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     if (this.isColdOrArchiveTierPath(memory.path) || this.isColdOrArchiveTierPath(targetPath)) {
       this.invalidateColdMemoriesCache();
     }
+    if (changed) bumpCorpusMembershipVersion(this.baseDir);
     return changed;
   }
 
@@ -5244,6 +5249,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
           markDurable();
           markProjectedMemoryPathInvalid(this.baseDir, id);
           this.invalidateAllMemoriesCache();
+          bumpCorpusMembershipVersion(this.baseDir);
           if (this.isColdOrArchiveTierPath(current.path)) this.invalidateColdMemoriesCache();
           await this.rebuildTombstoneBlockedCaptureAfterInvalidation(rebuildMarker);
           this.bumpMemoryStatusVersion();
@@ -5369,12 +5375,16 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     }
 
     const fileContent = `${serializeFrontmatter(this.withOkfType(updated))}\n\n${memory.content}\n`;
+    let existedBeforeWrite = existsSync(memory.path), lockedId: string | undefined; // absent file + same id = restored path
     await this.writeTombstoneBlockedFrontmatter(memory, fileContent, updated, async () => {
       this.invalidateAllMemoriesCache();
       // Rebuild the blocked index from the post-write cold-tier cache.
       if (memory.path.includes(`${path.sep}cold${path.sep}`)) {
         this.invalidateColdMemoriesCache();
       }
+    }, (current) => { existedBeforeWrite = current !== null; lockedId = current?.frontmatter.id; }, () => {
+      // Bump after the durable write (receipt publication can throw); the locked id keeps same-id edits neutral.
+      if (updated.id !== lockedId || !existedBeforeWrite) bumpCorpusMembershipVersion(this.baseDir);
     });
     const rawMergedRef = typeof patch.entityRef === "string" ? patch.entityRef : memory.frontmatter.entityRef;
     if (refIds && typeof rawMergedRef === "string") {
@@ -5477,19 +5487,20 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     return deleted;
   }
 
-  // Buffer persistence: one file per session (storage/buffer-session-files.ts).
-  private bufferFiles?: BufferSessionFiles;
-  private bufferSessionFiles(): BufferSessionFiles {
-    const io = {
-      read: (p: string) => this.readStorageSecureFile(p),
-      write: (p: string, c: string) => this.writeStorageSecureFile(p, c),
-      append: (p: string, c: string) => this.appendStorageSecureFile(p, c),
-      readChunks: (p: string, onChunk: (chunk: string) => void | Promise<void>) => readMaybeEncryptedFileChunks(p, this._secureStoreKey, this.baseDir, onChunk),
-      writeChunks: (p: string, chunks: Iterable<string>) => writeMaybeEncryptedFileChunks(p, chunks, this.resolveWriteKey(), this.baseDir).then(() => this.notifyCatalogWriteForPath(p)),
-    };
-    return (this.bufferFiles ??= new BufferSessionFiles(this.stateDir, io));
+  // Buffer persistence: per-session files or the WAL store (#3867), chosen by per-dir registration.
+  private bufferFiles?: BufferSessionStore;
+  private bufferSessionFiles(): BufferSessionStore {
+    return (this.bufferFiles ??= createBufferSessionStore(this));
   }
   async loadBuffer(): Promise<BufferState> { return this.bufferSessionFiles().load(); }
+  /** Read-only buffer inspection (dry-run planning): merges rows and
+   *  legacy files in memory — never migrates, retires, or creates the WAL db. */
+  async peekBuffer(): Promise<BufferState> { return createBufferSessionStore(this, { readOnly: true }).loadReadOnly(); }
+  /** Count-only twin of peekBuffer: WAL answers from row metadata, no body decrypt. */
+  async peekBufferCounts(): Promise<Map<string, BufferEntryCounts>> { return createBufferSessionStore(this, { readOnly: true }).peekCounts(); }
+  /** Claims view paired with peekBuffer: file-based claim ops only, so the
+   *  read-only store's claims are identical without opening the WAL db. */
+  peekBufferClaims(): BufferDrainClaims { return createBufferSessionStore(this, { readOnly: true }).claims; }
   async saveBuffer(state: BufferState): Promise<void> { await this.bufferSessionFiles().reconcile(state); }
   async saveBufferSession(key: string, entry: BufferEntryState): Promise<BufferSessionSaveOutcome> { return await this.bufferSessionFiles().save(key, entry); }
   async saveBufferAdmissionIdempotency(state: BufferState): Promise<void> { await this.bufferSessionFiles().saveAdmissionIdempotency(state); }
@@ -6089,7 +6100,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     return id;
   }
 
-  async readQuestions(opts?: { unresolvedOnly?: boolean }): Promise<
+  async readQuestions(opts?: { unresolvedOnly?: boolean; deadlineMs?: number; onDegraded?: () => void }): Promise<
     Array<{
       id: string;
       question: string;
@@ -6105,7 +6116,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
 
   /** Invalidate the questions cache (call after writing a question). */
   invalidateQuestionsCache(): void {
-    StorageManager.questionsCache.delete(this.questionsDir);
+    invalidateQuestionsCacheEntry(StorageManager.questionsCache, this.questionsDir);
   }
 
   private parseQuestionFile(raw: string, filePath: string) {
@@ -6437,6 +6448,14 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
   /** Invalidate the Knowledge Index cache (call after entity mutations). */
   invalidateKnowledgeIndexCache(): void {
     this.knowledgeIndexCache = null;
+  }
+  /** The in-flight knowledge-index rebuild, or null. */
+  whenKnowledgeIndexFresh(): Promise<void> | null {
+    return this.entityStore.whenKnowledgeIndexFresh();
+  }
+  /** Incrementally upsert a just-written entity into the cached scored corpus (#3817). */
+  patchKnowledgeIndexCache(entity: EntityFile, preBumpRevision: number): void {
+    this.entityStore.patchKnowledgeIndexCache(entity, preBumpRevision);
   }
 
   // ---------------------------------------------------------------------------
@@ -6876,7 +6895,8 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
         }
         // Keep the version-keyed hot-memories cache coherent with the new chunk
         // file (issue #1902) — same single-file patch path writeMemory uses.
-        await this.patchHotMemoriesCache({ addedPath: filePath }, "memory-create");
+        if (priorChunk && priorChunk.frontmatter.id !== fm.id) bumpCorpusMembershipVersion(this.baseDir);
+        await this.patchHotMemoriesCache({ addedPath: filePath }, priorChunk ? "memory-mutate" : "memory-create");
         log.debug(`wrote chunk ${id} (${chunkIndex + 1}/${chunkTotal}) to ${filePath}`);
       }
     );

@@ -51,7 +51,7 @@ import { MEMORY_ID_PATTERN } from "../recall-handles.js";
 import { shouldRecordRecallAuthorityHistory } from "../recall-navigation-config.js";
 import {
   contextBudgetForFooter,
-  formatCuriosityFooter, renderAuthorityBoundContent, selectCuriosityQuestion,
+  formatOpenQuestionsFooter, renderAuthorityBoundContent, selectSurfacedQuestions,
 } from "../recall-context-composition.js";
 import {
   compactRecallContextFromBuckets,
@@ -65,7 +65,7 @@ import {
   resolveRecallOuterDeadlineAtMs,
 } from "../recall-qos.js";
 import { buildRecallQueryPolicy } from "../recall-query-policy.js";
-import { type GraphRecallExpandedEntry, type LastRecallSnapshot } from "../recall-state.js";
+import { type GraphRecallExpandedEntry, type LastRecallSnapshot, type LastRecallStore } from "../recall-state.js";
 import {
   type RecallFilterTrace,
   type RecallXrayResult,
@@ -77,7 +77,7 @@ import { emitRecallTiming } from "../recall-attempt-timing.js";
 import { createPhase2Timer, type Phase2AwaitStatus } from "../recall-phase2-timing.js";
 import { createEnrichmentAbortHandle, observeEnrichmentPromise, type DeferredEnrichmentOutcome, type EnrichmentAbortHandle, type ObservedDeferredEnrichmentPromise } from "../recall-enrichment-promise.js";
 import { findUnresolvedEntityRefs } from "../reconstruct.js";
-import { rerankLocalOrNoop, reorderByRankedKeys } from "../rerank.js";
+import { applyRecallRerankProvider } from "../rerank-provider.js";
 import { buildResponseGuidanceRecallSection, shouldRecallResponseGuidance } from "../response-guidance-recall.js";
 import { type ParallelSearchResult, mergeDedupedAgentGroups, mergeWithAgentResults, runDirectAgent, runTemporalAgent, shouldRunAgent } from "../retrieval-agents.js";
 import { resolveScopePlan } from "../scopes/scope-plan.js";
@@ -87,7 +87,7 @@ import { isDisagreementPrompt } from "../signal.js";
 import { buildTargetedFactRecallSection, shouldRecallTargetedFactEvidence } from "../targeted-fact-recall.js";
 import { queryTemporalTimelineAsync } from "../temporal-index.js";
 import { type TrustStageResultItem, projectTrustForXray } from "../trust-score-stage.js";
-import { isValidAsOf } from "../temporal-validity.js";
+import { createdAfterRewindAnchor, isValidAsOf, rewindAnchorMs } from "../temporal-validity.js";
 import { buildTemporalTimelineRecallSection, type TemporalTimelineRecallItem } from "../temporal-timeline-recall.js";
 import { searchTrustZoneRecords } from "../trust-zones.js";
 import type { IdentityInjectionMode, MemoryFile, QmdSearchResult, RecallPlanMode } from "../types.js";
@@ -116,6 +116,8 @@ import {
 import { isGenericRecallExcludedPath } from "./generic-recall-paths.js";
 import { filterRecentScanMemories } from "../recall-state-view-anchors.js";
 import { indexStateViewAnnotatedResults, resolveRecallStateViewActive } from "../recall-state-view-admission.js";
+import { maybeBuildProactiveSignalsSection } from "../proactive-surfacing.js";
+import { maybeBuildContradictionAlertsSection } from "../recall-contradiction-alerts.js";
 import type { RecallSectionBuckets } from "./recall-section-coordinator.js";
 import {
   reconcileRecallResultPartition,
@@ -150,11 +152,10 @@ export class RecallInternalCoordinator {
     // per CLAUDE.md rule 51; if a malformed value sneaks through here,
     // we treat it as "no historical pin" rather than throwing inside
     // recall — the upstream surfaces are the source of truth.
-    let asOfMs: number | undefined;
-    if (typeof options.asOf === "string" && options.asOf.length > 0) {
-      const parsed = Date.parse(options.asOf);
-      if (Number.isFinite(parsed)) asOfMs = parsed;
-    }
+    const asOfMs = rewindAnchorMs(options.asOf);
+    // `as_of_ts` ingestion rewind: same "no pin on malformed" contract —
+    // input surfaces reject bad values with structured errors (rule 51).
+    const asOfTsMs = rewindAnchorMs(options.asOfTs);
     const timings = foldQueueWaitTiming(options.queueWaitMs); // #1906 queue-wait phase
     // Phase-2 await timings (#1830): separate from `timings` so traces and the
     // eval shadow keep their payloads; folded into the recall-timings record only.
@@ -322,7 +323,10 @@ export class RecallInternalCoordinator {
       );
     }
     this.deps.profiler.endSpan("planning", profileTraceId);
-    const recallMode: RecallPlanMode = requestedMode ?? recallDecision.effectiveMode;
+    const plannedMode = requestedMode ?? recallDecision.effectiveMode;
+    const minimumFallback = options.ensureMinimumRetrieval === true && options.mode !== "no_recall"
+      && plannedMode === "no_recall" && retrievalQuery.trim().length > 0;
+    const recallMode: RecallPlanMode = minimumFallback ? "minimal" : plannedMode;
     const queryIntent = inferIntentFromText(retrievalQuery);
     const qmdSearchOptions = this.deps.buildConfiguredQmdSearchOptions(retrievalQuery, options.searchOptions);
     timings.recallPlan = recallMode;
@@ -517,11 +521,10 @@ export class RecallInternalCoordinator {
     });
 
     if (recallMode === "no_recall") {
-      const intentSnapshot = buildIntentDebugSnapshot();
-      await this.deps.recordLastIntentSnapshotForNamespace({
+      this.deps.trackRecallBackgroundWrite(this.deps.recordLastIntentSnapshotForNamespace({
         namespace: selfNamespace,
-        snapshot: intentSnapshot,
-      });
+        snapshot: buildIntentDebugSnapshot(),
+      }), "intent snapshot");
       // Clean up workspace selection before early return to prevent Map leaks.
       const earlySessionKey = sessionKey ?? "default";
       this.deps._recallWorkspaceOverrides.delete(earlySessionKey);
@@ -576,12 +579,11 @@ export class RecallInternalCoordinator {
           log.debug(`x-ray capture (no_recall) failed: ${err}`);
         }
       }
-      if (sessionKey) {
-        this.deps.trackRecallBackgroundWrite(
-          this.deps.lastRecall.record({
-            sessionKey,
-            query: prompt,
-            memoryIds: [],
+      if (sessionKey || options.onSnapshot) {
+        const emptyRecallRecord: Parameters<LastRecallStore["record"]>[0] = {
+          sessionKey: sessionKey ?? "",
+          query: prompt,
+          memoryIds: [],
             namespace: selfNamespace,
             traceId,
             plannerMode: recallMode,
@@ -605,7 +607,10 @@ export class RecallInternalCoordinator {
               injectedChars: identityInjectedChars,
               truncated: identityInjectionTruncated,
             },
-          }),
+        };
+        if (options.onSnapshot) emptyRecallRecord.onSnapshot = options.onSnapshot;
+        this.deps.trackRecallBackgroundWrite(
+          this.deps.lastRecall.record(emptyRecallRecord),
           "last recall record",
         );
       }
@@ -1144,11 +1149,10 @@ export class RecallInternalCoordinator {
             targetCount,
             { abortSignal: sectionSignal },
           );
-          return lifecycleCaps.extractionScopeClassification
-            ? results.filter((artifact) =>
-                canRecallToolScopedMemory(artifact.frontmatter, options.sourceConnector),
-              )
-            : results;
+          const artifactEligible = (artifact: MemoryFile) =>
+            !createdAfterRewindAnchor(artifact.frontmatter, asOfTsMs) &&
+            (!lifecycleCaps.extractionScopeClassification || canRecallToolScopedMemory(artifact.frontmatter, options.sourceConnector));
+          return results.filter(artifactEligible);
         },
       );
     })();
@@ -1650,13 +1654,15 @@ export class RecallInternalCoordinator {
 
     const verifiedRulesPromise = (async (): Promise<string | null> => {
       const t0 = Date.now();
-      if (
-        !resolveRecallAuxiliaryCapabilities(this.deps.config).semanticRuleVerification ||
-        !this.deps.isRecallSectionEnabled(
-          "verified-rules",
-          resolveRecallAuxiliaryCapabilities(this.deps.config).semanticRuleVerification === true,
-        )
-      ) {
+      const semanticRuleVerificationOn =
+        resolveRecallAuxiliaryCapabilities(this.deps.config).semanticRuleVerification === true;
+      const instantRulesAllowed =
+        resolveRecallAuxiliaryCapabilities(this.deps.config).correction === true &&
+        this.deps.isRecallSectionEnabled("instant-rules", true);
+      const sectionEnabled = semanticRuleVerificationOn
+        ? this.deps.isRecallSectionEnabled("verified-rules", true) || instantRulesAllowed
+        : instantRulesAllowed;
+      if (!sectionEnabled) {
         recordRecallSectionMetric({
           section: "verifiedRules",
           priority: "core",
@@ -1693,6 +1699,7 @@ export class RecallInternalCoordinator {
               query: retrievalQuery,
               maxResults,
               hotMemoriesCacheEnabled: this.deps.config.hotMemoriesCacheEnabled,
+              instantOnly: !semanticRuleVerificationOn || !this.deps.isRecallSectionEnabled("verified-rules", true), includeInstantRules: instantRulesAllowed,
             }).catch((err) => {
               log.debug(`verified rules directory scan failed: ${err}`);
               return [] as VerifiedSemanticRuleResult[];
@@ -1702,6 +1709,7 @@ export class RecallInternalCoordinator {
           const merged: VerifiedSemanticRuleResult[] = [];
           const seen = new Set<string>();
           for (const result of groups.flat()) {
+            if (createdAfterRewindAnchor(result.rule.frontmatter, asOfTsMs)) continue;
             const key = result.rule.frontmatter.id || result.rule.path || JSON.stringify(result);
             if (seen.has(key)) continue;
             seen.add(key);
@@ -2651,7 +2659,7 @@ export class RecallInternalCoordinator {
           profileStorage,
           retrievalQuery,
           this.deps.config,
-          { partitionToolScoped: lifecycleCaps.extractionScopeClassification, requestingConnector: options.sourceConnector, injectedMemories: procedureInjectedMemories },
+          { partitionToolScoped: lifecycleCaps.extractionScopeClassification, requestingConnector: options.sourceConnector, injectedMemories: procedureInjectedMemories, asOfTsMs },
         );
       } catch (err) {
         log.debug(
@@ -3244,6 +3252,7 @@ export class RecallInternalCoordinator {
               const memory = await storage.readMemoryByPath(event.path);
               if (!memory || !isActiveMemoryStatus(memory.frontmatter.status)) continue;
               if (!isValidAsOf(memory.frontmatter, asOfMs ?? Date.now())) continue;
+              if (createdAfterRewindAnchor(memory.frontmatter, asOfTsMs)) continue;
               timelineItems.push({
                 memory,
                 eventAt: event.eventAt,
@@ -3604,11 +3613,8 @@ export class RecallInternalCoordinator {
     }
 
     if (verifiedRulesSection) {
-      this.deps.appendRecallSection(
-        sectionBuckets,
-        "verified-rules",
-        verifiedRulesSection,
-      );
+      const rulesSectionId = resolveRecallAuxiliaryCapabilities(this.deps.config).semanticRuleVerification === true && this.deps.isRecallSectionEnabled("verified-rules", true) ? "verified-rules" : "instant-rules";
+      this.deps.appendRecallSection(sectionBuckets, rulesSectionId, verifiedRulesSection);
     }
 
     if (workProductsSection) {
@@ -3689,6 +3695,7 @@ export class RecallInternalCoordinator {
                   deadlineAtMs: enrichmentAssemblyDeadlineAtMs,
                   ...(options.includeLowConfidence === true ? { includeLowConfidence: true } : {}),
                   ...(typeof asOfMs === "number" ? { asOfMs } : {}),
+                  asOfTsMs,
                 }),
               null as Awaited<ReturnType<typeof this.deps.expandResultsViaGraph>> | null,
             );
@@ -3787,7 +3794,7 @@ export class RecallInternalCoordinator {
         memoryResults,
         undefined,
         {
-          asOfMs,
+          asOfMs, asOfTsMs,
           stateViewActive,
           // If QMD had already settled before the ordered assembly reached it,
           // do not let unrelated slow enrichment turn those known results into
@@ -3812,38 +3819,35 @@ export class RecallInternalCoordinator {
             recallNamespaces,
             retrievalQuery,
             qmdBoostInput.memoryByPath,
-            { asOfMs, stateViewActive, requestingConnector: options.sourceConnector },
+            { asOfMs, asOfTsMs, stateViewActive, requestingConnector: options.sourceConnector },
           ),
         qmdBoostInput.results,
       );
 
-      // Optional LLM reranking (default off). Fail-open if rerank fails/slow.
-      if (caps.rerank && this.deps.config.rerankProvider === "local") {
-        // (namespace, path) id so cross-namespace same-path hits don't collapse; LLM-safe + cache-stable (#2020).
-        const rerankId = (r: QmdSearchResult): string => `${r.namespace ?? ""}|${r.path}`;
-        const ranked = await rerankLocalOrNoop({
-          query: retrievalQuery,
-          candidates: memoryResults
-            .slice(0, this.deps.config.rerankMaxCandidates)
-            .map((r) => ({
-              id: rerankId(r),
-              snippet: r.snippet || r.path,
-            })),
-          local: this.deps.fastLlmForRerank,
-          enabled: true,
-          timeoutMs: this.deps.config.rerankTimeoutMs,
-          maxCandidates: this.deps.config.rerankMaxCandidates,
-          cache: this.deps.rerankCache,
-          cacheEnabled: caps.rerankCache,
-          cacheTtlMs: this.deps.config.rerankCacheTtlMs,
-        });
-        if (ranked && ranked.length > 0) {
-          memoryResults = reorderByRankedKeys(memoryResults, ranked, rerankId);
-        }
-      }
-      if (caps.rerank && this.deps.config.rerankProvider === "cloud") {
-        log.debug(
-          "rerankProvider=cloud is reserved/experimental in v2.2.0; skipping rerank",
+      // Optional reranking (default off). "local" uses the LLM prompt;
+      // "cloud" calls a /v1/rerank cross-encoder endpoint (#3867).
+      // Fail-open if rerank fails/slow; the shared assembly deadline and the
+      // request signal bound the stage like every other assembly step.
+      if (caps.rerank) {
+        memoryResults = await awaitAssemblyStep(
+          "rerank",
+          (stepSignal) =>
+            applyRecallRerankProvider({
+              provider: this.deps.config.rerankProvider,
+              query: retrievalQuery,
+              results: memoryResults,
+              local: this.deps.fastLlmForRerank,
+              cloudUrl: this.deps.config.rerankCloudUrl,
+              cloudModel: this.deps.config.rerankCloudModel,
+              cloudApiKeyEnv: this.deps.config.rerankCloudApiKeyEnv,
+              timeoutMs: this.deps.config.rerankTimeoutMs,
+              maxCandidates: this.deps.config.rerankMaxCandidates,
+              cache: this.deps.rerankCache,
+              cacheEnabled: caps.rerankCache,
+              cacheTtlMs: this.deps.config.rerankCacheTtlMs,
+              signal: stepSignal,
+            }),
+          memoryResults,
         );
       }
 
@@ -4057,7 +4061,7 @@ export class RecallInternalCoordinator {
               recallNamespaces,
               retrievalQuery,
               undefined,
-              { asOfMs, stateViewActive, requestingConnector: options.sourceConnector },
+              { asOfMs, asOfTsMs, stateViewActive, requestingConnector: options.sourceConnector, dropUnresolved: asOfTsMs !== undefined },
             );
             xrayBranchPoolSize.hot_embedding = Math.max(
               xrayBranchPoolSize.hot_embedding,
@@ -4171,7 +4175,7 @@ export class RecallInternalCoordinator {
             resultPartitionSink: coldPartitionSink,
             trustByPathSink,
             deadlineAtMs: enrichmentAssemblyDeadlineAtMs,
-            asOfMs,
+            asOfMs, asOfTsMs,
             requestingConnector: options.sourceConnector,
             searchOptions: qmdSearchOptions,
             ...(options.includeLowConfidence === true ? { includeLowConfidence: true } : {}),
@@ -4275,7 +4279,7 @@ export class RecallInternalCoordinator {
               recallNamespaces,
               retrievalQuery,
               undefined,
-              { asOfMs, stateViewActive, requestingConnector: options.sourceConnector },
+              { asOfMs, asOfTsMs, stateViewActive, requestingConnector: options.sourceConnector, dropUnresolved: asOfTsMs !== undefined },
             );
             // MMR runs on the pre-truncation pool (see the hot-embedding branch).
             xrayBranchPoolSize.hot_embedding = Math.max(
@@ -4378,7 +4382,7 @@ export class RecallInternalCoordinator {
         );
         if (memories.length > 0) {
           const activeMemories = filterRecentScanMemories(memories, {
-            stateViewActive, asOfMs,
+            stateViewActive, asOfMs, asOfTsMs,
             namespaceOf: (p) => this.deps.namespaceFromPath(p),
             isExcluded: (p) => isGenericRecallExcludedPath(p, this.deps.config),
             supersessionOptions: {
@@ -4417,7 +4421,7 @@ export class RecallInternalCoordinator {
               resultPartitionSink: coldPartitionSink,
               trustByPathSink,
               deadlineAtMs: enrichmentAssemblyDeadlineAtMs,
-              asOfMs,
+              asOfMs, asOfTsMs,
               requestingConnector: options.sourceConnector,
               searchOptions: qmdSearchOptions,
               ...(options.includeLowConfidence === true ? { includeLowConfidence: true } : {}),
@@ -4478,7 +4482,7 @@ export class RecallInternalCoordinator {
                     recallNamespaces,
                     retrievalQuery,
                     preloadedMap,
-                    { asOfMs, stateViewActive, requestingConnector: options.sourceConnector },
+                    { asOfMs, asOfTsMs, stateViewActive, requestingConnector: options.sourceConnector },
                   )
                 ).sort((a, b) => b.score - a.score);
                 // MMR runs on the pre-truncation pool so diverse candidates just
@@ -4598,7 +4602,7 @@ export class RecallInternalCoordinator {
                 resultPartitionSink: coldPartitionSink,
                 trustByPathSink,
                 deadlineAtMs: enrichmentAssemblyDeadlineAtMs,
-                asOfMs,
+                asOfMs, asOfTsMs,
                 requestingConnector: options.sourceConnector,
                 searchOptions: qmdSearchOptions,
                 ...(options.includeLowConfidence === true ? { includeLowConfidence: true } : {}),
@@ -4658,7 +4662,7 @@ export class RecallInternalCoordinator {
             resultPartitionSink: coldPartitionSink,
             trustByPathSink,
             deadlineAtMs: enrichmentAssemblyDeadlineAtMs,
-            asOfMs,
+            asOfMs, asOfTsMs,
             requestingConnector: options.sourceConnector,
             searchOptions: qmdSearchOptions,
             ...(options.includeLowConfidence === true ? { includeLowConfidence: true } : {}),
@@ -4747,28 +4751,30 @@ export class RecallInternalCoordinator {
         graphDecisionReason = graphSnapshotReason;
       }
       const persistedGraphSnapshotStatus = graphSnapshotStatus;
-      await phase2Timer.step("GraphSnapshot", () => this.deps.recordLastGraphRecallSnapshot({
-        storage: profileStorage,
-        prompt: retrievalQuery,
-        recallMode,
-        recallNamespaces,
-        seedPaths: graphSnapshotSeedPaths,
-        expandedPaths: graphSnapshotExpandedPaths,
-        status: persistedGraphSnapshotStatus,
-        reason: graphSnapshotReason,
-        shadowMode: graphDecisionShadowMode,
-        queryIntent,
-        seedResults: graphSnapshotSeedResults,
-        finalResults: graphSnapshotFinalResults,
-        shadowComparison: graphSnapshotShadowComparison,
-      }));
+      await phase2Timer.step("GraphSnapshot", async () => this.deps.trackRecallBackgroundWrite(
+        this.deps.recordLastGraphRecallSnapshot({
+          storage: profileStorage,
+          prompt: retrievalQuery,
+          recallMode,
+          recallNamespaces,
+          seedPaths: graphSnapshotSeedPaths,
+          expandedPaths: graphSnapshotExpandedPaths,
+          status: persistedGraphSnapshotStatus,
+          reason: graphSnapshotReason,
+          shadowMode: graphDecisionShadowMode,
+          queryIntent,
+          seedResults: graphSnapshotSeedResults,
+          finalResults: graphSnapshotFinalResults,
+          shadowComparison: graphSnapshotShadowComparison,
+        }), "graph recall snapshot"));
     } else {
       phase2Timer.skipped("GraphSnapshot");
     }
-    await phase2Timer.step("IntentSnapshot", () => this.deps.recordLastIntentSnapshot({
-      storage: profileStorage,
-      snapshot: buildIntentDebugSnapshot(),
-    }));
+    await phase2Timer.step("IntentSnapshot", async () => this.deps.trackRecallBackgroundWrite(
+      this.deps.recordLastIntentSnapshot({
+        storage: profileStorage,
+        snapshot: buildIntentDebugSnapshot(),
+      }), "intent snapshot"));
     // 2.5. Compression guideline recall section (v8.11 Task 5)
     const compressionEnabled = this.deps.isRecallSectionEnabled(
       "compression-guidelines",
@@ -4819,12 +4825,11 @@ export class RecallInternalCoordinator {
       (onStatus) => awaitEnrichmentSection("compounding", compoundingPromise, onStatus),
     );
     if (compoundingSection) {
-      this.deps.appendRecallSection(
-        sectionBuckets,
-        "compounding",
-        compoundingSection,
-      );
+      this.deps.appendRecallSection(sectionBuckets, "compounding", compoundingSection);
     }
+    const proactiveQuestionsTruncated = { value: false };
+    const proactiveSection = await maybeBuildProactiveSignalsSection({ asOfMs, enabled: this.deps.isRecallSectionEnabled("proactive-signals", true), config: this.deps.config, memoryDir: profileStorage.dir, corpusVersion: profileStorage.getMemoryCorpusVersion?.(), questionCacheKeyId: profileStorage.hotCacheKeyId?.(), memoryDirSources: profileStorages.map((s) => ({ dir: s.dir, corpusVersion: s.getMemoryCorpusVersion?.(), cacheKeyId: s.hotCacheKeyId?.(), getCacheKeyId: s.hotCacheKeyId ? () => s.hotCacheKeyId() : undefined, hotCacheEnabled: s.isHotCacheEnabled?.(), hotCacheTtlMs: s.hotCacheTtlMs?.(), readMemoryByPath: s.readMemoryByPath ? (fp: string) => s.readMemoryByPath(fp) : undefined })), namespace: selfNamespace, readQuestions: this.deps.config.injectQuestions ? () => profileStorage.readQuestions({ unresolvedOnly: true, deadlineMs: 250, onDegraded: () => { proactiveQuestionsTruncated.value = true; } }) : undefined, readQuestionsTruncated: proactiveQuestionsTruncated });
+    if (proactiveSection) this.deps.appendRecallSection(sectionBuckets, "proactive-signals", proactiveSection);
     const preferencesSection = await phase2Timer.enrichment(
       "Preferences",
       preferencesStartedMs,
@@ -4832,24 +4837,30 @@ export class RecallInternalCoordinator {
       (onStatus) => awaitEnrichmentSection("preferences", preferencesPromise, onStatus),
     );
     if (preferencesSection) {
-      this.deps.appendRecallSection(
-        sectionBuckets,
-        "preferences",
-        preferencesSection,
-      );
+      this.deps.appendRecallSection(sectionBuckets, "preferences", preferencesSection);
     }
+    const contradictionAlertsSection = maybeBuildContradictionAlertsSection({ asOfMs, enabled: this.deps.isRecallSectionEnabled("contradictions", true), memoryDir: profileStorage.dir, recalledResults: xrayRecalledResults, query: retrievalQuery, namespace: selfNamespace });
+    if (contradictionAlertsSection) this.deps.appendRecallSection(sectionBuckets, "contradictions", contradictionAlertsSection);
     let curiosityFooter: string | undefined, curiosityQuestionSelected = false, curiosityFooterTruncated = false;
     const questionsEnabled = this.deps.config.injectQuestions &&
       this.deps.isRecallSectionEnabled("questions", true);
-    const topQuestion = questionsEnabled
-      ? selectCuriosityQuestion(
-          await phase2Timer.step("Questions", () => profileStorage.readQuestions({ unresolvedOnly: true })),
+    const surfacedQuestions = questionsEnabled
+      ? selectSurfacedQuestions(
+          await phase2Timer.step("Questions", () => profileStorage.readQuestions({
+            unresolvedOnly: true,
+            // The questions footer is optional dressing: a cold questions/
+            // scan on a huge store must never hold phase 2. A deadline miss
+            // returns no footer this recall while the scan keeps filling the
+            // cache for the next one.
+            deadlineMs: 250,
+          })),
+          this.deps.config.questionLifecycle,
         )
-      : undefined;
+      : [];
     if (!questionsEnabled) phase2Timer.skipped("Questions");
-    if (topQuestion) {
+    if (surfacedQuestions.length > 0) {
       curiosityQuestionSelected = true;
-      const formattedFooter = formatCuriosityFooter(topQuestion);
+      const formattedFooter = formatOpenQuestionsFooter(surfacedQuestions);
       const questionMaxChars = this.deps.getRecallSectionMaxChars("questions");
       if (questionMaxChars !== 0) {
         curiosityFooter = typeof questionMaxChars === "number"
@@ -4954,7 +4965,7 @@ export class RecallInternalCoordinator {
     }
     notifyContextComposition(options.onContextComposition, composition, (err) => {
       log.warn("recall: context composition observer failed open", err);
-    });
+    }, composition.context === recalledContext.trim() ? assembledRecall.renderedMemories : undefined);
     const includedSections = [...assembledRecall.includedIds];
     const omittedSections = [...assembledRecall.omittedIds];
     if (composition.footer && !includedSections.includes("questions")) includedSections.push("questions");
@@ -5195,6 +5206,7 @@ export class RecallInternalCoordinator {
           sessionKey,
           namespace: selfNamespace,
           traceId,
+          minimumFallback,
           // Issue #679 completion: record peer-profile injection in the
           // xray snapshot. peerProfileXrayAnnotation is set inside
           // peerProfileRecallPromise when injection actually occurred,
@@ -5210,20 +5222,19 @@ export class RecallInternalCoordinator {
       }
     }
 
-    if (sessionKey) {
+    if (sessionKey || options.onSnapshot) {
       throwIfRecallAborted(options.abortSignal);
-      this.deps.trackRecallBackgroundWrite(
-        this.deps.lastRecall.record({
-          sessionKey,
-          query: prompt,
-          memoryIds: recalledMemoryIds,
+      const sessionRecallRecord: Parameters<LastRecallStore["record"]>[0] = {
+        sessionKey: sessionKey ?? "",
+        query: prompt,
+        memoryIds: recalledMemoryIds,
           namespace: selfNamespace,
           recallNamespaces,
           traceId,
           plannerMode: recallMode,
           requestedMode,
           source: recallSource,
-          fallbackUsed: recallSource !== "none" && recallSource !== "hot_qmd",
+          fallbackUsed: minimumFallback || (recallSource !== "none" && recallSource !== "hot_qmd"),
           sourcesUsed,
           budgetsApplied,
           latencyMs: Date.now() - recallStart,
@@ -5245,12 +5256,15 @@ export class RecallInternalCoordinator {
           // reviews on #1544).
           backendDegradations:
             backendDegradations.length > 0 ? backendDegradations : undefined,
-        }),
+      };
+      if (options.onSnapshot) sessionRecallRecord.onSnapshot = options.onSnapshot;
+      this.deps.trackRecallBackgroundWrite(
+        this.deps.lastRecall.record(sessionRecallRecord),
         "last recall record",
       );
       // Record admitted ids when handles render OR navigation needs authority.
       // Handles-off + navigation-on is the shipped default; skip only when both are off.
-      if (shouldRecordRecallAuthorityHistory(this.deps.config) && recalledMemoryIds.length > 0) {
+      if (sessionKey && shouldRecordRecallAuthorityHistory(this.deps.config) && recalledMemoryIds.length > 0) {
         // Only handle-eligible ids aid resolution; filter out non-memory .md
         // basenames (entity reconstructions) so the resolver never records a
         // citation target that cannot be loaded.

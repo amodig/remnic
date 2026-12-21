@@ -3,7 +3,7 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
-import { QmdClient } from "./qmd.js";
+import { QmdClient, qmdIndexMutationForTest } from "./qmd.js";
 import { pauseQmdWriters, qmdWriterStatus, resumeQmdWriters } from "./qmd-writer-control.js";
 
 // The fixture is a POSIX executable so the tests exercise the real spawn/close boundary.
@@ -51,9 +51,11 @@ test("pause fences queued and new QMD writes, not collection reads, and resume r
   await assert.rejects(active, { name: "AbortError" });
   assert.deepEqual(qmdWriterStatus(), draining, "kill requested, child not yet closed");
 
+  assert.equal(qmdIndexMutationForTest.inFlight(), true);
   assert.equal(await client.checkCollection("main"), "present");
   assert.equal(await client.collectionRoot("main"), "/main");
   assert.deepEqual(qmdWriterStatus(), drained);
+  assert.equal(qmdIndexMutationForTest.inFlight(), false);
   assert.doesNotMatch(await calls(), /before-pause|after-pause/);
 
   assert.deepEqual(resumeQmdWriters(), { state: "running", active: 1 });

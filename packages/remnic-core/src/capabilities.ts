@@ -186,6 +186,7 @@ export interface AccessSetupCapabilitySet {
   readonly recallCrossNamespaceBudget: boolean;
   /** `recallAuditAnomalyDetectionEnabled` — access-audit anomaly detection (default-off). */
   readonly recallAuditAnomalyDetection: boolean;
+  readonly recallAuditLog: boolean;
   readonly recallSingleFlight: boolean;
 }
 
@@ -193,7 +194,7 @@ export interface AccessSetupCapabilitySet {
  *  access-service handler entry and thread the result down. */
 export type AccessSetupConfigProjection = Pick<
   PluginConfig,
-  "recallCrossNamespaceBudgetEnabled" | "recallAuditAnomalyDetectionEnabled" | "recallSingleFlightEnabled"
+  "recallCrossNamespaceBudgetEnabled" | "recallAuditAnomalyDetectionEnabled" | "recallAuditLogEnabled" | "recallSingleFlightEnabled"
 >;
 
 export function resolveAccessSetupCapabilities(
@@ -203,6 +204,7 @@ export function resolveAccessSetupCapabilities(
     recallCrossNamespaceBudget: config.recallCrossNamespaceBudgetEnabled,
     // Optional/default-off flag: preserve `=== true` semantics.
     recallAuditAnomalyDetection: config.recallAuditAnomalyDetectionEnabled === true,
+    recallAuditLog: config.recallAuditLogEnabled === true,
     recallSingleFlight: config.recallSingleFlightEnabled === true,
   });
 }
@@ -900,8 +902,8 @@ export interface ConsolidationCapabilitySet {
   readonly compoundingSemantic: boolean;
   /** `abstractionAnchorsEnabled` — abstraction-anchor extraction. */
   readonly abstractionAnchors: boolean;
-  /** `compoundingEnabled` master switch; `compoundingWeeklyCronEnabled` daemon weekly run; `ircEnabled` IRC preferences. */
-  readonly compounding: boolean; readonly compoundingWeeklyCron: boolean; readonly irc: boolean;
+  /** `compoundingEnabled` master switch; `compoundingWeeklyCronEnabled` daemon weekly run; `ircEnabled` IRC preferences; `consolidationEnabled` background consolidation and retention deletes (false on a failover replica). */
+  readonly compounding: boolean; readonly compoundingWeeklyCron: boolean; readonly irc: boolean; readonly consolidationEnabled: boolean;
   /** `calibrationEnabled` — memory calibration pass. */
   readonly calibration: boolean;
   /** `semanticConsolidationEnabled` — semantic consolidation pass. */
@@ -921,7 +923,7 @@ export type ConsolidationConfigProjection = Pick<
   PluginConfig,
   "compoundingSemanticEnabled" |
   "abstractionAnchorsEnabled" |
-  "compoundingEnabled" | "compoundingWeeklyCronEnabled" | "ircEnabled" |
+  "compoundingEnabled" | "compoundingWeeklyCronEnabled" | "ircEnabled" | "consolidationEnabled" |
   "calibrationEnabled" |
   "semanticConsolidationEnabled" |
   "patternReinforcementEnabled" |
@@ -937,7 +939,7 @@ export function resolveConsolidationCapabilities(config: ConsolidationConfigProj
     compoundingSemantic: config.compoundingSemanticEnabled,
     abstractionAnchors: config.abstractionAnchorsEnabled,
     compounding: config.compoundingEnabled, compoundingWeeklyCron: config.compoundingWeeklyCronEnabled,
-    irc: config.ircEnabled, calibration: config.calibrationEnabled,
+    irc: config.ircEnabled, calibration: config.calibrationEnabled, consolidationEnabled: config.consolidationEnabled,
     semanticConsolidation: config.semanticConsolidationEnabled,
     patternReinforcement: config.patternReinforcementEnabled,
     continuityAudit: config.continuityAuditEnabled,
@@ -987,6 +989,7 @@ export interface RecallAuxiliaryCapabilitySet {
   readonly entityRetrieval: boolean;
   /** `cronRecallPolicyEnabled` — cron-based recall policy. */
   readonly cronRecallPolicy: boolean;
+  readonly explicitMinimum: boolean;
 }
 
 /**
@@ -1007,7 +1010,7 @@ export type RecallAuxiliaryConfigProjection = Pick<
   "factDeduplicationEnabled" |
   "compactionResetEnabled" |
   "entityRetrievalEnabled" |
-  "cronRecallPolicyEnabled"
+  "cronRecallPolicyEnabled" | "recallExplicitMinimumEnabled"
 >;
 
 /**
@@ -1029,6 +1032,7 @@ export function resolveRecallAuxiliaryCapabilities(config: RecallAuxiliaryConfig
     compactionReset: config.compactionResetEnabled,
     entityRetrieval: config.entityRetrievalEnabled,
     cronRecallPolicy: config.cronRecallPolicyEnabled,
+    explicitMinimum: config.recallExplicitMinimumEnabled === true,
   });
 }
 

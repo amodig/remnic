@@ -4,6 +4,28 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- A buffer drain counts the turns it has left from the claim's `.count` sidecar instead of re-parsing the whole claim after every session; a claim body can be hundreds of MB, and each full load put all of it in the heap.
+- Concurrent recalls on a cold or just-invalidated consolidated-preferences cache share one corpus read instead of each re-reading the whole store; a recall that sees a newer memory-status version never joins an older read.
+- A keyed observe no longer re-reads and re-parses the whole access-idempotency state file when the file has not changed, and the observe replay fast path evicts the least-recently-used key instead of the oldest; together these were the event-loop blocker that pegged remnic-server at 100% CPU and timed out health and recall on the live host.
+
+## [v10.0.226] — 2026-12-13
+
+### Fixed
+
+- Recall can search the readable namespace when an inferred tag only matches records outside that scope.
+
+## [v10.0.221] — 2026-12-11
+
+### Fixed
+
+- Extraction health reports degradation immediately when the last provider call failed and work is still pending.
+- Recall honors the QMD `lex-vec` strategy when the primary search returns fewer results than requested.
+- QMD version and collection probes can finish while another subprocess search is running.
+
+- Gateway consolidation sends the JSON response shape and records why gateway output could not be used.
+
 ## [v10.0.200] — 2026-12-07
 
 ### Fixed

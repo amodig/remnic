@@ -6,6 +6,7 @@ import { log } from "./logger.js";
 import { clearQmdResultCaches, getCachedQmdSearch, setCachedQmdSearch } from "./memory-cache.js";
 import { QmdDaemonSession } from "./qmd-daemon-session.js";
 import { createInflightJoiner } from "./qmd-mcp-cancel.js";
+import { qmdCurrentInstallStatus, runQmdSupportedInstall } from "./qmd-patched-build.js";
 import {
   QMD_PROBE_RETRY_BACKOFF_MS,
   QMD_PROBE_TIMEOUT_MS,
@@ -25,6 +26,14 @@ import {
 import { EMPTY_QMD_STATUS, type QmdStatusReport, embedQmdFiles, fetchQmdStatus } from "./qmd-status.js";
 import { parseOperationalHealth, qmdHealthResponseSchema, UNKNOWN_OPERATIONAL_HEALTH } from "./qmd-health-metadata.js";
 import { scheduleQmdCommand } from "./qmd-writer-control.js";
+import {
+  getGlobalQmdState,
+  type QmdGlobalState,
+  isLikelyWriteCommand,
+  QMD_CONTENDED_SEARCH_TIMEOUT_MS,
+  qmdIndexMutationAbort,
+  qmdIndexMutationInFlight,
+} from "./qmd-index-mutation.js";
 import { type CommandChildProcess, launchProcess } from "./runtime/child-process.js";
 import { mergeEnv } from "./runtime/env.js";
 import {
@@ -159,6 +168,7 @@ export interface QmdDoctorReport {
 }
 
 export { parseQmdStatusOutput } from "./qmd-status.js";
+export { getQmdCommandName, qmdIndexMutationForTest } from "./qmd-index-mutation.js";
 export type { QmdStatusReport } from "./qmd-status.js";
 
 const QMD_TIMEOUT_MS = 30_000;
@@ -174,6 +184,11 @@ const QMD_DAEMON_SLOW_QUERY_MS = 10_000;
 const QMD_DAEMON_CONGESTION_WINDOW_MS = 60_000;
 const QMD_UPDATE_BACKOFF_MS = 15 * 60 * 1000; // 15m
 const QMD_EMBED_BACKOFF_MS = 60 * 60 * 1000; // 60m
+// While a `qmd update`/`embed` subprocess mutates the index, even lex-only
+// daemon searches can stall on the store lock. A caller's recall HTTP timeout
+// (typically ~20s) cannot afford the full daemon timeout in that window, so
+// contended searches get this smaller budget and degrade through the existing
+// timeout path instead of timing out the whole request.
 const QMD_CLI_WARN_THROTTLE_MS = 15 * 60 * 1000; // 15m
 const QMD_PACKAGE_NAME = "@tobilu/qmd";
 const QMD_AUTO_UPGRADE_TIMEOUT_MS = 120_000;
@@ -184,52 +199,11 @@ const QMD_FALLBACK_PATHS = [
   "/usr/local/bin/qmd",
   "/opt/homebrew/bin/qmd",
 ];
-const QMD_GLOBAL_STATE_KEY = "__openclawEngramQmdGlobalState";
 
-type QmdGlobalState = {
-  warnedGlobalUpdateBehavior: boolean;
-  lastGlobalUpdateRunAtMs: number | null;
-  lastGlobalUpdateFailAtMs: number | null;
-  lastGlobalEmbedRunAtMs: number | null;
-  lastGlobalEmbedFailAtMs: number | null;
-  lastCliWarnAtMs: number | null;
-  lastUpdateByCollectionMs: Record<string, number>;
-  lastUpdateFailByCollectionMs: Record<string, number>;
-  lastEmbedByCollectionMs: Record<string, number>;
-  lastEmbedFailByCollectionMs: Record<string, number>;
-  lastAutoUpgradeCheckAtMs: number | null;
-  lastAutoUpgradeStatus: string | null;
-  lastAutoUpgradeCheckByTargetMs: Record<string, number>;
-  lastAutoUpgradeStatusByTarget: Record<string, string>;
-};
 
 type QmdRuntimeEnv = Record<string, string | undefined>;
 
-function getGlobalQmdState(): QmdGlobalState {
-  const g = globalThis as any;
-  if (!g[QMD_GLOBAL_STATE_KEY]) {
-    g[QMD_GLOBAL_STATE_KEY] = {
-      warnedGlobalUpdateBehavior: false,
-      lastGlobalUpdateRunAtMs: null,
-      lastGlobalUpdateFailAtMs: null,
-      lastGlobalEmbedRunAtMs: null,
-      lastGlobalEmbedFailAtMs: null,
-      lastCliWarnAtMs: null,
-      lastUpdateByCollectionMs: {},
-      lastUpdateFailByCollectionMs: {},
-      lastEmbedByCollectionMs: {},
-      lastEmbedFailByCollectionMs: {},
-      lastAutoUpgradeCheckAtMs: null,
-      lastAutoUpgradeStatus: null,
-      lastAutoUpgradeCheckByTargetMs: {},
-      lastAutoUpgradeStatusByTarget: {},
-    } satisfies QmdGlobalState;
-  }
-  const state = g[QMD_GLOBAL_STATE_KEY] as QmdGlobalState;
-  state.lastAutoUpgradeCheckByTargetMs ??= {};
-  state.lastAutoUpgradeStatusByTarget ??= {};
-  return state;
-}
+
 
 function errorMessage(err: unknown): string {
   if (typeof err === "string") return err;
@@ -428,24 +402,21 @@ async function runQmd(
   runtimeEnv?: QmdRuntimeEnv,
   shutdownSignal?: AbortSignal,
 ): Promise<{ stdout: string; stderr: string }> {
-  const command = qmdCommandPosition(args);
-  const cmd = args[command];
-  const sub = args[command + 1];
-  const writer = cmd === "update" || cmd === "embed" || cmd === "cleanup" ||
-    (cmd === "collection" && sub !== "list" && sub !== "show");
+  const command = args[0] === "--index" ? args.slice(2) : args[0]?.startsWith("--index=") ? args.slice(1) : args;
+  const metadataProbe = command[0] === "--version" || (command[0] === "collection" && command[1] === "list");
+  const writer = isLikelyWriteCommand(args);
   const admissionSignal = writer && shutdownSignal
     ? signal ? AbortSignal.any([signal, shutdownSignal]) : shutdownSignal
     : signal;
   const isVersionCheck = args.length === 1 && args[0] === "--version";
+  const spawn = () => spawnBoundedCommand(qmdPath, args, {
+    timeoutMs, signal, env: runtimeEnv, label: `qmd ${args.join(" ")}`,
+    isSuccessExitCode: (code) => code === 0 || (isVersionCheck && code === 1),
+  });
+  if (metadataProbe) return spawn().result;
   for (let attempt = 1; ; attempt++) {
     try {
-      return await scheduleQmdCommand(writer, admissionSignal, () => spawnBoundedCommand(qmdPath, args, {
-        timeoutMs,
-        signal,
-        env: runtimeEnv,
-        label: `qmd ${args.join(" ")}`,
-        isSuccessExitCode: (code) => code === 0 || (isVersionCheck && code === 1),
-      }));
+      return await scheduleQmdCommand(writer, admissionSignal, spawn);
     } catch (err) {
       if (!writer || attempt >= 3 || isAbortError(err) || !isSqliteBusyError(errorMessage(err))) throw err;
       // Another process holds the DB. Re-enter admission for every retry.
@@ -454,27 +425,6 @@ async function runQmd(
   }
 }
 
-export function getQmdCommandName(args: string[]): string {
-  return args[qmdCommandPosition(args)] ?? "";
-}
-
-function qmdCommandPosition(args: string[]): number {
-  for (let i = 0; i < args.length; i += 1) {
-    const arg = args[i] ?? "";
-    if (arg === "--index") {
-      i += 1;
-      continue;
-    }
-    if (arg.startsWith("--index=")) {
-      continue;
-    }
-    if (arg.startsWith("-")) {
-      continue;
-    }
-    return i;
-  }
-  return -1;
-}
 
 type CommandOutput = { stdout: string; stderr: string };
 type BoundedCommandOptions = {
@@ -916,6 +866,10 @@ export class QmdClient
   /** Consecutive transient daemon failures before invalidating the session. */
   private daemonTransientFailures = 0;
   private shouldDegradeDaemonSearch(): boolean {
+    // An in-flight `qmd update`/`embed` subprocess holds index locks that
+    // serialize the embedding/vector legs — run the cheap lex-only plan so a
+    // recall stays fast through update churn (hourly summary / write bursts).
+    if (qmdIndexMutationInFlight()) return true;
     const session = this.daemonSession;
     if (!session) return false;
     const now = performance.now();
@@ -923,6 +877,19 @@ export class QmdClient
     return (DAEMON_INFLIGHT_CALLS.get(session) ?? []).some(
       (call) => now - call.since >= this.daemonSlowQueryMs,
     );
+  }
+
+  /**
+   * Daemon call budget for search-shaped requests. While an index-mutating
+   * `qmd update`/`embed` subprocess is in flight, even lex-only calls can
+   * stall on the store lock — clamp to a small budget in that window and let
+   * the existing timeout path degrade instead of consuming a caller's recall
+   * budget.
+   */
+  private searchDaemonTimeoutMs(): number {
+    return qmdIndexMutationInFlight()
+      ? Math.min(this.daemonTimeoutMs, QMD_CONTENDED_SEARCH_TIMEOUT_MS)
+      : this.daemonTimeoutMs;
   }
 
   private daemonSlowQueryMs = QMD_DAEMON_SLOW_QUERY_MS;
@@ -1247,14 +1214,18 @@ export class QmdClient
       log.warn(`QMD auto-upgrade skipped: ${status}`);
       return;
     }
-    if (compareQmdVersions(installed, supported) >= 0) {
-      recordAutoUpgradeStatus(
-        state,
-        targetKey,
-        `current: installed=${qmdVersionToString(installed)} supported=${qmdVersionToString(supported)}`
-      );
+    const currentStatus = await qmdCurrentInstallStatus({
+      installed,
+      supported,
+      supportedVersion: this.qmdSupportedVersion,
+      qmdPath: this.qmdPath,
+      signal,
+    });
+    if (currentStatus !== null) {
+      recordAutoUpgradeStatus(state, targetKey, currentStatus);
       return;
     }
+    const needsPatchedBuild = !autoUpgradeInstallsStockPackage(this.qmdSupportedVersion);
     if (this.qmdPathSource === "configured") {
       const status = `skipped: configured qmdPath=${this.qmdPath}`;
       recordAutoUpgradeStatus(state, targetKey, status);
@@ -1264,22 +1235,24 @@ export class QmdClient
       return;
     }
 
-    if (!autoUpgradeInstallsStockPackage(this.qmdSupportedVersion)) {
-      const status = `skipped: ${this.qmdSupportedVersion} needs the pinned patched build, not stock npm`;
-      recordAutoUpgradeStatus(state, targetKey, status);
-      log.warn(
-        `QMD auto-upgrade skipped: ${QMD_PACKAGE_NAME}@${this.qmdSupportedVersion} from npm lacks the patches Remnic needs and would migrate the index before a backup; follow docs/qmd-2.8.3.md.`
-      );
-      return;
-    }
-
     if (signal?.aborted) return;
     const packageSpec = `${QMD_PACKAGE_NAME}@${this.qmdSupportedVersion}`;
     try {
-      log.warn(
-        `QMD auto-upgrade: installed=${qmdVersionToString(installed)} supported=${qmdVersionToString(supported)}; running npm install -g ${packageSpec}`
-      );
-      await runProcessCommand("npm", ["install", "-g", packageSpec], QMD_AUTO_UPGRADE_TIMEOUT_MS, signal);
+      const install = await runQmdSupportedInstall({
+        needsPatchedBuild,
+        qmdPath: this.qmdPath,
+        supportedVersion: this.qmdSupportedVersion,
+        packageSpec,
+        installedLabel: qmdVersionToString(installed),
+        supportedLabel: qmdVersionToString(supported),
+        installStock: (spec) =>
+          runProcessCommand("npm", ["install", "-g", spec], QMD_AUTO_UPGRADE_TIMEOUT_MS, signal),
+        signal,
+      });
+      if (!install.ok) {
+        recordAutoUpgradeStatus(state, targetKey, install.status);
+        return;
+      }
       if (signal?.aborted) return;
       const postInstall = await this.probePostInstallQmdVersion(supported, signal);
       if (signal?.aborted) return;
@@ -1326,13 +1299,7 @@ export class QmdClient
     for (const candidate of getQmdPostInstallProbeTargets(this.qmdPath, this.qmdPathSource)) {
       if (signal?.aborted) throw new Error("QMD auto-upgrade post-install probe aborted");
       try {
-        const result = await runQmd(
-          ["--version"],
-          QMD_PROBE_TIMEOUT_MS,
-          candidate.qmdPath,
-          signal,
-          this.qmdRuntimeEnv
-        );
+        const result = await runQmd(["--version"], QMD_PROBE_TIMEOUT_MS, candidate.qmdPath, signal, this.qmdRuntimeEnv);
         const postInstall = {
           ...candidate,
           version: parseQmdVersionOutput(result.stdout, result.stderr),
@@ -2124,6 +2091,12 @@ export class QmdClient
       // models, and BM25-only trade-offs stay opt-in (issue #1335).
       let hedged = false;
       const hybridAbort = new AbortController();
+      // A model-backed query dispatched just before an index mutation stalls
+      // behind the store lock — abort on the 0 -> 1 transition and answer with
+      // the lex-only plan, mirroring the opt-in slow-query hedge above.
+      const mutation = usesModels
+        ? qmdIndexMutationAbort(signal, hybridAbort.signal)
+        : undefined;
       const hedgeTimer = usesModels && this.daemonSlowHybridHedge
         ? setTimeout(() => {
             hedged = true;
@@ -2135,16 +2108,18 @@ export class QmdClient
         result = await this.daemonSession.callTool(
           "query",
           args,
-          this.daemonTimeoutMs,
-          signal ? AbortSignal.any([signal, hybridAbort.signal]) : hybridAbort.signal,
+          this.searchDaemonTimeoutMs(),
+          mutation?.signal ??
+            (signal ? AbortSignal.any([signal, hybridAbort.signal]) : hybridAbort.signal),
         );
       } catch (err) {
-        if (!hedged || signal?.aborted) throw err;
+        if ((!hedged && !mutation?.aborted()) || signal?.aborted) throw err;
         this.markDaemonCongested(performance.now() - startedAtMs, "slow query");
         const lex = await this.bm25SearchViaDaemon(query, collection, maxResults, signal, options);
         return lex === null ? null : { results: lex, degraded: true };
       } finally {
         clearTimeout(hedgeTimer);
+        mutation?.dispose();
       }
       const durationMs = performance.now() - startedAtMs;
 
@@ -2200,6 +2175,9 @@ export class QmdClient
 
     const startedAtMs = performance.now();
     const v2 = this.isQmdV2();
+    // Lex daemon calls also park behind an in-flight mutation's store lock —
+    // abort on the 0 -> 1 transition so callers take the subprocess fast-fail.
+    const mutation = qmdIndexMutationAbort(signal);
     try {
       let result: unknown;
       if (v2) {
@@ -2220,14 +2198,14 @@ export class QmdClient
         // dedicated bm25 alike. Forward supported options, then force it off.
         this.addResolvedSearchOptionsToMcpArgs(args, options);
         args.rerank = false;
-        result = await this.daemonSession.callTool("query", args, this.daemonTimeoutMs, signal);
+        result = await this.daemonSession.callTool("query", args, this.searchDaemonTimeoutMs(), mutation.signal);
       } else {
         // QMD v1: dedicated `search` tool for BM25
         const args: DaemonSearchToolArgs = { query, limit: maxResults };
         if (collection) {
           args.collection = collection;
         }
-        result = await this.daemonSession.callTool("search", args, this.daemonTimeoutMs, signal);
+        result = await this.daemonSession.callTool("search", args, this.searchDaemonTimeoutMs(), mutation.signal);
       }
       const durationMs = performance.now() - startedAtMs;
       const results = parseMcpSearchResult(result);
@@ -2236,6 +2214,13 @@ export class QmdClient
       return results;
     } catch (err) {
       const durationMs = performance.now() - startedAtMs;
+      if (mutation.aborted()) {
+        // Checked before isCallerCancellation: our own mutation abort also
+        // surfaces as an AbortError and must take the degrade path.
+        this.markDaemonCongested(durationMs, "timeout");
+        log.debug(`QMD daemon bm25 aborted for index mutation after ${durationMs}ms, falling back to subprocess`);
+        return null;
+      }
       if (isCallerCancellation(err, signal)) {
         log.debug(`QMD daemon bm25 aborted/cancelled after ${durationMs}ms`);
         throw isAbortError(err) ? err : abortError("QMD daemon bm25 aborted");
@@ -2246,6 +2231,8 @@ export class QmdClient
       }
       this.handleDaemonTransientError("bm25", err, durationMs);
       return null;
+    } finally {
+      mutation.dispose();
     }
   }
 
@@ -2265,6 +2252,9 @@ export class QmdClient
     const startedAtMs = performance.now();
     const v2 = this.isQmdV2();
     const watch = this.watchDaemonCall(this.daemonSession);
+    // A standalone vector call stalls behind an in-flight mutation's store
+    // lock — abort on the 0 -> 1 transition and answer with the lex-only plan.
+    const mutation = qmdIndexMutationAbort(signal);
     try {
       let result: unknown;
       if (v2) {
@@ -2276,16 +2266,16 @@ export class QmdClient
             collections: [collection],
             limit: maxResults,
           },
-          this.daemonTimeoutMs,
-          signal
+          this.searchDaemonTimeoutMs(),
+          mutation.signal
         );
       } else {
         // QMD v1: dedicated `vsearch` tool for vector search
         result = await this.daemonSession.callTool(
           "vsearch",
           { query, limit: maxResults, collection },
-          this.daemonTimeoutMs,
-          signal
+          this.searchDaemonTimeoutMs(),
+          mutation.signal
         );
       }
       const durationMs = performance.now() - startedAtMs;
@@ -2298,6 +2288,13 @@ export class QmdClient
       return results;
     } catch (err) {
       const durationMs = performance.now() - startedAtMs;
+      if (mutation.aborted()) {
+        // Checked before isCallerCancellation: our own mutation abort also
+        // surfaces as an AbortError and must take the lex degrade path.
+        this.markDaemonCongested(durationMs, "timeout");
+        log.debug(`QMD daemon vsearch aborted for index mutation after ${durationMs}ms, falling back to lex`);
+        return this.bm25SearchViaDaemon(query, collection, maxResults, signal);
+      }
       if (isCallerCancellation(err, signal)) {
         if (durationMs >= this.daemonSlowQueryMs) {
           this.markDaemonCongested(durationMs, "slow query");
@@ -2313,6 +2310,7 @@ export class QmdClient
       this.handleDaemonTransientError("vsearch", err, durationMs);
       return null;
     } finally {
+      mutation.dispose();
       watch.settle();
     }
   }
@@ -2384,6 +2382,13 @@ export class QmdClient
     // (issue #1335), so operators may opt into BM25-only `qmd search` by setting
     // `qmdSubprocessStrategy: "search"` — but that trades away expansion + rerank,
     // so it stays opt-in and the default remains `query`.
+    // A subprocess search would first queue on QMD_MUTEX behind the running
+    // index mutation (up to the mutation's long timeout) and then still read
+    // through the contended store — degrade fast instead of parking the call.
+    if (qmdIndexMutationInFlight()) {
+      this.notifyDegradation(onDegradation, "backend_unavailable", "qmd index mutation in flight");
+      return [];
+    }
     if (this.qmdSubprocessStrategy === "search") {
       return this.bm25SearchViaSubprocess(query, collection, maxResults, signal, onDegradation);
     }
@@ -2424,6 +2429,13 @@ export class QmdClient
     onDegradation?: SearchExecutionOptions["onDegradation"]
   ): Promise<QmdSearchResult[]> {
     if (this.available === false) return [];
+    // A subprocess search would first queue on QMD_MUTEX behind the running
+    // index mutation (up to the mutation's long timeout) and then still read
+    // through the contended store — degrade fast instead of parking the call.
+    if (qmdIndexMutationInFlight()) {
+      this.notifyDegradation(onDegradation, "backend_unavailable", "qmd index mutation in flight");
+      return [];
+    }
     const startedAtMs = Date.now();
     try {
       const args = ["search", query, "-c", collection];
@@ -2451,6 +2463,13 @@ export class QmdClient
     onDegradation?: SearchExecutionOptions["onDegradation"]
   ): Promise<QmdSearchResult[]> {
     if (this.available === false) return [];
+    // A subprocess search would first queue on QMD_MUTEX behind the running
+    // index mutation (up to the mutation's long timeout) and then still read
+    // through the contended store — degrade fast instead of parking the call.
+    if (qmdIndexMutationInFlight()) {
+      this.notifyDegradation(onDegradation, "backend_unavailable", "qmd index mutation in flight");
+      return [];
+    }
     const startedAtMs = Date.now();
     try {
       const { stdout } = await this.runQmdCommand(
@@ -2479,6 +2498,13 @@ export class QmdClient
     onDegradation?: SearchExecutionOptions["onDegradation"]
   ): Promise<QmdSearchResult[]> {
     if (this.available === false) return [];
+    // A subprocess search would first queue on QMD_MUTEX behind the running
+    // index mutation (up to the mutation's long timeout) and then still read
+    // through the contended store — degrade fast instead of parking the call.
+    if (qmdIndexMutationInFlight()) {
+      this.notifyDegradation(onDegradation, "backend_unavailable", "qmd index mutation in flight");
+      return [];
+    }
 
     const startedAtMs = Date.now();
     try {

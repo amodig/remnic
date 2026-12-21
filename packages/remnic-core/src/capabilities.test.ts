@@ -1098,6 +1098,7 @@ const CONSOLIDATION_FIELD_TO_FLAG = {
   patternReinforcement: "patternReinforcementEnabled",
   continuityAudit: "continuityAuditEnabled",
   graphEdgeDecay: "graphEdgeDecayEnabled",
+  consolidationEnabled: "consolidationEnabled",
 } satisfies Record<keyof ConsolidationCapabilitySet, string>;
 
 const CONSOLIDATION_FIELDS = Object.keys(CONSOLIDATION_FIELD_TO_FLAG) as Array<keyof ConsolidationCapabilitySet>;
@@ -1131,7 +1132,7 @@ test("resolveConsolidationCapabilities returns a frozen object", () => {
 // RecallAuxiliaryCapabilitySet — gate-parity tests (issue #1523 batch 8).
 // ---------------------------------------------------------------------------
 
-const RECALL_AUX_FIELD_TO_FLAG: Record<keyof RecallAuxiliaryCapabilitySet, string> = {
+const RECALL_AUX_FIELD_TO_FLAG = {
   causalRuleExtraction: "causalRuleExtractionEnabled",
   correction: "correctionEnabled",
   continuityIncidentLogging: "continuityIncidentLoggingEnabled",
@@ -1146,7 +1147,8 @@ const RECALL_AUX_FIELD_TO_FLAG: Record<keyof RecallAuxiliaryCapabilitySet, strin
   compactionReset: "compactionResetEnabled",
   entityRetrieval: "entityRetrievalEnabled",
   cronRecallPolicy: "cronRecallPolicyEnabled",
-};
+  explicitMinimum: "recallExplicitMinimumEnabled",
+} satisfies Record<keyof RecallAuxiliaryCapabilitySet, string>;
 
 const RECALL_AUX_FIELDS = Object.keys(RECALL_AUX_FIELD_TO_FLAG) as Array<keyof RecallAuxiliaryCapabilitySet>;
 

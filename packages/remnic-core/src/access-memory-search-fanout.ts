@@ -1,8 +1,12 @@
+import { z } from "zod";
 import { canReadNamespace, defaultNamespaceForPrincipal } from "./namespaces/principal.js";
 import type { ResolvedScopeProfilePlan } from "./namespaces/scope-profiles.js";
 import { EngramAccessInputError } from "./access-errors.js";
+import { isNamespaceAllowed, tokenCapabilityStore } from "./access-token-capabilities.js";
+import type { NamespaceCatalog } from "./namespaces/catalog.js";
 import { log } from "./logger.js";
 import type { SearchDegradation, SearchExecutionOptions } from "./search/port.js";
+import { parseRewindTimestamp } from "./temporal-validity.js";
 import type { PluginConfig } from "./types.js";
 
 /**
@@ -187,6 +191,30 @@ export async function runMemorySearchFanout<TResult>(options: {
  * short-circuit: changing only the requested result count must never make an
  * invalid request succeed.
  */
+export const allReadableMemorySearchArgs = z.object({
+  scope: z.literal("all"),
+  namespace: z.null().optional(),
+  collection: z.null().optional(),
+  mode: z.literal("search").nullable().optional(),
+});
+
+export async function resolveAllSearchNamespaces(
+  config: PluginConfig,
+  catalog: Pick<NamespaceCatalog, "enabled" | "listNamespaces">,
+  principal: string,
+  configured: string[],
+): Promise<{ namespaces: string[]; inventoryComplete: boolean }> {
+  let inventoryComplete = catalog.enabled;
+  const discovered = catalog.enabled ? await catalog.listNamespaces(undefined, {
+    onIncomplete: () => { inventoryComplete = false; },
+  }) : [];
+  const candidates = new Set([...configured, ...discovered.map(({ namespace }) => namespace)]);
+  const caps = tokenCapabilityStore.getStore();
+  const namespaces = [...candidates].filter((namespace) => canReadNamespace(principal, namespace, config)
+    && isNamespaceAllowed(caps, namespace, config.defaultNamespace));
+  return { namespaces, inventoryComplete };
+}
+
 export const MEMORY_SEARCH_MODES = ["search", "hybrid", "bm25", "vector"] as const;
 
 export type MemorySearchMode = (typeof MEMORY_SEARCH_MODES)[number];
@@ -301,6 +329,12 @@ export async function searchWithGenericExclusion<TResult extends { path: string 
   search(limit: number | undefined): Promise<TResult[]>;
   filterPrivate(results: TResult[]): Promise<TResult[]>;
   isExcluded(memoryPath: string): boolean;
+  /**
+   * Optional async per-hit eligibility gate (e.g. the `as_of_ts` rewind).
+   * Runs inside the replenishment loop so ineligible hits release budget for
+   * eligible hits ranked behind them — never cap before this filter.
+   */
+  isEligible?(hit: TResult): Promise<boolean>;
 }): Promise<TResult[]> {
   const { budget } = options;
   if (budget <= 0) return [];
@@ -314,7 +348,11 @@ export async function searchWithGenericExclusion<TResult extends { path: string 
   let firstPage = true;
   for (;;) {
     const raw = await options.search(limit);
-    const eligible = raw.filter((hit) => !options.isExcluded(hit.path));
+    let eligible = raw.filter((hit) => !options.isExcluded(hit.path));
+    if (options.isEligible) {
+      const keep = await Promise.all(eligible.map((hit) => options.isEligible!(hit)));
+      eligible = eligible.filter((_, i) => keep[i]);
+    }
     results = await options.filterPrivate(eligible);
     if (firstPage) {
       firstPage = false;
@@ -345,6 +383,15 @@ export async function searchWithGenericExclusion<TResult extends { path: string 
  * and the `memory_search` tool: pick the flat-corpus or namespace-aware
  * backend, then apply generic-recall exclusions before the caller's cap.
  */
+export interface MemorySearchResult {
+  path: string;
+  score: number;
+  snippet: string;
+  namespace?: string;
+}
+
+type MemorySearchHit = Omit<MemorySearchResult, "snippet"> & { snippet?: string };
+
 export async function runScopedMemorySearch(options: {
   query: string;
   budget: number;
@@ -361,29 +408,36 @@ export async function runScopedMemorySearch(options: {
   namespacesEnabled: boolean;
   isExcluded(memoryPath: string): boolean;
   filterPrivate(
-    results: Array<{ path: string; score: number; snippet?: string }>,
-  ): Promise<Array<{ path: string; score: number; snippet?: string }>>;
+    results: MemorySearchHit[],
+  ): Promise<MemorySearchHit[]>;
+  /** `as_of_ts` rewind gate applied per hit inside the replenishment loop. */
+  isEligible?(hit: MemorySearchHit): Promise<boolean>;
   flatCorpus(
     limit: number | undefined,
-  ): Promise<Array<{ path: string; score: number; snippet?: string }>>;
+  ): Promise<MemorySearchHit[]>;
   namespaced(
     limit: number | undefined,
-  ): Promise<Array<{ path: string; score: number; snippet?: string }>>;
-}): Promise<Array<{ path: string; score: number; snippet: string }>> {
+  ): Promise<MemorySearchHit[]>;
+}): Promise<MemorySearchResult[]> {
   await options.authorizeScope();
   const results = await searchWithGenericExclusion({
     budget: options.budget,
     sendInitialLimit: options.sendInitialLimit,
     isExcluded: options.isExcluded,
     filterPrivate: options.filterPrivate,
+    isEligible: options.isEligible,
     search: (limit) =>
       options.namespacesEnabled ? options.namespaced(limit) : options.flatCorpus(limit),
   });
-  return results.map((hit) => ({
-    path: hit.path,
-    score: hit.score,
-    snippet: (hit.snippet ?? "").slice(0, 800),
-  }));
+  return results.map((hit) => {
+    const result: MemorySearchResult = {
+      path: hit.path,
+      score: hit.score,
+      snippet: (hit.snippet ?? "").slice(0, 800),
+    };
+    if (options.namespacesEnabled && hit.namespace) result.namespace = hit.namespace;
+    return result;
+  });
 }
 
 /** Everything the ranked memory-search surface needs from the service. */
@@ -393,34 +447,43 @@ export interface ScopedMemorySearchDeps {
   memoryCollections: readonly string[];
   isExcluded(memoryPath: string): boolean;
   filterPrivate(
-    results: Array<{ path: string; score: number; snippet?: string }>,
+    results: MemorySearchHit[],
     namespaces: readonly string[],
     preserveUnresolved?: boolean,
     visibilityCache?: Map<string, boolean>,
-  ): Promise<Array<{ path: string; score: number; snippet?: string }>>;
+  ): Promise<MemorySearchHit[]>;
   /** Flat-corpus authorization; throws when the namespace is unreadable. */
   authorizeFlatCorpus(namespace: string | undefined, principal: string | undefined): void;
+  authorizeAllNamespaces?(principal: string): Promise<{ namespaces: string[]; inventoryComplete: boolean }>;
   /** Namespace-aware authorization; throws, else returns the search fan-out. */
   authorizeNamespaces(
     namespace: string | undefined,
     principal: string | undefined,
     collection: string | undefined,
   ): Promise<string[]>;
+  /** `as_of_ts` post-filter: true when the memory at `path` (in `namespace`,
+   * or the default store) was created at-or-before `anchorMs`. Drop — not
+   * admit — on unreadable/undated memories; fail-closed for replay evals. */
+  memoryCreatedOnOrBefore?(
+    memoryPath: string,
+    namespace: string | undefined,
+    anchorMs: number,
+  ): Promise<boolean>;
   searchAcrossNamespaces(params: {
     query: string;
     namespaces?: string[];
     maxResults?: number;
     mode?: "search" | "hybrid" | "bm25" | "vector";
-  }): Promise<Array<{ path: string; score: number; snippet?: string }>>;
+  }): Promise<MemorySearchHit[]>;
   searchGlobal(
     query: string,
     maxResults?: number,
-  ): Promise<Array<{ path: string; score: number; snippet?: string }>>;
+  ): Promise<MemorySearchHit[]>;
   search(
     query: string,
     collection?: string,
     maxResults?: number,
-  ): Promise<Array<{ path: string; score: number; snippet?: string }>>;
+  ): Promise<MemorySearchHit[]>;
 }
 
 /** The whole `memory_search` surface: validate, authorize, search, shape. */
@@ -428,18 +491,26 @@ export async function memorySearchThroughScope(
   deps: ScopedMemorySearchDeps,
   request: {
     query: string;
+    scope?: "all";
     namespace?: string;
     maxResults?: number;
     collection?: string;
     mode?: "search" | "hybrid" | "bm25" | "vector";
+    asOfTs?: string;
     principal?: string;
   },
 ): Promise<{
   query: string;
-  results: Array<{ path: string; score: number; snippet: string }>;
+  results: MemorySearchResult[];
   count: number;
+  scope?: "all";
+  inventoryComplete?: boolean;
 }> {
-  const { query, namespace, maxResults, mode, principal } = request;
+  const { query, namespace, maxResults, mode, principal, scope } = request;
+  if (scope !== undefined && scope !== "all") throw new EngramAccessInputError("unsupported search scope");
+  if (scope === "all" && (
+    !deps.namespacesEnabled || namespace != null || request.collection != null || (mode != null && mode !== "search")
+  )) throw new EngramAccessInputError("scope=all requires namespace support and ordinary search without namespace or collection");
   // BOTH branches take the mode, and only the flat one reaches
   // `assertFlatCorpusOptions` — validate here so a namespaced request cannot
   // rank differently on a typo, and before any budget short-circuit.
@@ -450,7 +521,23 @@ export async function memorySearchThroughScope(
     throw new EngramAccessInputError("collection must be a non-empty string");
   }
   let searchNamespaces: string[] = [];
+  let inventoryComplete = false;
   const privateVisibilityCache = new Map<string, boolean>();
+  // `as_of_ts` ingestion rewind: validate at the boundary (rule 51) BEFORE any
+  // backend retrieval runs — a malformed anchor must surface as
+  // `EngramAccessInputError`, never a backend error after wasted work.
+  let asOfTsMs: number | undefined;
+  if (request.asOfTs !== undefined && request.asOfTs !== null) {
+    try {
+      asOfTsMs = parseRewindTimestamp(request.asOfTs);
+    } catch (error) {
+      throw new EngramAccessInputError(error instanceof Error ? error.message : String(error));
+    }
+  }
+  if (asOfTsMs !== undefined && !deps.memoryCreatedOnOrBefore) {
+    throw new EngramAccessInputError("as_of_ts requires a memory backend that reports creation time");
+  }
+  const anchorMs = asOfTsMs;
   const results = await runScopedMemorySearch({
     query, collection, mode,
     namespacesEnabled: deps.namespacesEnabled,
@@ -473,7 +560,14 @@ export async function memorySearchThroughScope(
         assertFlatCorpusOptions(mode, collection);
         return deps.authorizeFlatCorpus(namespace, principal);
       }
-      searchNamespaces = await deps.authorizeNamespaces(namespace, principal, collection);
+      if (scope === "all") {
+        if (!principal || !deps.authorizeAllNamespaces) {
+          throw new EngramAccessInputError("an authenticated principal is required for scope=all");
+        }
+        ({ namespaces: searchNamespaces, inventoryComplete } = await deps.authorizeAllNamespaces(principal));
+      } else {
+        searchNamespaces = await deps.authorizeNamespaces(namespace, principal, collection);
+      }
     },
     flatCorpus: (limit) =>
       runFlatCorpusMemorySearch({
@@ -489,6 +583,15 @@ export async function memorySearchThroughScope(
         namespaces: searchNamespaces,
         search: (p) => deps.searchAcrossNamespaces(p),
       }),
+    // The rewind gate runs inside the replenishment loop so post-anchor hits
+    // release budget for eligible hits ranked behind them.
+    isEligible:
+      anchorMs === undefined
+        ? undefined
+        : // SAFETY: memoryCreatedOnOrBefore presence is asserted above whenever anchorMs is set.
+          (hit) => deps.memoryCreatedOnOrBefore!(hit.path, hit.namespace, anchorMs),
   });
-  return { query, results, count: results.length };
+  const response = { query, results, count: results.length };
+  if (scope !== "all") return response;
+  return { ...response, scope, inventoryComplete };
 }

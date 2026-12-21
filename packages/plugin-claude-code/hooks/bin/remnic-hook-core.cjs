@@ -1280,6 +1280,23 @@ function run(config) {
     }
     log(`session=${sessionId} words=${wordCount}`);
 
+    // Breakthrough #1: explicit user corrections/directives observe immediately
+    // on UserPromptSubmit (bounded, fail-open) so behavioral rules promote and
+    // become recallable across every agent/harness right away.
+    const CORRECTION_CUE_RE =
+      /\b(?:from now on|going forward|always \S+|never (?!mind\b)\S+|don'?t (?:ever )?(?:use|run|push|commit|suggest|call|mention|store|send|merge|delete|deploy|ask|skip)|stop (?:using|running|pushing|suggesting|calling|mentioning|asking)|remember to \S+|instead of \S+|actually,? (?:it'?s|we|i|our|my|the))\b/i;
+    if (sessionId && CORRECTION_CUE_RE.test(prompt)) {
+      await httpPost(
+        "/engram/v1/observe",
+        token,
+        {
+          sessionKey: sessionId,
+          messages: [{ role: "user", content: prompt }],
+        },
+        1500,
+      ).catch(() => {});
+    }
+
     const res = await httpPost(
       "/engram/v1/recall",
       token,
@@ -1293,19 +1310,22 @@ function run(config) {
     }
     try {
       const d = JSON.parse(res.body);
-      const ctx = d.context || "";
+      const ctx = isString(d.context) ? d.context : "";
       const count = d.count || 0;
-      if (!ctx || count === 0) {
+      if (!ctx.trim()) {
         emit({ continue: true });
       } else {
+        // A recall that returned context but count=0 still carries real
+        // memories — inject them and report at least one.
+        const displayCount = count > 0 ? count : 1;
         emit({
           continue: true,
           hookSpecificOutput: {
             hookEventName: "UserPromptSubmit",
-            additionalContext: `<remnic-memory count="${count}">\n${ctx}\n</remnic-memory>`,
+            additionalContext: `<remnic-memory count="${displayCount}">\n${ctx}\n</remnic-memory>`,
           },
         });
-        log(`done: ${count} memories injected`);
+        log(`done: ${displayCount} memories injected`);
       }
     } catch {
       emit({ continue: true });

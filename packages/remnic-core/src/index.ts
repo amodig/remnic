@@ -27,6 +27,7 @@ export {
   parseIsoOffsetTimestamp,
   parseIsoUtcTimestamp,
 } from "./utils/iso-timestamp.js";
+export { parseAsOfTimestamp } from "./temporal-validity.js";
 export {
   migrateFromEngram,
   rollbackFromEngramMigration,
@@ -390,6 +391,7 @@ export {
 export { DEFAULT_UNTRUSTED_ORIGINS, HARDENED_UNTRUSTED_ORIGINS, classifyOrigin, isUntrustedOrigin, parseOriginClass, renderAuthorityFence, type MemoryInjectionDefenseMode, type OriginClass } from "./security/origin-authority.js";
 export { INJECTION_SCREEN_THRESHOLD, screenCandidateFact, type InjectionScreenFinding, type InjectionScreenProfile, type InjectionScreenResult } from "./security/injection-screen.js";
 export { auditMemoryStore, auditScreenProfile, formatAuditMemoryReport, type AuditMemoryReport } from "./security/audit-memory.js";
+export * from "./security/untrusted-source-quarantine.js";
 // Access layer (HTTP + MCP + schema validation)
 // ---------------------------------------------------------------------------
 
@@ -1449,16 +1451,7 @@ export {
 
 export { CODING_GRAPH_ENGINE_VERSION, TIER_1_LANGUAGES } from "./coding/coding-graph-types.js";
 
-export type {
-  CodingGraphEngine,
-  CodingGraphErrorCode,
-  CodingGraphLanguage,
-  CreateCodingGraphEngineOptions,
-  FileIR,
-  ParseFileInput,
-  ParseResult,
-  SymbolIR,
-} from "./coding/coding-graph-types.js";
+export type { CodingGraphEngine, CodingGraphErrorCode, CodingGraphLanguage, CreateCodingGraphEngineOptions, FileIR, ParseFileInput, ParseResult, SymbolIR } from "./coding/coding-graph-types.js";
 export type { ResolvedScopeProfilePlan } from "./namespaces/scope-profiles.js";
 export * from "./maintenance/atomic-file.js";
 
@@ -1466,3 +1459,8 @@ export * from "./maintenance/atomic-file.js";
 export * from "./eval-trajectory.js";
 export { MemoryControllerCoordinator, chooseAction, computeEvidenceReportHash, controllerConfigHash, evaluateActiveGates, hashControllerState, verifyEvidenceReport } from "./memory-controller.js";
 export type { ActiveContextAdapter, ActiveContextMessage, ActiveContextPlan, MemoryControllerActionFamily, MemoryControllerChoice, MemoryControllerConfig, MemoryControllerDeps, MemoryControllerEvent, MemoryControllerEvidence, MemoryControllerEvidenceReport, MemoryControllerExecutors, MemoryControllerMode, MemoryControllerPairedSeedEvidence, MemoryControllerReceipt, MemoryControllerRecorder, MemoryControllerReportReader, MemoryControllerRunResult, MemoryControllerState } from "./memory-controller.js"; export * from "./recall-navigate.js"; export * from "./recall-navigation.js"; export * from "./recall-navigation-config.js";
+
+// RustScrapling (`rscr ledger`) SHA-256 web-provenance ingestion bridge
+export * from "./rustscrapling-ledger.js";
+export { createBufferSessionStore, registerBufferSessionStoreMode, resolveBufferSessionStoreMode } from "./storage/buffer-session-store.js";
+export type { BufferSessionStore, BufferSessionStoreHost, BufferSessionStoreMode } from "./storage/buffer-session-store.js";

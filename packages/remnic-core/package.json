@@ -1,6 +1,6 @@
 {
   "name": "@remnic/core",
-  "version": "10.0.217",
+  "version": "10.0.242",
   "description": "Framework-agnostic Remnic memory engine — orchestrator, storage, extraction, search, trust zones",
   "type": "module",
   "main": "dist/index.js",
@@ -1505,6 +1505,11 @@
       "remnic-source": "./src/local-llm.ts",
       "import": "./dist/local-llm.js"
     },
+    "./backfill": {
+      "types": "./dist/backfill/index.d.ts",
+      "remnic-source": "./src/backfill/index.ts",
+      "import": "./dist/backfill/index.js"
+    },
     "./location": {
       "types": "./dist/location/index.d.ts",
       "remnic-source": "./src/location/index.ts",
@@ -2059,6 +2064,16 @@
       "types": "./dist/qmd.d.ts",
       "remnic-source": "./src/qmd.ts",
       "import": "./dist/qmd.js"
+    },
+    "./qmd-patched-build": {
+      "types": "./dist/qmd-patched-build.d.ts",
+      "remnic-source": "./src/qmd-patched-build.ts",
+      "import": "./dist/qmd-patched-build.js"
+    },
+    "./qmd-patched-build.js": {
+      "types": "./dist/qmd-patched-build.d.ts",
+      "remnic-source": "./src/qmd-patched-build.ts",
+      "import": "./dist/qmd-patched-build.js"
     },
     "./reasoning-trace-recall": {
       "types": "./dist/reasoning-trace-recall.d.ts",
@@ -3190,6 +3205,16 @@
       "remnic-source": "./src/types.ts",
       "import": "./dist/types.js"
     },
+    "./types-watchdog": {
+      "types": "./dist/types-watchdog.d.ts",
+      "remnic-source": "./src/types-watchdog.ts",
+      "import": "./dist/types-watchdog.js"
+    },
+    "./types-watchdog.js": {
+      "types": "./dist/types-watchdog.d.ts",
+      "remnic-source": "./src/types-watchdog.ts",
+      "import": "./dist/types-watchdog.js"
+    },
     "./user-message-cleaning": {
       "types": "./dist/user-message-cleaning.d.ts",
       "remnic-source": "./src/user-message-cleaning.ts",
@@ -3290,6 +3315,16 @@
       "remnic-source": "./src/whitespace.ts",
       "import": "./dist/whitespace.js"
     },
+    "./watchdog": {
+      "types": "./dist/watchdog.d.ts",
+      "remnic-source": "./src/watchdog.ts",
+      "import": "./dist/watchdog.js"
+    },
+    "./watchdog.js": {
+      "types": "./dist/watchdog.d.ts",
+      "remnic-source": "./src/watchdog.ts",
+      "import": "./dist/watchdog.js"
+    },
     "./work-product-ledger": {
       "types": "./dist/work-product-ledger.d.ts",
       "remnic-source": "./src/work-product-ledger.ts",
@@ -3379,14 +3414,26 @@
       "types": "./dist/extraction-skip-replay.d.ts",
       "remnic-source": "./src/extraction-skip-replay.ts",
       "import": "./dist/extraction-skip-replay.js"
+    },
+    "./rustscrapling-ledger": {
+      "types": "./dist/rustscrapling-ledger.d.ts",
+      "remnic-source": "./src/rustscrapling-ledger.ts",
+      "import": "./dist/rustscrapling-ledger.js"
+    },
+    "./rustscrapling-ledger.js": {
+      "types": "./dist/rustscrapling-ledger.d.ts",
+      "remnic-source": "./src/rustscrapling-ledger.ts",
+      "import": "./dist/rustscrapling-ledger.js"
     }
   },
   "files": [
     "src",
     "dist",
     "skills",
+    "patches",
     "scripts/build-with-heap.mjs",
     "scripts/ensure-better-sqlite3.mjs",
+    "scripts/qmd-autopatch.mjs",
     "scripts/faiss_index.py",
     "scripts/faiss_requirements.txt"
   ],
@@ -3398,7 +3445,7 @@
     "build": "node ./scripts/build-with-heap.mjs",
     "check-types": "tsc --noEmit",
     "test": "tsx --test 'src/**/*.test.ts'",
-    "postinstall": "node ./scripts/ensure-better-sqlite3.mjs",
+    "postinstall": "node ./scripts/ensure-better-sqlite3.mjs && node ./scripts/qmd-autopatch.mjs",
     "prepublishOnly": "npm run build"
   },
   "dependencies": {
@@ -3443,7 +3490,7 @@
     "core"
   ],
   "peerDependencies": {
-    "@remnic/coding-graph": "^10.0.217"
+    "@remnic/coding-graph": "^10.0.242"
   },
   "peerDependenciesMeta": {
     "@remnic/coding-graph": {

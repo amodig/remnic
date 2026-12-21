@@ -4,6 +4,7 @@ import { access, lstat, readFile, readdir, realpath, unlink } from "node:fs/prom
 import { createHash } from "node:crypto";
 import type { Readable, Writable } from "node:stream";
 import type { Orchestrator } from "./orchestrator.js";
+import { forceExtractBufferedTurns } from "./extract-cli.js";
 import type { ConversationIndexCoordinator } from "./orchestration/conversation-index-coordinator.js";
 import { resolveNamespaceCapabilities,
   resolveMemoryLifecycleCapabilities,
@@ -15,10 +16,11 @@ import { utcDayRange } from "./transcript.js";
 import { padEndDisplay, truncateGraphemeSafe } from "./whitespace.js";
 import { isMacOsReplicationJunkBasename } from "./utils/macos-replication-junk.js";
 import { runWearablesCliCommand } from "./wearables/cli.js";
-import { registerMeetingsCommands } from "./cli/meetings-commands.js"; import { registerDeepRecallCommands } from "./cli/deep-recall-commands.js"; import { registerRecallNavigationCommands } from "./cli/recall-navigation-commands.js"; import { registerMemoryBrowseCommands } from "./cli/memory-browse-commands.js";
+import { registerMeetingsCommands } from "./cli/meetings-commands.js"; import { registerDeepRecallCommands } from "./cli/deep-recall-commands.js"; import { registerRecallNavigationCommands } from "./cli/recall-navigation-commands.js"; import { registerMemoryBrowseCommands } from "./cli/memory-browse-commands.js"; import { registerQuestionsCommands } from "./cli/questions-commands.js";
 import { registerExportOkfCommand, registerOkfCommands } from "./cli/okf-commands.js";
 import { registerSkillsCommands } from "./cli/skills-commands.js";
 import { registerResearchStatusCommands } from "./cli/research-status-commands.js";
+import { registerQmdMaintenanceCommands } from "./cli/qmd-maintenance-commands.js";
 import { registerCreationLedgerCommands } from "./cli/creation-ledger-commands.js"; import { registerTimelineCommands } from "./cli/timeline-publish-commands.js";
 import type {
   BehaviorSignalEvent,
@@ -76,6 +78,7 @@ import {
   type AuditMemoryStoreOptions,
 } from "./security/audit-memory.js";
 import { registerSecurityCommands } from "./security/audit-memory-cli.js";
+import { dispositionFrontmatterPatch } from "./security/untrusted-source-quarantine.js";
 import {
   rebuildMemoryProjection,
   repairMemoryProjection,
@@ -132,6 +135,7 @@ import {
   type ResolveSecretRefFn,
 } from "./resolve-auth-token.js";
 import { EngramMcpServer } from "./access-mcp.js";
+import { resolveMcpToolProfileOption, type McpToolProfile, type McpToolProfileInput } from "./mcp-tool-profile.js";
 import { runCompatChecks } from "./compat/checks.js";
 import { parseConfig } from "./config.js";
 import type { CompatReport, CompatRunner } from "./compat/types.js";
@@ -770,6 +774,7 @@ export interface AccessHttpServeCliCommandOptions {
   citationsEnabled?: boolean;
   citationsAutoDetect?: boolean;
   emitLegacyTools?: boolean;
+  mcpToolProfile?: McpToolProfile;
   createServer?: (options: {
     service: EngramAccessService;
     host?: string;
@@ -783,6 +788,7 @@ export interface AccessHttpServeCliCommandOptions {
     citationsEnabled?: boolean;
     citationsAutoDetect?: boolean;
     emitLegacyTools?: boolean;
+    mcpToolProfile?: McpToolProfile;
   }) => AccessHttpServerLike;
 }
 
@@ -1125,10 +1131,8 @@ export async function runMemoryReviewDispositionCliCommand(
   const storage = new (await import("./storage.js")).StorageManager(options.memoryDir);
   const memory = await storage.getMemoryById(options.memoryId);
   if (!memory) throw new Error(`memory not found: ${options.memoryId}`);
-  const updated = await storage.writeMemoryFrontmatter(memory, {
-    status: options.status,
-    updated: (options.now ?? new Date()).toISOString(),
-  }, {
+  const patch = dispositionFrontmatterPatch(memory.frontmatter, options.status, options.now);
+  const updated = await storage.writeMemoryFrontmatter(memory, patch, {
     actor: "cli.review-disposition",
     reasonCode: options.reasonCode,
     ruleVersion: "memory-governance.v1",
@@ -2753,6 +2757,7 @@ export async function runAccessHttpServeCliCommand(
         citationsEnabled: input.citationsEnabled,
         citationsAutoDetect: input.citationsAutoDetect,
         emitLegacyTools: input.emitLegacyTools,
+        mcpToolProfile: input.mcpToolProfile,
       }));
 
     const server = createServer(options);
@@ -2794,9 +2799,10 @@ export async function runAccessMcpServeCliCommand(
   options: {
     principal?: string;
     emitLegacyTools?: boolean;
+    toolProfile?: McpToolProfile;
     createServer?: (
       service: EngramAccessService,
-      options: { principal?: string; emitLegacyTools?: boolean },
+      options: { principal?: string; emitLegacyTools?: boolean; toolProfile?: McpToolProfile },
     ) => EngramMcpServerLike;
     stdin?: Readable;
     stdout?: Writable;
@@ -2806,10 +2812,12 @@ export async function runAccessMcpServeCliCommand(
     options.createServer?.(service, {
       principal: options.principal,
       emitLegacyTools: options.emitLegacyTools,
+      toolProfile: options.toolProfile,
     }) ??
     new EngramMcpServer(service, {
       principal: options.principal,
       emitLegacyTools: options.emitLegacyTools,
+      toolProfile: options.toolProfile,
       codingDecisionVisible: service.decisionRecordSurfaceVisible,
       architectureCardVisible: service.architectureCardSurfaceVisible,
       codegraphVisible: service.codegraphSurfaceVisible,
@@ -3805,6 +3813,8 @@ export function registerCli(
           }
           if (!reportHasMachineReadableOutput(options)) console.log("OK");
         });
+
+      registerQmdMaintenanceCommands(cmd);
 
       // Tier visibility (issue #686 PR 5/6) — operator-facing read-only
       // surfaces for inspecting hot↔cold tier distribution and
@@ -6112,7 +6122,6 @@ export function registerCli(
             if (exitCode !== 0) process.exitCode = exitCode;
           });
       }
-
       cmd
         .command("benchmark-validate")
         .description("Validate a benchmark manifest file or pack directory without importing it")
@@ -6209,7 +6218,7 @@ export function registerCli(
 
       registerResearchStatusCommands(cmd, orchestrator);
 
-      registerCreationLedgerCommands(cmd, orchestrator); registerMeetingsCommands(cmd, orchestrator); registerOkfCommands(cmd, orchestrator); registerDeepRecallCommands(cmd, orchestrator); registerTimelineCommands(cmd, orchestrator); registerRecallNavigationCommands(cmd, orchestrator); registerMemoryBrowseCommands(cmd, orchestrator);
+      registerCreationLedgerCommands(cmd, orchestrator); registerMeetingsCommands(cmd, orchestrator); registerOkfCommands(cmd, orchestrator); registerDeepRecallCommands(cmd, orchestrator); registerTimelineCommands(cmd, orchestrator); registerRecallNavigationCommands(cmd, orchestrator); registerMemoryBrowseCommands(cmd, orchestrator); registerQuestionsCommands(cmd, orchestrator);
 
       cmd
         .command("trust-zone-promote")
@@ -6800,6 +6809,7 @@ export function registerCli(
             citationsEnabled: resolveConversationContextCapabilities(orchestrator.config).citations,
             citationsAutoDetect: orchestrator.config.citationsAutoDetect,
             emitLegacyTools: orchestrator.config.emitLegacyTools,
+            mcpToolProfile: orchestrator.config.mcpToolProfile,
           });
           console.log(JSON.stringify(status, null, 2));
           console.log("OK");
@@ -6834,11 +6844,15 @@ export function registerCli(
         .command("mcp-serve")
         .description("Run the Engram MCP server over stdio")
         .option("--principal <principal>", "Trusted principal (defaults to config/env)")
+        .option("--profile <profile>", "MCP tools/list surface profile: full|core (defaults to config mcpToolProfile)")
         .action(async (...args: unknown[]) => {
           const options = (args[0] ?? {}) as Record<string, unknown>;
           await runAccessMcpServeCliCommand(accessService, {
             principal: resolveAccessPrincipalOverride(options.principal, orchestrator.config.agentAccessHttp.principal),
             emitLegacyTools: orchestrator.config.emitLegacyTools,
+            // SAFETY: options.profile is an untyped CLI arg; the resolver normalizes
+            // scalars via String() and throws on bad spellings (rule 51).
+            toolProfile: resolveMcpToolProfileOption(options.profile as McpToolProfileInput, orchestrator.config.mcpToolProfile),
           });
         });
 
@@ -7670,19 +7684,25 @@ export function registerCli(
         .command("extract")
         .description("Force extraction of buffered turns")
         .action(async () => {
-          await orchestrator.buffer.load();
-          const turns = orchestrator.buffer.getTurns();
-          if (turns.length === 0) {
+          const outcome = await forceExtractBufferedTurns(orchestrator);
+          if (outcome.kind === "empty") {
             console.log("Buffer is empty. Nothing to extract.");
             return;
           }
-          console.log(`Extracting ${turns.length} buffered turns...`);
-          // Trigger extraction by processing a dummy turn that forces extraction
-          // Actually we need to call the internal extraction method
-          // For now, inform the user
           console.log(
-            "Use the memory system in conversation to trigger extraction, or wait for the buffer threshold.",
+            `Extracting ${outcome.turns} buffered turn(s) across ${outcome.entries.length} session(s)...`,
           );
+          console.log(
+            `Extraction finished: drained=${outcome.drained}/${outcome.entries.length} sessions, persisted=${outcome.persistedCount}`,
+          );
+          for (const entry of outcome.failed) {
+            console.log(
+              `  failed: ${entry.key}: ${entry.error ?? `status=${entry.status}${entry.reason ? `, reason=${entry.reason}` : ""}`}`,
+            );
+          }
+          if (outcome.failed.length > 0) {
+            process.exitCode = 1;
+          }
         });
 
       cmd

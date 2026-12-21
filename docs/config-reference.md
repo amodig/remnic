@@ -254,6 +254,7 @@ Backward compatibility note:
 | `server.adminConsolePublicDir` | `(unset)` | Standalone daemon: directory of packaged admin-console static assets. Env: `REMNIC_ADMIN_CONSOLE_PUBLIC_DIR` (legacy `ENGRAM_ADMIN_CONSOLE_PUBLIC_DIR`). |
 | `server.adminConsolePrefillToken` | `false` | Standalone daemon: inject the primary auth token into the admin console shell on trusted launch surfaces. Env: `REMNIC_ADMIN_CONSOLE_PREFILL_TOKEN` (legacy `ENGRAM_ADMIN_CONSOLE_PREFILL_TOKEN`). |
 | `server.adminConsoleMemoryReviewEnabled` | `false` | Standalone daemon: enable the admin-console memory review deck UI and its three deck HTTP routes. Default off. Does not disable existing review operations. Env: `REMNIC_ADMIN_CONSOLE_MEMORY_REVIEW_ENABLED` (legacy `ENGRAM_ADMIN_CONSOLE_MEMORY_REVIEW_ENABLED`). |
+| `server.backlogDrainEnabled` | `true` | Standalone daemon: run the extraction-backlog drain scheduler and the weekly compounding cron in this process (issue #3867). Set `false` when a separate `remnic-worker` process owns the background plane — claims stay durable under `state/buffer/drain/` for the worker to adopt. |
 
 When `agentAccessHttp.enabled` is on (or `openclaw engram access http-serve` is running), the same loopback server also serves the browser-based admin console shell at `/engram/ui/`. The shell is static, ships with packaged plugin builds, and still requires the configured bearer token over `/engram/v1/...` for memory data and operator actions.
 
@@ -279,8 +280,10 @@ Access-layer safety notes:
 | `extractionQueueMaxDepth` | `256` | Max tasks the extraction queue may hold before new non-front enqueues are refused (#10689). Concurrency bounds workers, not depth: arrivals faster than the drain rate would otherwise grow the queue — and its retained turn payloads — without bound. Refused tasks settle through the same path as a stopped queue; observe transcript/LCM writes stay durable so only extraction is shed. Front (flush/preempt) tasks always admit. Must be a positive integer. Applied at daemon start. |
 | `bufferMaxMinutes` | `15` | Max minutes before forced extraction |
 | `bufferSaveDebounceMs` | `3000` | Debounce (ms) for persisting the smart buffer to `state/buffer/` (one file per session) on a trailing edge; `0` = save every turn. Extraction trigger/clear and shutdown force an immediate flush. Under sustained activity a pending save is forced after at most 5× this window so the crash-loss window stays bounded. Must be an integer in `[0, 2147483647]` (Node's 32-bit `setTimeout` limit); out-of-range / non-integer / non-numeric values are rejected at config load. |
+| `bufferSessionWalEnabled` | `false` | Persist per-session buffer state in an append-only SQLite WAL store (`state/buffer/sessions.sqlite`) instead of rewriting one whole JSON file per session on every save (issue #3867). Existing `buffer.json`/per-session files fold into rows on first load (rows win); drain-claim files stay on disk. Falls back to the file backend when better-sqlite3 is unavailable. |
 | `highSignalPatterns` | `[]` | Additional regex patterns for immediate extraction |
 | `consolidateEveryN` | `3` | Run consolidation every N extractions |
+| `consolidationEnabled` | `true` | Run background consolidation and its retention deletes (TTL, commitments). Set to `false` on a failover replica: the primary alone decides what expires and converge carries the deletion over. |
 
 > **Overflow policy (provider outage).** While the extraction circuit breaker is open during a prolonged provider outage, buffered turns are retained so they can be re-extracted once the provider recovers. The session-entry cap bounds new admissions: empty entries are pruned oldest-first, but an entry with active or retained turns is never evicted. When no empty entry can make room, the new capture is refused with retryable backpressure; callers must retry after extraction frees a slot. This applies to live and accepted captures. See the `extractionBreaker*` / `extractionRetry*` settings under **Local LLM**.
 
@@ -375,10 +378,11 @@ QMD, hot facts, or default recall. See [External wiki search](external-wikis.md)
 | `recallBudgetChars` | `maxMemoryTokens * 4` | **Character headroom for assembled recall context.** The default keeps the old four-characters-per-token capacity for Latin text. Recall assembly also enforces `maxMemoryTokens` with the shared script-aware estimator, so wide-script content stays within the token cap. |
 | `recallProfileMaxRatio` | `0.3` | Maximum fraction of `recallBudgetChars` available to the behavioral profile. The profile truncates at a line boundary so query-specific memory results can claim the remaining budget. Set to `1` to disable the share cap. |
 | `maxMemoryTokens` | `2000` | Token cap enforced during recall assembly and used to derive `recallBudgetChars` when that setting is absent. **Prefer setting `recallBudgetChars` directly** when you need a custom character cap. |
-| `recallMaxConcurrentPerPrincipal` | `4` | Maximum concurrent recalls executed per principal (issue #1906); recalls beyond the cap queue FIFO. `0` = unlimited; set `1` to restore exact serialization. |
+| `recallMaxConcurrentPerPrincipal` | `24` | Maximum concurrent recalls executed per principal (issue #1906); recalls beyond the cap queue FIFO. `0` = unlimited; set `1` to restore exact serialization. |
 | `recallSingleFlightEnabled` | `true` | Coalesce identical concurrent recalls for the same principal into a single in-flight execution (issue #1906); each caller still receives its own cloned response. Set `false` to restore per-request execution. |
 | `recallCoreDeadlineMs` | `75000` | **Per-section deadline for optional core recall providers.** `entity-retrieval` and `verbatim-artifacts` scan the memory tree, which can take minutes on a large or network/bind-mounted store; when one exceeds this budget the section is dropped, logged as `timeout(<ms>)` in the recall section metrics, and signalled to stop, while the rest of the recall still returns (issue #2291). Lower it (for example `5000`) when recall is consumed by a **synchronous** prompt-injection hook that cannot wait. `0` disables the bound. **The effective value is capped at 80% of the request budget still remaining when the section starts** — see the note below. |
 | `recallEnrichmentDeadlineMs` | `60000` | Shared budget for the deferred enrichment sections assembled after the core phase, including QMD daemon search. Matches `qmdDaemonTimeoutMs`. `0` disables the bound. |
+| `recallQmdFetchDeadlineMs` | `2000` | Per-fetch ceiling for QMD daemon `search` / `hybridSearch` during recall enrichment (issue #3836). Aborts the MCP/subprocess fetch and fails open when exceeded; clamped between 500–10000 when set. `0` disables the cap. |
 | `recallOuterTimeoutMs` | `75000` | Outer ceiling for a whole recall request; on breach the recall is aborted and fails rather than degrading. `0` disables the bound. |
 | `qmdEnabled` | `true` | Use QMD for hybrid search |
 | `qmdCollection` | `openclaw-engram` | QMD collection name |
@@ -389,7 +393,7 @@ QMD, hot facts, or default recall. See [External wiki search](external-wikis.md)
 | `qmdColdCollection` | `openclaw-engram-cold` | QMD collection name used for cold-tier recall |
 | `qmdColdMaxResults` | `8` | Final result cap for cold-tier recall before merging into the normal ranking pipeline |
 | `qmdPath` | `(auto)` | Absolute path to `qmd` binary (bypasses PATH) |
-| `qmdSupportedVersion` | `2.8.3` | Version string `qmd --version` prints for the pinned build. Auto-upgrade stays off and never installs 2.8.3 or later from npm, because stock npm lacks the pinned patches; it logs and skips. See [QMD 2.8.3](qmd-2.8.3.md). |
+| `qmdSupportedVersion` | `2.9.0` | Version string `qmd --version` prints for the pinned build. For 2.8.3+ the auto-upgrade path runs the autopatcher (pinned tag + patches, marker-verified) instead of stock npm. See [QMD 2.9.0](qmd-2.9.0.md). |
 | `qmdAutoUpgradeEnabled` | `false` | Opt-in auto-upgrade for PATH/fallback QMD installs; explicit `qmdPath` is never overwritten |
 | `qmdAutoUpgradeCheckIntervalMs` | `86400000` | Minimum interval between auto-upgrade attempts |
 | `qmdChunkStrategy` | `auto` | QMD chunk strategy to forward when the installed QMD supports it (`auto` or `regex`) |
@@ -410,6 +414,7 @@ QMD, hot facts, or default recall. See [External wiki search](external-wikis.md)
 | `qmdExplainEnabled` | `false` | Capture QMD explain traces in `state/last_qmd_recall.json` and `memory_qmd_debug` |
 | `embeddingFallbackEnabled` | `true` | Use embedding search when QMD is unavailable |
 | `embeddingFallbackProvider` | `auto` | `auto`, `openai`, or `local` — selects embedding API for fallback |
+| `embeddingAnnIndexEnabled` | `false` | In-memory HNSW index for the embedding-fallback vector scan; candidates are rescored exactly so ordering is unchanged (issue #3867) |
 | `recordEmptyRecallImpressions` | `false` | If `true`, write recall impression rows with empty `memoryIds` when no memory context is injected |
 | `knowledgeIndexEnabled` | `true` | Inject entity/topic index into recall context |
 | `knowledgeIndexMaxEntities` | `40` | Max entities included in the knowledge index |
@@ -433,7 +438,7 @@ QMD, hot facts, or default recall. See [External wiki search](external-wikis.md)
 | `recallDirectAnswerImportanceFloor` | `0.7` | Minimum calibrated importance score required for direct-answer eligibility. Set to `0` to disable the gate. `verificationState: "user_confirmed"` bypasses this check. |
 | `recallDirectAnswerAmbiguityMargin` | `0.15` | If the second-best candidate scores within this ratio of the top, direct-answer defers to the hybrid tier. |
 | `recallDirectAnswerEligibleTaxonomyBuckets` | `["decisions","principles","conventions","runbooks","entities"]` | Taxonomy category IDs eligible for direct-answer routing. Set to `[]` to disable the gate without unsetting `enabled`. |
-| `recallStateViews` | `false` | Opt in to state-aware recall views (issue #1952). On change-intent queries ("when did", "used to", "switched", "changed" and conjugations), recall admits a superseded memory when its successor is also in the candidate set, labels rows `current`/`historical`/`transition`, and renders historical rows with a `[superseded <date> by <id>]` prefix. A superseded row never renders without its successor. Exact `false`/`0`/`"false"` disable; non-change queries and the disabled flag keep output byte-identical. The MCP `recall` tool also accepts a per-call `stateView` boolean that ORs with this flag. #2859 pair semantics: pairs reconcile before the user cap/MMR (orphan removal never underfills; a predecessor admitted with its successor counts as ONE evidence packet toward the cap), reverse chains derive from the successor `supersedes` back-pointer, chain identities are namespace-qualified (identical ids across namespaces never cross-anchor), and asOf labels use the temporal validity boundary (`invalidAt`, `supersededAt` only as legacy fallback), not the write-time stamp. |
+| `recallStateViews` | `true` | State-aware recall views (issue #1952; enabled by default). On change-intent queries ("when did", "used to", "switched", "changed" and conjugations), recall admits a superseded memory when its successor is also in the candidate set, labels rows `current`/`historical`/`transition`, and renders historical rows with a `[superseded <date> by <id>]` prefix. A superseded row never renders without its successor. Set `false` to disable in OpenClaw config (the core parser also accepts `0` and `"false"`); non-change queries and the disabled flag keep output byte-identical. The MCP `recall` tool also accepts a per-call `stateView` boolean that ORs with this flag. #2859 pair semantics: pairs reconcile before the user cap/MMR (orphan removal never underfills; a predecessor admitted with its successor counts as ONE evidence packet toward the cap), reverse chains derive from the successor `supersedes` back-pointer, chain identities are namespace-qualified (identical ids across namespaces never cross-anchor), and asOf labels use the temporal validity boundary (`invalidAt`, `supersededAt` only as legacy fallback), not the write-time stamp. |
 | `recallStandingBlock` | `false` | Opt in to the prefix-cache-stable standing memory block (issue #2971/#3089): a byte-stable index over pinned/high-value memories injected before per-turn recall so the LLM prefix cache can stay warm. The builder refuses clock/date/counter content at build time. Exact `false`/`0`/`"false"` disable. Default false keeps recall output byte-identical. Namespaced, historical (`asOf`), and zero-budget recalls omit the block. |
 | `standingBlockFreshDays` | `14` | Days a memory stays in the standing block's full-text fresh band (counted from its last content change) before it compresses to a short recognition hook. |
 | `standingBlockMaxChars` | `2048` | Hard character budget for the standing memory block. Pinned lines that cannot fit refuse the build rather than truncate. |
@@ -662,6 +667,7 @@ Direct `includeFiles` sync plus the OpenClaw workspace adapter both persist incr
 | Setting | Default | Description |
 |---------|---------|-------------|
 | `recallPlannerEnabled` | `true` | Lightweight retrieve-vs-think gating |
+| `recallExplicitMinimumEnabled` | `false` | Run minimal retrieval when an explicit automatic access recall with a nonempty query would otherwise skip. The layer cannot distinguish a hook-pinned implicit `auto` recall from an explicit automatic one (issue #3822), so a service-level `auto` counts as explicit here; a requested `no_recall` keeps its usual skip behavior. |
 | `recallPlannerLlmEnabled` | `false` | Opt in to **LLM-based** recall planning (issue #1367). When off, recall mode is decided by the regex heuristic. When on, `recallPlannerModel` classifies recall intent via the gateway/fallback LLM chain (provider-agnostic) and falls back to the heuristic on timeout/error. Requires `recallPlannerEnabled`. See [Heuristic vs LLM planning](architecture/retrieval-pipeline.md#heuristic-vs-llm-planning-issue-1367-option-c). |
 | `recallPlannerMaxQmdResultsMinimal` | `4` | QMD cap in `minimal` recall mode |
 | `memoryBoxesEnabled` | `false` | Enable Memory Box topic-windowed grouping |
@@ -1122,12 +1128,15 @@ See [advanced-retrieval.md](advanced-retrieval.md) for guidance.
 | `queryExpansionMaxQueries` | `4` | Max expanded queries including original |
 | `queryExpansionMinTokenLen` | `3` | Minimum token length for expansion |
 | `rerankEnabled` | `false` | LLM reranking pass over QMD/embedding results |
-| `rerankProvider` | `local` | `local` only in v2.2 |
+| `rerankProvider` | `local` | `local` uses the local LLM; `cloud` calls the `/v1/rerank` endpoint at `rerankCloudUrl` (issue #3867) |
+| `rerankCloudUrl` | `(none)` | URL of a TEI/Jina/Cohere-compatible `/v1/rerank` cross-encoder endpoint; unset means `cloud` rerank is a fail-open no-op |
+| `rerankCloudModel` | `(none)` | Optional model name sent as `model` in the rerank request body |
+| `rerankCloudApiKeyEnv` | `(none)` | Env var NAME holding the bearer token for the cloud rerank endpoint (never the token itself) |
 | `rerankMaxCandidates` | `20` | Max candidates sent to reranker |
-| `rerankTimeoutMs` | `8000` | Rerank timeout (ms) |
+| `rerankTimeoutMs` | `8000` | Rerank timeout (ms); cloud requests are capped at `min(rerankTimeoutMs, 2500)` |
 | `rerankCacheEnabled` | `true` | Cache reranks in-memory |
 | `rerankCacheTtlMs` | `3600000` | Rerank cache TTL (ms) |
-| `feedbackEnabled` | `false` | Enable `memory_feedback` tool and ranking bias |
+| `feedbackEnabled` | `true` | Enable `memory_feedback` tool and ranking bias |
 | `negativeExamplesEnabled` | `false` | Track and penalize not-useful recalls |
 | `recencyWeight` | `0.2` | Recency weight in retrieval ranking (0–1) |
 | `boostAccessCount` | `true` | Boost frequently accessed memories in ranking |
@@ -1209,10 +1218,10 @@ FAISS notes:
 | `verifiedRecallEnabled` | `false` | Inject prompt-relevant memory boxes only when their cited source memories verify as non-archived episodes |
 | `semanticRulePromotionEnabled` | `false` | Enable deterministic promotion of explicit `IF ... THEN ...` rules from verified episodic memories via `openclaw engram semantic-rule-promote` |
 | `semanticRuleVerificationEnabled` | `false` | Verify promoted semantic rules against their cited source episodes at recall time and inject a dedicated `Verified Rules` section via `openclaw engram semantic-rule-verify` |
-| `creationMemoryEnabled` | `false` | Enable the creation-memory foundation, including the typed work-product ledger and its operator-facing write/status commands |
+| `creationMemoryEnabled` | `true` | Enable the creation-memory foundation, including the typed work-product ledger and its operator-facing write/status commands |
 | `memoryUtilityLearningEnabled` | `false` | Enable typed utility-learning telemetry storage, the offline learner commands `openclaw engram utility-status`, `openclaw engram utility-record`, `openclaw engram utility-learning-status`, and `openclaw engram utility-learn`, plus runtime loading of the persisted learner snapshot |
 | `promotionByOutcomeEnabled` | `false` | Apply bounded learned utility weights to ranking heuristics and tier-migration thresholds when a learner snapshot is available |
-| `commitmentLedgerEnabled` | `false` | Enable the explicit commitment ledger for promises, follow-ups, deadlines, and unfinished obligations |
+| `commitmentLedgerEnabled` | `true` | Enable the explicit commitment ledger for promises, follow-ups, deadlines, and unfinished obligations |
 | `commitmentLifecycleEnabled` | `false` | Enable commitment lifecycle transitions, stale tracking, and resolved-entry cleanup for the commitment ledger |
 | `commitmentStaleDays` | `14` | Days before an open commitment without a due date is considered stale in lifecycle status |
 | `commitmentLedgerDir` | `{memoryDir}/state/commitment-ledger` | Root directory for commitment ledger entries |
@@ -1283,6 +1292,11 @@ Set `memoryInjectionDefenseMode` to apply the measured H5 treatment directly in 
 Packaged modes fence every attacker-controlled boundary (`user`, `tool_output`, `connector:*`, `import:*`, and `unknown`) unless `untrustedOrigins` is explicitly set. No bench package is loaded at runtime.
 
 Run `remnic security audit-memory` to inspect stored memories for origin gaps, authority-sensitive content, and injection-screen findings. The command is read-only unless its command help states otherwise.
+
+Two companion commands operate on the same origin metadata:
+
+- `remnic security quarantine-untrusted` sweeps stored memories whose `origin` class is untrusted — by default `tool_output`, `connector:*`, and `import:*` (explicit `unknown` origins are not selected). `--include-unknown` widens the sweep to every row that parses as `unknown`: explicit `unknown` values, missing origins, and malformed origins that normalize to `unknown`. Dry-run by default; pass `--write` to apply and `--json` for machine-readable output.
+- `remnic security heal-untrusted-quarantine` restores memories the sweep quarantined — only rows carrying the sweep's quarantine marker are eligible, and a manual disposition (the admin console's review disposition or `remnic review-disposition`) clears that marker whenever it writes a status, so memories quarantined by another path are never silently restored. When origin authority is enabled, a tagged row whose origin the active recall `untrustedOrigins` list does not fence stays quarantined and is reported as skipped — heal never restores a row that would re-enter recall unfenced. Dry-run by default; pass `--write` to apply and `--ids <csv>` to heal a subset.
 
 ## v3.0 Namespaces
 
@@ -1697,6 +1711,7 @@ retain the guarantee.
 | Setting | Default | Description |
 |---------|---------|-------------|
 | `emitLegacyTools` | conditional (see below) | Advertise legacy `engram_*`/`engram.*` MCP tool aliases alongside canonical `remnic_*` names. On a fresh install the schema default is `false`, so only `remnic_*` is advertised; the value is sticky-`true` when legacy connector entries already exist on disk (so upgrades keep working). Set explicitly to override, or use `REMNIC_EMIT_LEGACY_TOOLS`. Tools stay callable under both names regardless. (issue #1427) |
+| `mcpToolProfile` | `"full"` | MCP `tools/list` surface profile (Workbook #204). `"full"` advertises every registered tool; `"core"` advertises only the core verbs (`recall`, `memory_store`, `memory_search`, `observe`, `entity_get`, `memory_timeline`, `memory_feedback`, `work_board`, `briefing`, `status`) plus `tools_discover`, which returns the hidden admin/rare tools with their input schemas for progressive discovery. Profile-hidden tools stay callable by name. Also settable via `--profile` on `engram access mcp-serve`. |
 | `citationsEnabled` | `false` | Emit oai-mem-citation blocks in recall responses |
 | `citationsAutoDetect` | `true` | Auto-detect Codex citation context |
 
@@ -1827,8 +1842,10 @@ Surfaces: `remnic drift scan [--apply]`, MCP `remnic.preference_drift_scan` (ali
 | `driftDetection.recallDamping` | `false` | When `true`, recall multiplies the rank score of `driftState: stale` preferences by `stalePenalty` in the same boost stage as the Memory Worth multiplier, on every recall branch. With it off, recall ordering is byte-identical to pre-#2371. |
 | `driftDetection.stalePenalty` | `0.8` | Multiplier in `(0, 1]`. **`1` disables the effect** without flipping `recallDamping`. `0` is rejected — it would erase a memory from recall rather than damp it. |
 | `driftDetection.annotateAfterDays` | `0` | Append a compact age note (for example `(stated 2026-01; not corroborated since)`) to an injected preference whose last corroboration is older than this many days. **`0` disables annotation.** The note is formatting-stage only and never mutates the stored memory. |
+| `driftDetection.cusumSlack` | `0.05` | Alarm-guarded frozen-baseline CUSUM slack `k` (Workbook #218): per-run drifted fraction absorbed before the statistic accumulates. Each run reports `cusum` over the share of classified candidates that drifted; the series persists in `state/preference-drift.json` across apply runs. |
+| `driftDetection.cusumThreshold` | `0.3` | CUSUM alarm threshold `h` (Workbook #218): the run's `cusum.alarm` is true once accumulated excess drifted fraction above `eBar + cusumSlack` exceeds this. The baseline `eBar` freezes while the statistic is elevated so a sustained regime cannot retrain its own baseline. |
 
-Invalid values are rejected, never silently defaulted: a non-object `driftDetection`, an unrecognized boolean-like string, a non-integer day count, or a `stalePenalty` outside `(0, 1]` all throw at `parseConfig`.
+Invalid values are rejected, never silently defaulted: a non-object `driftDetection`, an unrecognized boolean-like string, a non-integer day count, a `stalePenalty` outside `(0, 1]`, or a negative `cusumSlack`/`cusumThreshold` all throw at `parseConfig`.
 
 Frontmatter written by this job: `driftState` (`stale` | `drifted`) and `lastCorroborated` (ISO 8601). Both are derived provenance stamped after the fact, so — like `mw_success` / `mw_fail` — they are not part of the sealed write envelope.
 
@@ -1842,6 +1859,8 @@ Surfaces: MCP `engram.deep_recall` (canonical `remnic.deep_recall`), `POST /engr
 | Setting | Default | Description |
 |---------|---------|-------------|
 | `deepRecall.enabled` | `false` | Master gate for the whole surface. |
+| `deepRecall.scoringMode` | `"baseline"` | Final ranking. `baseline` keeps seed scores; `ttc` applies training-free multi-hop TTC fusion (#14223). Any other value is rejected. |
+| `deepRecall.ttcTau` | `0.05` | RDR sparse-softmax temperature used when `scoringMode` is `ttc`. Must be a finite number `> 0`. |
 | `deepRecall.maxSteps` | `4` | Policy iterations. **`0` disables the loop** — the invocation returns seed results only, with no LLM calls. |
 | `deepRecall.maxExpandPerStep` | `3` | Per-step cap on frontier nodes pulled into the working set. **`0` honors EXPAND but selects nothing.** |
 | `deepRecall.maxResults` | `12` | Final working-set cap returned to the caller. **`0` returns an empty entry list.** |
@@ -1849,6 +1868,19 @@ Surfaces: MCP `engram.deep_recall` (canonical `remnic.deep_recall`), `POST /engr
 | `deepRecall.totalTimeoutMs` | `45000` | Whole-invocation wall-clock timeout in ms. **`0` = no overall timeout.** |
 
 The `--max-steps` CLI flag and `maxSteps` request field are ceilings under the configured `maxSteps`; a value above the configuration is rejected, never silently clamped. Invalid values (non-object block, unrecognized boolean-like strings, non-integer or negative counts) throw at `parseConfig`. Timeout or budget exhaustion mid-loop returns the partial working set with `ok: true` and a `BUDGET_EXHAUSTED` trace tail; only a seed-search backend failure returns `ok: false` with `error: "backend_unavailable"` (§22: empty and failed are different outcomes).
+
+## Open-question lifecycle
+
+Extraction writes open questions and nothing retired them, so a long-lived store collects tens of thousands that no surface can usefully show. With `questionLifecycle.enabled`, each extraction pass keeps the active set small without deleting anything: a question that a newly persisted fact answers (the fact must contain at least 80% of the question's distinctive words, and the question needs at least four) is marked resolved; a question past `maxAgeDays`, beyond `maxOpen`, or a near-duplicate of a better one moves to `questions/archive/`. Recall and `memory_questions` then surface only the top `surfaceLimit` distinct open questions, and `memory_questions` reports `totalOpen`. One pass retires at most 500 questions, so a large backlog drains over several passes.
+
+`remnic questions-sweep [--namespace <ns>] [--max-open N] [--max-age-days N] [--dry-run]` applies the same rules by hand, whether or not the lifecycle is enabled, so an existing backlog can be moved to cold history first. Archived files keep their content, with `archivedAt` and `archiveReason` added.
+
+| Setting | Default | Description |
+|---------|---------|-------------|
+| `questionLifecycle.enabled` | `true` | Master gate for the automatic sweep and the capped surfacing. Set `false` to opt out. |
+| `questionLifecycle.maxOpen` | `50` | Most open questions kept. **`0` = no cap.** |
+| `questionLifecycle.maxAgeDays` | `30` | Open questions older than this move to cold history. **`0` = never expire.** |
+| `questionLifecycle.surfaceLimit` | `5` | Most distinct open questions surfaced in recall and the tool. **`0` surfaces none.** |
 
 ## Recall navigation (issue #1956)
 
@@ -1977,6 +2009,7 @@ in recall responses. See [Threat model](security/memory-extraction-threat-model.
 | `recallAuditAnomalyNamespaceWalkLimit` | `3` | Max distinct namespaces before namespace-walk flag |
 | `recallAuditAnomalyHighCardinalityLimit` | `50` | Max candidate memory IDs in a single recall response before high-cardinality flag |
 | `recallAuditAnomalyRapidFireLimit` | `30` | Max queries in window before rapid-fire flag |
+| `recallAuditLogEnabled` | `false` | Append each recall's audit entry to `<memoryDir>/transcripts/<date>/<sessionKey>.jsonl`; independent of anomaly detection |
 | `memoryExtensionsRoot` | `""` | Override memory extensions root directory |
 | `offlineSyncExcludes` | `[]` | Extra offline-sync push-side exclude globs, additive to the built-in node-local state excludes (issue #1786). Finder `._*` and `.DS_Store` are already excluded on both sides in every namespace and are not configured here. |
 | `converge.conflictPolicy` | `newest-wins` | Default conflict policy for `remnic converge`; `--conflict-policy` overrides it per command |
@@ -2028,6 +2061,7 @@ value matches the shipped default.
 | `qmdTierAutoBackfillEnabled` | `false` | `false` |
 | `embeddingFallbackEnabled` | `true` | `true` |
 | `embeddingFallbackProvider` | `auto` | `auto` |
+| `embeddingAnnIndexEnabled` | `false` | `false` |
 | `qmdPath` | (unset) | (unset) |
 | `memoryDir` | `~/.openclaw/workspace/memory/local` | `~/.openclaw/workspace/memory/local` |
 | `debug` | `false` | `false` |
@@ -2212,11 +2246,14 @@ value matches the shipped default.
 | `queryExpansionMinTokenLen` | `3` | `3` |
 | `rerankEnabled` | `false` | `true` |
 | `rerankProvider` | `local` | `local` |
+| `rerankCloudUrl` | `(none)` | `(none)` |
+| `rerankCloudModel` | `(none)` | `(none)` |
+| `rerankCloudApiKeyEnv` | `(none)` | `(none)` |
 | `rerankMaxCandidates` | `20` | `20` |
 | `rerankTimeoutMs` | `8000` | `8000` |
 | `rerankCacheEnabled` | `true` | `true` |
 | `rerankCacheTtlMs` | `3600000` | `3600000` |
-| `feedbackEnabled` | `false` | `false` until operators are actively curating recall quality |
+| `feedbackEnabled` | `true` | `true` |
 | `negativeExamplesEnabled` | `false` | `false` until operators are actively curating negative examples |
 | `negativeExamplesPenaltyPerHit` | `0.05` | `0.05` |
 | `negativeExamplesPenaltyCap` | `0.25` | `0.25` |
@@ -2380,10 +2417,10 @@ value matches the shipped default.
 | `verifiedRecallEnabled` | `false` | `false` |
 | `semanticRulePromotionEnabled` | `false` | `false` |
 | `semanticRuleVerificationEnabled` | `false` | `false` |
-| `creationMemoryEnabled` | `false` | `false` |
+| `creationMemoryEnabled` | `true` | `true` |
 | `memoryUtilityLearningEnabled` | `false` | `false` |
 | `promotionByOutcomeEnabled` | `false` | `false` |
-| `commitmentLedgerEnabled` | `false` | `false` |
+| `commitmentLedgerEnabled` | `true` | `true` |
 | `commitmentLifecycleEnabled` | `false` | `false` |
 | `commitmentStaleDays` | `14` | `14` |
 | `commitmentLedgerDir` | `~/.openclaw/workspace/memory/local/state/commitment-ledger` | `~/.openclaw/workspace/memory/local/state/commitment-ledger` |
@@ -2569,6 +2606,7 @@ value matches the shipped default.
 | `versioningMaxPerPage` | `50` | `50` |
 | `versioningSidecarDir` | `".versions"` | `".versions"` |
 | `emitLegacyTools` | `false` (fresh install; sticky-`true` when legacy entries exist) | `false` for `remnic_*`-only clients; leave sticky-`true` on upgraded installs |
+| `mcpToolProfile` | `"full"` | `"full"` for the complete surface; `"core"` for the ~10-verb minimal surface + `tools_discover` |
 | `citationsEnabled` | `false` | `false` |
 | `citationsAutoDetect` | `true` | `true` |
 | `taxonomyEnabled` | `false` | `false` |

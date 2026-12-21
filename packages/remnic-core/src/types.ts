@@ -8,6 +8,7 @@ import type { WearablesConfig } from "./wearables/types.js";
 import type { ExtractionSpanConfig, ExtractedFactSpanRef, ExtractionDemandConfig } from "./extraction-span-config.js";
 import type { ExtractionLivenessConfig } from "./extraction-liveness.js";
 import type { ExtractionFailureClass } from "./types-extraction-failure.js";
+import type { SessionObserverBandConfig } from "./session-observer-bands.js";
 import type { ReplicaPeersConfig } from "./replica-peers-config.js";
 import type { ExternalWikiRoot } from "./external-wiki-config.js";
 import type { StateViewResult } from "./recall-state-view.js";
@@ -22,8 +23,9 @@ import type {
   MemoryDriftProvenance,
   RecallDriftAnnotation,
 } from "./preferences/drift-types.js";
-import type { DeepRecallSettings } from "./deep-recall-config.js";
-import type { RecallNavigationSettings } from "./recall-navigation-config.js";
+import type { DeepRecallSettings } from "./deep-recall-config.js"; import type { QuestionLifecycleSettings } from "./questions-lifecycle-config.js";
+import type { RecallNavigationSettings } from "./recall-navigation-config.js"; import type { RetrievalPlaneConfig } from "./retrieval-plane-config.js"; export type { RetrievalPlaneConfig };
+import type { BufferSessionStoreSettings } from "./config-buffer-store.js";
 import type { RecognitionTierSettings } from "./recall-recognition-tier.js";
 import type { SeedGraduationSettings } from "./lifecycle/seed-graduation-config-types.js";
 import type { ProceduralMaintenanceConfig } from "./procedural/maintenance-config.js";
@@ -200,11 +202,7 @@ export interface RecallPipelineConfig {
   pipeline: RecallSectionConfig[];
 }
 
-export interface SessionObserverBandConfig {
-  maxBytes: number;
-  triggerDeltaBytes: number;
-  triggerDeltaTokens: number;
-}
+export type { SessionObserverBandConfig } from "./session-observer-bands.js";
 
 export interface FileHygieneConfig {
   enabled: boolean;
@@ -713,7 +711,7 @@ export interface PluginConfig
     RecallNavigationSettings,
     RecognitionTierSettings,
     SeedGraduationSettings,
-    LocalLlmConfig, OutcomeBoostConfig, ExtractionDemandConfig, QmdDaemonConfig {
+    LocalLlmConfig, OutcomeBoostConfig, ExtractionDemandConfig, QmdDaemonConfig, QuestionLifecycleSettings, RetrievalPlaneConfig, BufferSessionStoreSettings {
   openaiApiKey: string | undefined;
   openaiBaseUrl: string | undefined;
   backgroundGeneration?: BackgroundGenerationConfig;
@@ -864,7 +862,7 @@ export interface PluginConfig
   /** Minimum token length to consider for query expansion. */
   queryExpansionMinTokenLen: number;
   rerankEnabled: boolean;
-  /** Rerank provider. "local" uses Local LLM only; "cloud" uses gateway fallback chain. */
+  /** Rerank provider. "local" uses Local LLM only; "cloud" calls a `/v1/rerank`-compatible cross-encoder endpoint. */
   rerankProvider: "local" | "cloud";
   rerankMaxCandidates: number;
   rerankTimeoutMs: number;
@@ -1151,6 +1149,8 @@ export interface PluginConfig
    * Ships disabled.
    */
   recallAuditAnomalyDetectionEnabled: boolean;
+  /** Recall-audit JSONL log under `<memoryDir>/transcripts/` (issue #3548, default-off). */
+  recallAuditLogEnabled: boolean;
   /** Rolling window over which audit entries are analyzed. */
   recallAuditAnomalyWindowMs: number;
   /** Threshold for the `repeat-query` flag. */
@@ -1648,6 +1648,7 @@ export interface PluginConfig
   inlineSourceAttributionFormatHistory: string[];
   consolidationRequireNonZeroExtraction: boolean;
   consolidationMinIntervalMs: number;
+  consolidationEnabled: boolean;
   // QMD maintenance (debounced singleflight)
   qmdMaintenanceEnabled: boolean;
   qmdMaintenanceDebounceMs: number;
@@ -1947,6 +1948,7 @@ export interface PluginConfig
   recallOuterTimeoutMs: number;
   recallCoreDeadlineMs: number; // Zero disables section deadlines; otherwise artifacts get at most 5s.
   recallEnrichmentDeadlineMs: number;
+  recallQmdFetchDeadlineMs: number;
   recallPipeline: RecallSectionConfig[];
   /** Apply Maximal Marginal Relevance to the final recall selection per-section. */
   recallMmrEnabled: boolean;
@@ -2030,8 +2032,8 @@ export interface PluginConfig
   behaviorLoopMinSignalCount: number;
   behaviorLoopMaxDeltaPerCycle: number;
   behaviorLoopProtectedParams: string[];
-  // v8.0 Phase 1: recall planner + intent routing + verbatim artifacts
   recallPlannerEnabled: boolean;
+  recallExplicitMinimumEnabled: boolean;
   /**
    * Opt-in gate for LLM-based recall planning (issue #1367 / Option C). When
    * false (the default) recall mode is decided by the regex heuristic
@@ -2091,11 +2093,10 @@ export interface PluginConfig
   tagRecallMaxMatches: number;
   // v8.2 multi-graph memory (PR 18)
   multiGraphMemoryEnabled: boolean;
-  // Incremental GraphIndex edge cache (issue #1904). When true (default), a
-  // single-writer edge append is pushed into the warm edge cache in place
-  // (revalidated by file size for cross-process coherence) instead of nulling
-  // the 6 MB / 30k-edge cache and re-reading + re-parsing it (2-4 s). Set false
-  // to restore the pre-#1904 behavior of nulling the edge cache on every write.
+  // Incremental GraphIndex edge cache (issue #1904, default true): a
+  // single-writer edge append updates the warm edge cache in place
+  // (file-size revalidation) instead of nulling and re-parsing it. Set false
+  // to restore the pre-#1904 behavior of nulling the cache on every write.
   graphEdgeCacheIncrementalEnabled: boolean;
   // v8.2 PR 19A: graph recall planner gating
   graphRecallEnabled: boolean;
@@ -2333,12 +2334,13 @@ export interface PluginConfig
    * `REMNIC_EMIT_LEGACY_TOOLS` (falls back to `ENGRAM_EMIT_LEGACY_TOOLS`).
    */
   emitLegacyTools: boolean;
+  /** MCP `tools/list` surface profile: `"full"` (default) or `"core"` minimal verbs + `tools_discover` (Workbook #204). */
+  mcpToolProfile: "full" | "core";
   // Codex citation parity (issue #379)
   /** Enable oai-mem-citation blocks in recall responses. Default false. */
   citationsEnabled: boolean;
   /** Auto-enable citations when the Codex adapter is detected. Default true. */
   citationsAutoDetect: boolean;
-
   // External enrichment pipeline (issue #365)
   /** Enable the external enrichment pipeline. Default false. */
   enrichmentEnabled: boolean;
@@ -2355,7 +2357,6 @@ export interface PluginConfig
    * memoryDir: go up to the Remnic home dir and append memory_extensions.
    */
   memoryExtensionsRoot: string;
-
   // Offline sync excludes (#1786)
   /**
    * Operator-supplied glob patterns (relative to the memory dir, `*` and
@@ -2835,7 +2836,7 @@ export interface MemoryFrontmatter extends SourceConnectorProvenance, OriginMeta
   type?: string;
   /** Dominant-script hint (ISO 15924, e.g. `latn`/`jpan`) for cross-lingual recall (#2197). Absent on legacy files. */
   language?: string;
-  created: string;
+  created: string; /** Stored `created` absent → synthesized at parse time; as_of_ts rewind checks must fail closed on it. */ createdSynthesized?: boolean;
   updated: string;
   source: string;
   confidence: number;
@@ -2932,12 +2933,10 @@ export interface MemoryFrontmatter extends SourceConnectorProvenance, OriginMeta
   /** Last time this memory was accessed (ISO 8601) */
   lastAccessed?: string;
   // Memory Worth counters (issue #560)
-  // Per-fact outcome counters used to derive a dynamic utility score —
-  // `p(success | retrieved)` — as a complement to the static `importance`
-  // field. Absent on legacy memories written before #560; readers must treat
-  // `undefined` as zero observations (uniform Beta(1,1) prior).
-  // Both values must be non-negative integers on write. PR 1 wires only the
-  // schema + storage round-trip — no increments, scoring, or filtering yet.
+  // Per-fact outcome counters deriving a dynamic utility score
+  // `p(success | retrieved)`, complementing static `importance`. Absent on
+  // legacy memories: treat `undefined` as zero observations (uniform prior).
+  // Both values must be non-negative integers on write (PR 1: schema only).
   /** Number of sessions where this memory was retrieved and the outcome was judged a success. */
   mw_success?: number;
   /** Number of sessions where this memory was retrieved and the outcome was judged a failure. */
