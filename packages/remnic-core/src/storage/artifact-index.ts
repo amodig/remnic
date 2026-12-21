@@ -85,11 +85,16 @@ export class ArtifactIndex {
         break;
       }
       return entries;
-    }, query, limit, options);
+    }, query, Infinity, options);
 
     // Persisted tokens only nominate files. Never trust cached text or source IDs.
-    const matches = await selectArtifactMatches(async () => {
-      const hits = await mapInBatches(candidates, async entry => {
+    const matches: MemoryFile[] = [];
+    const cap = Math.trunc(limit);
+    let offset = 0;
+    while (offset < candidates.length && matches.length < cap) {
+      const batch = candidates.slice(offset, offset + cap - matches.length);
+      offset += batch.length;
+      const hits = await mapInBatches(batch, async entry => {
         check();
         const file = await resolveSafeStoragePath(store.baseDir, path.resolve(entry.path)).catch(() => undefined);
         if (!file || await stamp(file) !== entry.stamp) return null;
@@ -97,8 +102,10 @@ export class ArtifactIndex {
         return store.readMemoryByPath(file);
       });
       check();
-      return hits.filter(hit => hit !== null);
-    }, query, candidates.length, options);
+      const live = hits.filter(hit => hit !== null);
+      const verified = await selectArtifactMatches(async () => live, query, live.length, options);
+      for (const hit of verified) matches.push(hit);
+    }
     check();
     return matches;
   }

@@ -984,6 +984,7 @@ const ENCRYPTABLE_MARKDOWN_STORAGE_ROOTS = new Set<string>([
 ]);
 
 const ENCRYPTABLE_STATE_SIDECARS = new Set([
+  ".remnic/artifact-tokens-v1.json",
   "state/behavior-signals.jsonl",
   "state/buffer-surprise-ledger.jsonl",
   "state/buffer.json",
