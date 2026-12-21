@@ -204,7 +204,7 @@ test("artifact refresh reuses stable rows when a peer writes during a scan", asy
   const seed = await store.writeArtifact("baseline deployment");
   const read = store.readMemoryByPath.bind(store);
   let seedReads = 0;
-  t.mock.method(store, "readMemoryByPath", async file => {
+  t.mock.method(store, "readMemoryByPath", async (file: string) => {
     if (file.endsWith(`${seed}.md`) && ++seedReads === 1) await store.writeArtifact("concurrent update");
     return read(file);
   });
