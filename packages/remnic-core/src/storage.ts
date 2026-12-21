@@ -5151,6 +5151,10 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     return this.entityStore.listEntityNames();
   }
 
+  readMentionContributors(ids: ReadonlySet<string>, abortSignal?: AbortSignal): Promise<EntityFile[]> {
+    return this.entityStore.readAllEntityFiles({ abortSignal }, ids);
+  }
+
   async readMentionEntity(file: string): Promise<EntityFile> {
     return parseEntityFile(await this.readStorageSecureFile(file), this.entitySchemas);
   }

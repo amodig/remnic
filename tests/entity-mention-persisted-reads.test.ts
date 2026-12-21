@@ -623,3 +623,79 @@ test("a partial scan cannot certify an unread memory as unchanged on replay", as
   resetEntityMentionIndexMemoryForTest();
   assert.match(await recall(config, storage, QUERY) ?? "", /nightly/);
 });
+
+test("colliding entity files keep targeted replay and agree with a full scan after winner changes", async (t) => {
+  const { memoryDir, workspaceDir, config, storage } = await buildHarness("remnic-delta-collision");
+  t.after(() => removeHarness(memoryDir, workspaceDir));
+  await seed(storage);
+  const cedar = "project-cedar-lattice";
+  const fern = await storage.writeEntity("Fern Relay", "project", ["Fern Relay runs the west beacon."]);
+  const tide = await storage.writeEntity("Tide Tables", "project", ["Tide Tables track ebb tides."]);
+  const unrelated = await storage.writeMemory("fact", "Unrelated tidal marker.", { entityRef: tide });
+  const original = path.join(memoryDir, "entities", `${cedar}.md`);
+  const duplicate = path.join(memoryDir, "entities", "project-legacy-beacon.md");
+  const content = await readFile(original, "utf8");
+  await writeFile(duplicate, content.replaceAll("harbor lights", "signal flags"));
+  const file = path.join(memoryDir, "state", "entity-mention-index.json");
+  const restart = async (q = QUERY) => {
+    resetEntityMentionIndexMemoryForTest();
+    return (await recall(config, storage, q)) ?? "";
+  };
+  const initial = await restart();
+  assert.match(initial, /nightly/);
+  const subset = t.mock.method(storage, "readMentionContributors");
+  const bulk = t.mock.method(storage, "readAllMemories");
+  const pages = t.mock.method(storage, "readAllEntityFiles");
+  const reads = t.mock.method(storage, "readMemoryByPath");
+  const linked = await storage.writeMemory("fact", "The bronze bell sounds.", { entityRef: cedar });
+  await storage.addEntityRelationship(fern, { target: "North Pier", label: "supports" });
+  assert.match(await restart("Who is Fern Relay?"), /North Pier/);
+  assert.match(await restart(), /bronze bell/);
+  assert.equal(bulk.mock.callCount(), 0);
+  assert.equal(pages.mock.callCount(), 0);
+  assert.deepEqual(subset.mock.calls[0]?.arguments[0], new Set([cedar, "project-legacy-beacon", fern]));
+  assert.ok(JSON.parse(await readFile(`${file}.meta`, "utf8")).inputsDigest);
+  assert.doesNotMatch(await readFile(`${file}.inputs`, "utf8"), /legacy-beacon/);
+
+  // Remove whichever contributor the store chose, not a hard-coded filename order.
+  const legacyWon = initial.includes("signal flags");
+  await storage.writeMemoryFrontmatter(linked.memory, { entityRef: fern });
+  await rm(legacyWon ? duplicate : original);
+  const after = await restart();
+  assert.match(after, legacyWon ? /harbor lights/ : /signal flags/);
+  assert.match(after, /nightly/);
+  assert.doesNotMatch(after, /bronze bell/);
+  assert.match(await restart("Who is Fern Relay?"), /bronze bell/);
+  assert.equal(bulk.mock.callCount(), 0);
+  assert.ok(reads.mock.calls.every(c => c.arguments[0] !== unrelated.memory.path));
+  const replayed = JSON.parse(await readFile(file, "utf8")).entities;
+  bulk.mock.restore();
+  dropEntityMentionIndexCache();
+  assert.equal(await recall(config, storage, QUERY), after);
+  assert.deepEqual(JSON.parse(await readFile(file, "utf8")).entities, replayed);
+});
+
+test("a new collision includes the unchanged direct contributor without poisoning the full entity cache", async t => {
+  const { memoryDir, workspaceDir, config, storage } = await buildHarness("remnic-delta-new-collision");
+  t.after(() => removeHarness(memoryDir, workspaceDir));
+  await seed(storage);
+  const fern = await storage.writeEntity("Fern Relay", "project", ["Fern Relay runs the west beacon."]);
+  const first = await recall(config, storage, QUERY);
+  assert.match(first ?? "", /nightly/);
+  const file = path.join(memoryDir, "entities", "project-cedar-lattice.md");
+  const copy = path.join(memoryDir, "entities", "zzz-legacy.md");
+  const subset = t.mock.method(storage, "readMentionContributors");
+  const bulk = t.mock.method(storage, "readAllMemories");
+  await storage.writeMemory("fact", "The bronze bell sounds.", { entityRef: fern });
+  await writeFile(copy, (await readFile(file, "utf8")).replaceAll("harbor lights", "signal flags"));
+  resetEntityMentionIndexMemoryForTest();
+  const result = await recall(config, storage, QUERY);
+  assert.equal(bulk.mock.callCount(), 0);
+  assert.deepEqual(subset.mock.calls.at(-1)?.arguments[0], new Set(["project-cedar-lattice", "zzz-legacy"]));
+  assert.equal((await storage.readAllEntityFiles()).length, 3);
+  const index = path.join(memoryDir, "state", "entity-mention-index.json");
+  const replayed = JSON.parse(await readFile(index, "utf8")).entities;
+  dropEntityMentionIndexCache();
+  assert.equal(await recall(config, storage, QUERY), result);
+  assert.deepEqual(JSON.parse(await readFile(index, "utf8")).entities, replayed);
+});

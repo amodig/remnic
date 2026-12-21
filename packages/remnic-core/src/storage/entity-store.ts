@@ -16,7 +16,7 @@ import { checkCorpusReadAbort, type CorpusReadOptions } from "../corpus-read-can
 import { normalizeEntityStructuredSection, sortStructuredSectionsBySchema } from "../entity-schema.js";
 import { withEntityCanonicalMutationLock } from "./entity-canonical-id-lock.js";
 import { assertSafeEntityId } from "./entity-id-safety.js";
-import { entitiesListingUnchanged, scanEntitiesDir } from "./entity-listing.js";
+import { entitiesListingUnchanged, entitySourceIds, scanEntitiesDir } from "./entity-listing.js";
 import { createStoreFileScanner } from "../secure-store/entity-file-read.js";
 import {
   EntityMigrationCompletionCache,
@@ -679,19 +679,19 @@ export class EntityStore {
    * version, which churns with unrelated memory lifecycle writes and used to
    * force a full re-read on every recall under observe traffic.
    */
-  async readAllEntityFiles(options?: CorpusReadOptions): Promise<EntityFile[]> {
+  async readAllEntityFiles(options?: CorpusReadOptions, only?: ReadonlySet<string>): Promise<EntityFile[]> {
     checkCorpusReadAbort(options);
     const cacheKey = [
       this.deps.getEntityCacheSecureStoreKey(),
       buildEntitySchemaCacheKey(this.deps.entitySchemas),
       this.deps.getEntityMutationVersion(),
     ].join("\u0000");
-    const cached = getCachedEntities(this.deps.baseDir, cacheKey);
+    const cached = !only && getCachedEntities(this.deps.baseDir, cacheKey);
     if (cached && (await entitiesListingUnchanged(this.deps, cached.listing, options))) {
       entityCacheStats.hits++;
       return cached.entities;
     }
-    entityCacheStats.rebuilds++;
+    if (!only) entityCacheStats.rebuilds++;
 
     try {
       const scanned = await scanEntitiesDir(this.deps, /* warn */ true, options);
@@ -701,9 +701,9 @@ export class EntityStore {
       // trusted root, readdir directly so planted entries reach the secure
       // read instead of being swallowed by the listing guards.
       if (!scanned) return [];
-      const mdFiles = scanned.names.filter((e) => e.endsWith(".md"));
+      const mdFiles = scanned.names.filter((e) => e.endsWith(".md") && (!only || only.has(e.slice(0, -3))));
       if (mdFiles.length === 0) {
-        setCachedEntities(this.deps.baseDir, [], cacheKey, scanned.listing);
+        if (!only) setCachedEntities(this.deps.baseDir, [], cacheKey, scanned.listing);
         return [];
       }
 
@@ -768,6 +768,7 @@ export class EntityStore {
           contents.add(result.content);
           const entity = parseEntityFile(result.content, this.deps.entitySchemas);
           if (!entity.name.trim() || !entity.type.trim()) continue;
+          entitySourceIds.set(entity, result.id);
           entities.push(entity);
         }
         // Yield the event loop between batches: parsing 100 entities is
@@ -781,7 +782,7 @@ export class EntityStore {
       // A signal that fired during the last batch's await would otherwise publish
       // and return as if uncancelled (issue #2307 review).
       checkCorpusReadAbort(options);
-      setCachedEntities(this.deps.baseDir, entities, cacheKey, scanned.listing);
+      if (!only) setCachedEntities(this.deps.baseDir, entities, cacheKey, scanned.listing);
       return entities;
     } catch (err) {
       if (err instanceof SecureStoreLockedError || !isErrnoCode(err, "ENOENT")) throw err;

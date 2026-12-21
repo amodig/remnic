@@ -23,6 +23,7 @@ import {
   yieldEntityRecallScan,
   yieldEntityRecallScanEvery,
 } from "./entity-recall-cancellation.js";
+import { entitySourceIds } from "./storage/entity-listing.js";
 import { linkMemory, mentionSources, replayMentionChanges } from "./entity-mention-delta.js";
 import { mentionPathHash } from "./entity-mention-epoch.js";
 import { applyCarriedMemorySnippets } from "./entity-mention-carry.js";
@@ -395,6 +396,8 @@ async function buildEntityMentionIndex(
       typeof entityStorage.normalizeEntityName === "function"
         ? entityStorage.normalizeEntityName(entity.name, entity.type)
         : normalizeEntityName(entity.name, entity.type, entityStorage.entityAliases);
+    // Only a unique, same-named source can reuse the canonical entry by stamp.
+    if (entitySourceIds.get(entity) !== canonicalId || entities.has(canonicalId)) files?.delete(canonicalId);
     const rawStructuredSections = entity.structuredSections ?? [];
     const rawBeliefLedgerFactKeys = beliefLedgerFactKeys(rawStructuredSections);
     const sanitizedFacts = entity.facts
@@ -510,7 +513,10 @@ async function buildEntityMentionIndex(
   };
   if (canPersistIndex) {
     checkEntityRecallAbort(abortSignal);
-    const inputs = !carrySnippets && sources && files && files.size === entities.size && sortedEntities.every(e => files.has(e.canonicalId))
+    if (files) {
+      for (const id of files.keys()) if (!entities.has(id)) files.delete(id);
+    }
+    const inputs = !carrySnippets && sources && files
       ? { files, links, stamps: sources.stamps } : undefined;
     await writeEntityIndexState(
       storage,
