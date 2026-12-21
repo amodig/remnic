@@ -7,7 +7,7 @@ import { SecureStoreLockedError, SecureStoreDecryptError } from "./secure-store/
 import { checkEntityRecallAbort } from "./entity-recall-cancellation.js";
 import { mapInBatches } from "./map-in-batches.js";
 import { resolveSafeStoragePath, storageFileStamp } from "./storage-paths.js";
-import { scanEntitiesDir } from "./storage/entity-listing.js";
+import { entitySourceIds, scanEntitiesDir } from "./storage/entity-listing.js";
 import { isErrnoCode } from "./utils/errno.js";
 import type { EntityMentionIndex, EntityMentionIndexEntry } from "./entity-mention-index-state.js";
 import type { StorageManager } from "./storage.js";
@@ -110,13 +110,19 @@ export async function replayMentionChanges(
   const old = new Map(previous.entities.map(entry => [entry.canonicalId, entry]));
   const entities = new Map<string, EntityMentionIndexEntry>();
   const dirty = new Set<string>();
-  const edited: EntityFile[] = [];
+  const pending = new Set<string>();
   for (const [id, stamp] of files) {
     const entry = old.get(id);
-    if (entry && inputs.files.get(id) === stamp) {
-      entities.set(id, entry);
-      continue;
-    }
+    if (entry && inputs.files.get(id) === stamp) entities.set(id, entry);
+    else pending.add(id);
+  }
+
+  // A sparse stamp table omits every member of an ambiguous group. Resolve
+  // them together so rename, duplicate-content and winner order match a scan.
+  let edited: EntityFile[] = [];
+  let grouped = previous.entities.some(entry => !inputs.files.has(entry.canonicalId));
+  for (const id of pending) {
+    if (grouped) break;
     checkEntityRecallAbort(signal);
     let entity: EntityFile;
     try {
@@ -127,11 +133,24 @@ export async function replayMentionChanges(
           isErrnoCode(error, "EMFILE") || isErrnoCode(error, "ENFILE")) throw error;
       return null; // Let the bulk reader resolve racing renames and isolate bad entries.
     }
-    // Historical renames and canonical collisions need the full store's resolver.
-    if (!entity.name.trim() || !entity.type.trim() || storage.normalizeEntityName(entity.name, entity.type) !== id) return null;
+    if (!entity.name.trim() || !entity.type.trim() || storage.normalizeEntityName(entity.name, entity.type) !== id) {
+      grouped = true;
+      break;
+    }
+    entitySourceIds.set(entity, id);
     edited.push(entity);
-    dirty.add(hash(id));
   }
+  if (grouped && pending.size) {
+    edited = await storage.readMentionContributors(pending, signal);
+    const count = pending.size;
+    // A new alias can collide with an otherwise unchanged direct file.
+    for (const entity of edited) {
+      const id = storage.normalizeEntityName(entity.name, entity.type);
+      if (entities.delete(id)) pending.add(id);
+    }
+    if (pending.size !== count) edited = await storage.readMentionContributors(pending, signal);
+  }
+  for (const entity of edited) dirty.add(hash(storage.normalizeEntityName(entity.name, entity.type)));
 
   const memories: MemoryFile[] = [];
   const result = { entities, edited, memories, links };

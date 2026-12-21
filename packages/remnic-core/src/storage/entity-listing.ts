@@ -1,3 +1,4 @@
+import type { EntityFile } from "../types.js";
 import { readdir } from "node:fs/promises";
 import { checkCorpusReadAbort, type CorpusReadOptions } from "../corpus-read-cancellation.js";
 import path from "node:path";
@@ -8,6 +9,9 @@ import {
   warnIgnoredMacOsReplicationJunk,
   withoutMacOsReplicationJunk,
 } from "../utils/macos-replication-junk.js";
+
+// Keep source provenance with cached parses, never in the serialized entity.
+export const entitySourceIds = new WeakMap<EntityFile, string>();
 
 /** The slice of the entity store the listing scan needs. */
 export interface EntityListingDeps {
