@@ -5,18 +5,13 @@ import { artifactTokens, selectArtifactMatches } from "../artifact-search.js";
 import { checkCorpusReadAbort, type CorpusReadOptions } from "../corpus-read-cancellation.js";
 import { mapInBatches } from "../map-in-batches.js";
 import { SecureStoreLockedError } from "../secure-store/secure-fs.js";
-import { resolveSafeStoragePath } from "../storage-paths.js";
+import { resolveSafeStoragePath, storageFileStamp as stamp } from "../storage-paths.js";
 import type { MemoryFile } from "../types.js";
 import type { MemoryReadStoreDeps } from "./memory-read-store.js";
 
 const rowsSchema = z.array(z.object({ path: z.string(), stamp: z.string(), tokens: z.array(z.string()) }));
 type Entry = z.infer<typeof rowsSchema>[number];
 const indexFile = (root: string) => resolveSafeStoragePath(root, ".remnic", "artifact-tokens-v1.json");
-
-async function stamp(file: string): Promise<string | undefined> {
-  const st = await lstat(file, { bigint: true }).catch(() => undefined);
-  if (st?.isFile()) return `${st.dev}:${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}`;
-}
 
 async function readIndex(store: MemoryReadStoreDeps): Promise<Entry[]> {
   try {

@@ -314,6 +314,8 @@ test("migrateMemoryDirToEncrypted — only encrypts storage-secure paths", async
       path.join(dir, "state", "reextract-jobs.jsonl"),
       path.join(dir, "state", "topics.json"),
       path.join(dir, "state", "entity-synthesis-queue.json"),
+      path.join(dir, "state", "entity-mention-index.json.inputs"),
+      path.join(dir, "namespaces", "team-a", "state", "entity-mention-index.json.inputs"),
       path.join(dir, "state", "fact-hashes.txt"),
       path.join(dir, "state", "compression-guidelines.md"),
       path.join(dir, "state", "compression-guidelines.draft.md"),

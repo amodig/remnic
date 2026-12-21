@@ -323,6 +323,7 @@ export async function writePersistedEntityMentionIndex(
 function discardPersistedMentionIndex(scopeKey: string): void {
   for (const dir of dirsInScope(scopeKey)) {
     void rm(persistedIndexFile(dir), { force: true }).catch(() => undefined);
+    void rm(`${persistedIndexFile(dir)}.inputs`, { force: true }).catch(() => undefined);
     void rm(persistedMentionIndexMetaFile(dir), { force: true }).catch(() => undefined);
   }
 }

@@ -145,49 +145,20 @@ test("metadata-only frontmatter does not rebuild the entity mention index", asyn
   }
 });
 
-test("a new entity file is retrievable on the next recall without a fact scan", async () => {
+test("a new entity is immediately retrievable without either bulk read", async (t) => {
   const { memoryDir, workspaceDir, config, storage } = await buildHarness("engram-entity-epoch-new-entity");
-  const originalReadAllMemories = storage.readAllMemories.bind(storage);
-  const originalReadAllEntityFiles = storage.readAllEntityFiles.bind(storage);
-  let memoryReads = 0;
-  let entityReads = 0;
-  let releaseReads: () => void = () => {};
-  try {
-    await storage.writeEntity("Cedar Lattice", "project", ["Cedar Lattice tracks harbor lights."]);
-    assert.match((await recall(config, storage, "Who is Cedar Lattice?")) ?? "", /Cedar Lattice/);
-    const readsGate = new Promise<void>((resolve) => {
-      releaseReads = resolve;
-    });
-    storage.readAllMemories = async (...args) => {
-      memoryReads += 1;
-      await readsGate;
-      return originalReadAllMemories(...args);
-    };
-    storage.readAllEntityFiles = async (...args) => {
-      entityReads += 1;
-      return originalReadAllEntityFiles(...args);
-    };
-    await storage.writeEntity("Quartz Beacon", "project", ["Quartz Beacon marks the north channel."]);
-    const section = await Promise.race([
-      recall(config, storage, "Who is Quartz Beacon?"),
-      new Promise<never>((_, reject) => {
-        setTimeout(() => reject(new Error("recall waited on a fact scan")), 1000);
-      }),
-    ]);
-    assert.match(section ?? "", /Quartz Beacon/);
-    assert.match(section ?? "", /north channel/);
-    assert.equal(entityReads > 0, true);
-    for (let attempt = 0; attempt < 20 && memoryReads === 0; attempt += 1) {
-      await new Promise((resolve) => setTimeout(resolve, 5));
-    }
-    assert.equal(memoryReads, 1);
-    releaseReads();
-  } finally {
-    releaseReads();
-    storage.readAllMemories = originalReadAllMemories;
-    storage.readAllEntityFiles = originalReadAllEntityFiles;
-    await removeHarness(memoryDir, workspaceDir);
-  }
+  t.after(() => removeHarness(memoryDir, workspaceDir));
+  await storage.writeEntity("Cedar Lattice", "project", ["Cedar Lattice tracks harbor lights."]);
+  assert.match((await recall(config, storage, "Who is Cedar Lattice?")) ?? "", /Cedar Lattice/);
+  await storage.writeEntity("Quartz Beacon", "project", ["Quartz Beacon marks the north channel."]);
+  const memoryReads = t.mock.method(storage, "readAllMemories");
+  const entityReads = t.mock.method(storage, "readAllEntityFiles");
+  const section = await recall(config, storage, "Who is Quartz Beacon?");
+  assert.match(section ?? "", /Quartz Beacon/);
+  assert.match(section ?? "", /north channel/);
+  await settleEntityMentionIndex();
+  assert.equal(entityReads.mock.callCount(), 0);
+  assert.equal(memoryReads.mock.callCount(), 0);
 });
 
 test("a memory written before its entity file is linked after reconcile", async () => {
@@ -262,7 +233,7 @@ test("after a write sequence the settled index matches a full rebuild", async ()
     ]);
     assert.equal(raced.kind, "done");
     assert.match(raced.section ?? "", /North Pier/);
-    assert.doesNotMatch(raced.section ?? "", /violet-harbor-441/);
+    assert.match(raced.section ?? "", /violet-harbor-441/);
     releaseScan();
     await settleEntityMentionIndex(scopeKey);
     const settled = await recall(config, storage, "Who is Cedar Lattice?");
@@ -392,7 +363,7 @@ test("publishing one storage root does not reopen another's stale mention index"
 test("an evicted entity rebuild does not overwrite the newer mention index", async () => {
   const { memoryDir, workspaceDir, config, storage } = await buildHarness("engram-entity-epoch-family-persist");
   const donor = await buildHarness("engram-entity-epoch-family-donor");
-  const originalRead = storage.readAllEntityFiles.bind(storage);
+  const originalRead = storage.readMentionEntity.bind(storage);
   let release: (() => void) | undefined;
   let parked = false;
   try {
@@ -401,7 +372,7 @@ test("an evicted entity rebuild does not overwrite the newer mention index", asy
     await storage.writeEntity("North Pier", "place", ["North Pier holds the channel light."]);
     await donor.storage.writeEntity("Amber Dock", "place", ["Amber Dock keeps the west light."]);
     const amber = await entityMarkdown(donor.memoryDir, "amber");
-    storage.readAllEntityFiles = async (options) => {
+    storage.readMentionEntity = async (options) => {
       const entities = await originalRead(options);
       if (!parked) {
         parked = true;
@@ -435,7 +406,7 @@ test("an evicted entity rebuild does not overwrite the newer mention index", asy
     assert.equal(await readFile(indexPath, "utf-8"), published);
   } finally {
     release?.();
-    storage.readAllEntityFiles = originalRead;
+    storage.readMentionEntity = originalRead;
     await removeHarness(memoryDir, workspaceDir);
     await removeHarness(donor.memoryDir, donor.workspaceDir);
   }
