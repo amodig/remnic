@@ -18,7 +18,7 @@ import { parseDriftProvenance, serializeDriftProvenance } from "./preferences/dr
 import { isAbortError, raceAbort } from "./abort-error.js";
 import { checkCorpusReadAbort, type CorpusReadOptions } from "./corpus-read-cancellation.js";
 import { scopedCaptureWriteLockLimits } from "./capture-write-lock-scope.js";
-import { selectArtifactMatches, type ArtifactSearchOptions } from "./artifact-search.js";
+import type { ArtifactSearchOptions } from "./artifact-search.js";
 import path from "node:path";
 import { resolveSafeStoragePath } from "./storage-paths.js";
 import { log } from "./logger.js";
@@ -1762,7 +1762,6 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
   private knowledgeIndexCache: { scored: import("./types.js").ScoredEntity[]; builtAt: number; revision: number; keyId: string } | null = null;
   private readonly deletionRevisionStore: DeletionRevisionStore;
   private readonly casRevisions: CasRevisionHost;
-  private artifactIndexCache: { memories: MemoryFile[]; loadedAtMs: number; writeVersion: number } | null = null;
   private projectionLedgerLagManager = new ProjectionLedgerLagManager();
   private static readonly loadedMemorySnapshots = new WeakMap<MemoryFile, string>();
   static readonly KNOWLEDGE_INDEX_CACHE_TTL_MS = 600_000; // 10 minutes (entity mutations invalidate)
@@ -4253,14 +4252,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
       relatedMemoryIds: options.sourceMemoryId ? [options.sourceMemoryId] : [],
     });
     this.bumpArtifactWriteVersion();
-    // Always invalidate on write. This avoids stale mixed snapshots when multiple
-    // processes share the same memoryDir and write concurrently.
-    this.artifactIndexCache = null;
     return id;
-  }
-
-  private async readAllArtifactsCached(options?: CorpusReadOptions): Promise<MemoryFile[]> {
-    return this.memoryReadStore.readAllArtifactsCached(options);
   }
 
   async searchArtifacts(
@@ -4268,12 +4260,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     maxResults: number,
     options: ArtifactSearchOptions = {},
   ): Promise<MemoryFile[]> {
-    return selectArtifactMatches(
-      () => this.readAllArtifactsCached({ abortSignal: options.abortSignal }),
-      query,
-      maxResults,
-      options,
-    );
+    return this.memoryReadStore.searchArtifacts(query, maxResults, options);
   }
 
   async writeEntity(

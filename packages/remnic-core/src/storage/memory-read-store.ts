@@ -19,8 +19,7 @@ import { RECALL_FALLBACK_DIRS } from "../utils/category-dir.js";
 import { isErrnoCode } from "../utils/errno.js";
 import { isPopulatedUnnamedEntityRecord } from "../utils/malformed-entity-record.js";
 import { isMacOsReplicationJunkBasename } from "../utils/macos-replication-junk.js";
-import { mapInBatches } from "../map-in-batches.js";
-import { isAbortError } from "../abort-error.js";
+import { ArtifactIndex } from "./artifact-index.js";
 import { invalidateProactiveSignalsSectionCache } from "../proactive-surfacing.js";
 import { checkCorpusReadAbort, type CorpusReadOptions } from "../corpus-read-cancellation.js";
 import { filterWindowPathsByUpdatedAfter, orderWindowPaths } from "./windowed-memory-read.js";
@@ -108,7 +107,7 @@ export interface MemoryReadStoreDeps {
   readonly storageManagerClass: typeof StorageManager;
   readonly _secureStoreKey: Buffer | null;
   appendStorageSecureFile(filePath: string, content: string): Promise<void>;
-  artifactIndexCache: { memories: MemoryFile[]; loadedAtMs: number; writeVersion: number } | null;
+  writeStorageSecureFile(filePath: string, content: string, forceEncrypt: boolean): Promise<void>;
   readonly artifactsDir: string;
   readonly baseDir: string;
   readonly bufferSurpriseLedgerPath: string;
@@ -220,43 +219,12 @@ export class MemoryReadStore {
     return days;
   }
 
-  async readAllArtifactsCached(options?: CorpusReadOptions): Promise<MemoryFile[]> {
-    checkCorpusReadAbort(options);
-    if (
-      this.deps.artifactIndexCache &&
-      Date.now() - this.deps.artifactIndexCache.loadedAtMs <= this.deps.storageManagerClass.ARTIFACT_INDEX_CACHE_TTL_MS &&
-      this.deps.artifactIndexCache.writeVersion === this.deps.getArtifactWriteVersion()
-    ) {
-      return this.deps.artifactIndexCache.memories;
-    }
+  private readonly artifactIndex = new ArtifactIndex();
 
-    const MAX_REBUILD_RETRIES = 2;
-    let latestArtifacts: MemoryFile[] = [];
-    for (let attempt = 0; attempt <= MAX_REBUILD_RETRIES; attempt += 1) {
-      checkCorpusReadAbort(options);
-      const versionBefore = this.deps.getArtifactWriteVersion();
-      const paths = await this.collectContainedMarkdownPaths([this.deps.artifactsDir], false, options);
-      // Bound concurrent opens and preserve scan order for equal-score artifacts.
-      const loaded = await mapInBatches(paths, async (filePath) => {
-        checkCorpusReadAbort(options);
-        return this.deps.readMemoryByPath(filePath);
-      });
-      const artifacts = loaded.filter(memory => memory !== null);
-      const versionAfter = this.deps.getArtifactWriteVersion();
-      latestArtifacts = artifacts;
-      // A signal that fired during the last file read of the walk would otherwise
-      // publish this scan and return it as if uncancelled (issue #2307 review).
-      checkCorpusReadAbort(options);
-      if (versionAfter === versionBefore) {
-        this.deps.artifactIndexCache = { memories: artifacts, loadedAtMs: Date.now(), writeVersion: versionAfter };
-        return artifacts;
-      }
-    }
-
-    // Highly concurrent writer churn; keep cache invalid so next read retries a clean rebuild.
-    // Return best-effort latest scan instead of an empty set to avoid dropping recall entirely.
-    this.deps.artifactIndexCache = null;
-    return latestArtifacts;
+  searchArtifacts(query: string, limit: number, options: CorpusReadOptions): Promise<MemoryFile[]> {
+    return this.artifactIndex.search(this.deps, query, limit, options, () =>
+      this.collectContainedMarkdownPaths([this.deps.artifactsDir], false, options),
+    );
   }
 
   /**

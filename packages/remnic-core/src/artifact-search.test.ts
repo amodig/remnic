@@ -108,3 +108,10 @@ test("artifact tokenizer drops stopwords and single characters", () => {
     "v2",
   ]);
 });
+
+test("repeated query tokens retain weight without counting repeated artifact terms", async () => {
+  const matches = await selectArtifactMatches(async () => [
+    artifact("a", "runbook runbook runbook"), artifact("b", "deploy", ["deploy"]),
+  ], "runbook deploy deploy", 1);
+  assert.equal(matches[0]?.frontmatter.id, "b");
+});
