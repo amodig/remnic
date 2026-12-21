@@ -1,4 +1,5 @@
 import { resolveNamespaceCapabilities } from "./capabilities.js";
+import { isAbortError, raceAbort } from "./abort-error.js";
 import { readNativeChunks } from "./entity-recall-reads.js";
 import { renderAuthorityBoundContent } from "./recall-context-composition.js";
 import { createHash } from "node:crypto";
@@ -30,6 +31,7 @@ import {
   noteWarmPersistedMentionIndex,
   peekWarmEntityMentionIndex,
   resolveEntityMentionIndex,
+  sameEntityMentionIdentity,
 } from "./entity-mention-index-cache.js";
 import {
   ENTITY_INDEX_VERSION,
@@ -225,34 +227,27 @@ function buildAliasIndex(entries: EntityMentionIndexEntry[]): Map<string, Entity
   }
   return index;
 }
-async function resolveEntityIndexStorages(
-  storage: StorageManager,
-  config: PluginConfig,
-  recallNamespaces?: string[],
-  namespaceStorage?: (namespace: string) => Promise<StorageManager>,
-): Promise<StorageManager[]> {
-  if (
-    !resolveNamespaceCapabilities(config).namespaces ||
-    !namespaceStorage ||
-    !recallNamespaces ||
-    recallNamespaces.length === 0
-  ) {
-    return [storage];
-  }
+async function resolveEntityIndexStorages(options: BuildEntityRecallSectionOptions): Promise<StorageManager[]> {
+  const { config, storage, recallNamespaces, namespaceStorage, abortSignal } = options;
+  if (!resolveNamespaceCapabilities(config).namespaces || !recallNamespaces) return [storage];
+  if (!namespaceStorage) return [];
   const storages: StorageManager[] = [];
   const seenDirs = new Set<string>();
   for (const namespace of uniqueStrings(recallNamespaces)) {
+    checkEntityRecallAbort(abortSignal);
     try {
-      const scopedStorage = await namespaceStorage(namespace);
+      const scopedStorage = await raceAbort(namespaceStorage(namespace), abortSignal, "entity recall aborted");
       const storageDir = path.resolve(scopedStorage.dir);
       if (seenDirs.has(storageDir)) continue;
       seenDirs.add(storageDir);
       storages.push(scopedStorage);
-    } catch {
-      continue;
+    } catch (error) {
+      if (isAbortError(error)) throw error;
+      // The profile may aggregate other namespaces. Never substitute it for a failed scope.
+      return [];
     }
   }
-  return storages.length > 0 ? storages : [storage];
+  return storages;
 }
 type CarriedMemorySnippets = Map<string, { memorySnippets: string[]; memorySnippetOrigins?: (string | undefined)[] }>;
 
@@ -341,37 +336,24 @@ function hasFreshNativeExplicitMention(
 }
 
 async function buildEntityMentionIndex(
-  storage: StorageManager,
-  config: PluginConfig,
-  recallNamespaces?: string[],
-  namespaceStorage?: (namespace: string) => Promise<StorageManager>,
-  nativeChunksOverride?: NativeKnowledgeChunk[],
-  resolvedStorages?: StorageManager[],
+  storages: StorageManager[],
+  nativeChunks: NativeKnowledgeChunk[],
+  storage: StorageManager | undefined,
+  scopeKey: string,
+  currentScopeKey: () => string,
   abortSignal?: AbortSignal,
   carrySnippets?: CarriedMemorySnippets,
 ): Promise<EntityMentionIndex> {
   checkEntityRecallAbort(abortSignal);
-  const storages = resolvedStorages ?? await resolveEntityIndexStorages(
-    storage,
-    config,
-    recallNamespaces,
-    namespaceStorage,
-  );
-  const shouldPersistIndex =
-    storages.length === 1 && path.resolve(storages[0]!.dir) === path.resolve(storage.dir);
-  const persistGeneration = entityMentionCacheGeneration(storage.dir);
-  const entityStatusVersionBefore = shouldPersistIndex ? storage.getMemoryStatusVersion() : undefined;
-  // Identity at build start, persisted with the index. A write that lands
-  // mid-build leaves this stale at write time, so the file simply falls back
-  // to a rebuild on next read — never a wrong serve.
-  const mentionIdentityBefore = shouldPersistIndex ? entityMentionIdentity(storages) : undefined;
-  const [previous, entityFileSets, memorySets, nativeChunks] = await Promise.all([
-    shouldPersistIndex ? readEntityIndexState(storage, abortSignal) : Promise.resolve(null),
+  const persistGeneration = storage ? entityMentionCacheGeneration(storage.dir) : 0;
+  const entityStatusVersionBefore = storage?.getMemoryStatusVersion();
+  const mentionIdentityBefore = storage ? entityMentionIdentity(storages) : undefined;
+  const [previous, entityFileSets, memorySets] = await Promise.all([
+    storage ? readEntityIndexState(storage, abortSignal) : Promise.resolve(null),
     Promise.all(storages.map((scopedStorage) => scopedStorage.readAllEntityFiles({ abortSignal }))),
     carrySnippets
       ? Promise.resolve([])
       : Promise.all(storages.map((scopedStorage) => scopedStorage.readAllMemories({ abortSignal }))),
-    nativeChunksOverride ? Promise.resolve(nativeChunksOverride) : readNativeChunks(config, recallNamespaces, abortSignal),
   ]);
   // The bulk reads now stop at their own scan boundaries (issue #2307); this
   // checkpoint still guards the (larger) indexing pass over their results.
@@ -479,15 +461,18 @@ async function buildEntityMentionIndex(
   const sortedEntities = [...entities.values()].sort((left, right) => left.name.localeCompare(right.name));
   await yieldEntityRecallScan(abortSignal);
   const nextDigest = entitiesDigest(sortedEntities);
-  const entityStatusVersionAfter = shouldPersistIndex ? storage.getMemoryStatusVersion() : undefined;
-  const canPersistIndex = shouldPersistIndex && entityStatusVersionBefore === entityStatusVersionAfter && persistGeneration === entityMentionCacheGeneration(storage.dir);
+  const canPersistIndex = storage && mentionIdentityBefore &&
+    entityStatusVersionBefore === storage.getMemoryStatusVersion() &&
+    persistGeneration === entityMentionCacheGeneration(storage.dir) &&
+    scopeKey === currentScopeKey() &&
+    sameEntityMentionIdentity(mentionIdentityBefore, entityMentionIdentity(storages));
   const index: EntityMentionIndex = {
     version: ENTITY_INDEX_VERSION,
     updatedAt:
       previous && previous.digest === nextDigest
         ? previous.index.updatedAt
         : new Date().toISOString(),
-    entityStatusVersion: canPersistIndex ? entityStatusVersionAfter : undefined,
+    entityStatusVersion: canPersistIndex ? entityStatusVersionBefore : undefined,
     entities: sortedEntities,
   };
   if (canPersistIndex) {
@@ -502,7 +487,7 @@ async function buildEntityMentionIndex(
       // stamped identity claims. Only a full memory rescan may stamp a
       // cold-servable identity; a carried build's sidecar must stay absent.
       carrySnippets ? undefined : mentionIdentityBefore,
-      entityMentionScopeKey(recallNamespaces, storages, nativeEntityIndexRevision(nativeChunks)),
+      scopeKey,
     );
   }
   if (pendingSnippetReconcile) index.pendingSnippetReconcile = true;
@@ -935,46 +920,35 @@ export async function buildEntityRecallSection(options: BuildEntityRecallSection
       options.recentTurns > 0 && options.transcriptEntries.length > 0,
     );
   const earlyMode = prefixedMode ?? (structuralFollowUp ? "follow_up" : null);
-  const namespaceScoped =
-    resolveNamespaceCapabilities(options.config).namespaces &&
-    options.namespaceStorage !== undefined &&
-    (options.recallNamespaces?.length ?? 0) > 0;
-  const resolvedStorages = namespaceScoped
-    ? await resolveEntityIndexStorages(
-      options.storage,
-      options.config,
-      options.recallNamespaces,
-      options.namespaceStorage,
-    )
+  const indexStorages = await resolveEntityIndexStorages(options);
+  if (!indexStorages.length) return entityRecallSectionAbsent(options.abortSignal);
+  checkEntityRecallAbort(options.abortSignal);
+  // Reads and writes share the same single-root rule, even when several names resolve to one dir.
+  const storage = indexStorages.length === 1 && uniqueStrings(options.recallNamespaces ?? []).length <= 1 &&
+    path.resolve(indexStorages[0]!.dir) === path.resolve(options.storage.dir)
+    ? indexStorages[0]
     : undefined;
-  const indexStorages = resolvedStorages ?? [options.storage];
   // The scope key embeds the native-chunk revision. Every path that reached
   // the index read the chunks anyway (absence check, scoped read, or the
   // fallback below), so collecting them here adds no work; the read is a
   // no-op when native knowledge is disabled.
   const nativeChunks = await readNativeChunks(options.config, options.recallNamespaces, options.abortSignal);
   checkEntityRecallAbort(options.abortSignal);
-  const scopeKey = entityMentionScopeKey(options.recallNamespaces, indexStorages, nativeEntityIndexRevision(nativeChunks));
+  const revision = nativeEntityIndexRevision(nativeChunks);
+  const currentScopeKey = () => entityMentionScopeKey(options.recallNamespaces, indexStorages, revision);
+  const scopeKey = currentScopeKey();
   // A warm slot for this exact scope already holds an index at least as
   // fresh as the persisted file; run the fast no-candidate absence check on
   // it instead of rereading the index JSON on every recall (issue #3529).
-  const warmIndex = earlyMode
-    ? undefined
-    : peekWarmEntityMentionIndex<EntityMentionIndex>(scopeKey, () => entityMentionIdentity(indexStorages));
-  if (warmIndex) {
-    noteWarmPersistedMentionIndex(options.storage.dir, () => summarizeEntityIndex(warmIndex), warmIndex);
+  const warmIndex = peekWarmEntityMentionIndex<EntityMentionIndex>(scopeKey, () => entityMentionIdentity(indexStorages));
+  if (warmIndex && storage && !earlyMode) {
+    noteWarmPersistedMentionIndex(storage.dir, () => summarizeEntityIndex(warmIndex), warmIndex);
   }
-  const persistedIndex = earlyMode || warmIndex
-    ? null
-    : await readCurrentPersistedEntityIndex(
-      options.storage,
-      options.config,
-      options.recallNamespaces,
-      options.namespaceStorage,
-      scopeKey,
-      options.abortSignal,
-    );
+  const persistedIndex = !warmIndex && storage
+    ? await readCurrentPersistedEntityIndex(storage, scopeKey, options.abortSignal)
+    : null;
   checkEntityRecallAbort(options.abortSignal);
+  if (!warmIndex && storage && currentScopeKey() !== scopeKey) return entityRecallSectionAbsent(options.abortSignal);
   const absenceIndex = warmIndex ?? persistedIndex?.index;
   if (
     !earlyMode &&
@@ -989,31 +963,12 @@ export async function buildEntityRecallSection(options: BuildEntityRecallSection
     scopeKey,
     currentIdentity: () => entityMentionIdentity(indexStorages),
     abortSignal: options.abortSignal,
-    // A cold slot (fresh process) may serve the persisted index outright when
-    // its recorded identity still matches live — the file was already parsed
-    // above for the absence check, so no corpus rescan is needed.
-    loadServablePersisted: () =>
-      persistedIndex?.mentionIdentity
-        ? { index: persistedIndex.index, identity: persistedIndex.mentionIdentity }
-        : null,
+    loadServablePersisted: () => persistedIndex,
     buildFull: (signal) => buildEntityMentionIndex(
-      options.storage,
-      options.config,
-      options.recallNamespaces,
-      options.namespaceStorage,
-      nativeChunks,
-      indexStorages,
-      signal,
+      indexStorages, nativeChunks, storage, scopeKey, currentScopeKey, signal,
     ),
     rebuildEntities: (previous, signal) => buildEntityMentionIndex(
-      options.storage,
-      options.config,
-      options.recallNamespaces,
-      options.namespaceStorage,
-      nativeChunks,
-      indexStorages,
-      signal,
-      carriedMemorySnippets(previous),
+      indexStorages, nativeChunks, storage, scopeKey, currentScopeKey, signal, carriedMemorySnippets(previous),
     ),
   });
   // Candidate resolution is another synchronous pass over every entity and alias,

@@ -1,13 +1,15 @@
 import { createHash } from "node:crypto";
 import { readFile, writeFile } from "node:fs/promises";
 import { z } from "zod";
-import { resolveNamespaceCapabilities } from "./capabilities.js";
+import { raceAbort } from "./abort-error.js";
 import { checkEntityRecallAbort } from "./entity-recall-cancellation.js";
 import {
   entityMentionCacheGeneration,
+  entityMentionIdentity,
   entityMentionPersistedIndexReadable,
   persistedMentionIndexMetaFile,
   readPersistedEntityMentionIndex,
+  sameEntityMentionIdentity,
   writePersistedEntityMentionIndex,
   type EntityMentionIdentity,
   type PersistedMentionIndexSummary,
@@ -15,7 +17,6 @@ import {
 import type { EntityOriginStructuredSection } from "./entity-origin-fields.js";
 import type { NativeKnowledgeChunk } from "./native-knowledge.js";
 import type { StorageManager } from "./storage.js";
-import type { PluginConfig } from "./types.js";
 
 export const ENTITY_INDEX_VERSION = 3;
 
@@ -146,38 +147,27 @@ async function readPersistedMentionIdentity(
 
 export async function readCurrentPersistedEntityIndex(
   storage: StorageManager,
-  config: PluginConfig,
-  recallNamespaces: string[] | undefined,
-  namespaceStorage: ((namespace: string) => Promise<StorageManager>) | undefined,
   scopeKey: string,
   abortSignal?: AbortSignal,
-): Promise<{ index: EntityMentionIndex; mentionIdentity: EntityMentionIdentity | null } | null> {
-  if (
-    resolveNamespaceCapabilities(config).namespaces &&
-    namespaceStorage &&
-    recallNamespaces &&
-    recallNamespaces.length > 0
-  ) {
-    return null;
-  }
+): Promise<{ index: EntityMentionIndex; identity: EntityMentionIdentity } | null> {
   // Cheap generation gate first: an unreadable index is never worth loading.
   if (!entityMentionPersistedIndexReadable(storage.dir)) return null;
+  const generation = entityMentionCacheGeneration(storage.dir);
   const state = await readEntityIndexState(storage, abortSignal);
-  // Recheck after the load: a cache clear during the read must not let an
-  // invalidated index answer the negative-mention shortcut.
-  if (!entityMentionPersistedIndexReadable(storage.dir) || !state || state.index.entityStatusVersion !== storage.getMemoryStatusVersion()) {
-    return null;
-  }
-  const mentionIdentity = await readPersistedMentionIdentity(
-    storage.dir,
-    persistedIndexKey(state.index, state.digest),
-    scopeKey,
+  if (!state || state.index.entityStatusVersion !== storage.getMemoryStatusVersion()) return null;
+  const identity = await raceAbort(
+    readPersistedMentionIdentity(storage.dir, persistedIndexKey(state.index, state.digest), scopeKey),
+    abortSignal,
+    "entity recall aborted",
   );
-  // The sidecar await reopens the clear-during-load window the index-load
-  // recheck above covers; an invalidated pair must not answer either the
-  // negative-mention shortcut or a cold serve.
-  if (!entityMentionPersistedIndexReadable(storage.dir)) return null;
-  return { index: state.index, mentionIdentity };
+  // Both positive and negative answers need the same proof after the last await.
+  if (
+    !identity ||
+    entityMentionCacheGeneration(storage.dir) !== generation ||
+    state.index.entityStatusVersion !== storage.getMemoryStatusVersion() ||
+    !sameEntityMentionIdentity(identity, entityMentionIdentity([storage]))
+  ) return null;
+  return { index: state.index, identity };
 }
 
 export async function writeEntityIndexState(
