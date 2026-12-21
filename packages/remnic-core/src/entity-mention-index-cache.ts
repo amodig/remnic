@@ -46,6 +46,13 @@ export type EntityMentionIdentity = {
 type ScopedStorage = {
   dir: string;
   hotCacheKeyId?(): string;
+  /**
+   * Stable fingerprint of the secure-store key BYTES (issue #1902 across a
+   * restart): `hotCacheKeyId` is a process-local instance id, so two keys
+   * can share its id after a restart — only the fingerprint keeps a keyed
+   * store from serving an index another key wrote.
+   */
+  secureStoreKeyFingerprint?(): string;
   entityAliases?: Readonly<Record<string, string>> | null;
   getEntityMutationVersion?(): number;
 };
@@ -166,6 +173,17 @@ function persistedIndexFile(dir: string): string {
   return path.join(resolveMentionDir(dir), "state", "entity-mention-index.json");
 }
 
+/**
+ * Sidecar for the identity a persisted index was built at. Kept OUT of the
+ * index file itself: the file's content key stays stable when a rebuild only
+ * moves freshness, so an unchanged rebuild updates this small file instead of
+ * rewriting the whole index (#3752). Consumers compare the sidecar's recorded
+ * `key` against the index's own key before trusting `mentionIdentity`.
+ */
+export function persistedMentionIndexMetaFile(dir: string): string {
+  return `${persistedIndexFile(dir)}.meta`;
+}
+
 // Least-recently-used: a long-running process that touches many storage roots
 // keeps at most MAX_SLOTS parsed indexes, the same bound as `slots` (#3752 review).
 function rememberPersisted(file: string, entry: PersistedEntry): void {
@@ -251,6 +269,28 @@ export async function readPersistedEntityMentionIndex<T>(
   return { index: entry.loaded.index as T, digest: entry.loaded.digest };
 }
 
+/**
+ * A warm slot just served this scope: its index is what the persisted file
+ * already renders (equal keys mean equal file content), so let it answer the
+ * next persisted load without a parse. The write path deliberately leaves
+ * `loaded` absent — every written file must be parsed once — but a slot that
+ * already passed its freshness check is that parse, one recall earlier (#3529).
+ */
+export function noteWarmPersistedMentionIndex<T>(
+  dir: string,
+  summarize: () => PersistedMentionIndexSummary,
+  index: T,
+): void {
+  const file = persistedIndexFile(dir);
+  const cached = persistedByFile.get(file);
+  if (!cached || cached.loaded) return;
+  // The summary walks every entity (~45 MB of JSON + sha256 on the #3752
+  // host); pay it only when an un-parsed entry can actually be filled.
+  const summary = summarize();
+  if (cached.key !== summary.key) return;
+  rememberPersisted(file, { ...cached, loaded: { index, digest: summary.digest } });
+}
+
 export async function writePersistedEntityMentionIndex(
   dir: string,
   generation: number,
@@ -281,8 +321,9 @@ export async function writePersistedEntityMentionIndex(
 }
 
 function discardPersistedMentionIndex(scopeKey: string): void {
-  for (const file of persistedMentionIndexFiles(scopeKey)) {
-    void rm(file, { force: true }).catch(() => undefined);
+  for (const dir of dirsInScope(scopeKey)) {
+    void rm(persistedIndexFile(dir), { force: true }).catch(() => undefined);
+    void rm(persistedMentionIndexMetaFile(dir), { force: true }).catch(() => undefined);
   }
 }
 
@@ -304,8 +345,12 @@ function deduped(values: readonly string[]): string[] {
   return out;
 }
 
-function sameIdentity(left: EntityMentionIdentity, right: EntityMentionIdentity): boolean {
+export function sameEntityMentionIdentity(left: EntityMentionIdentity, right: EntityMentionIdentity): boolean {
   return left.mentionEpoch === right.mentionEpoch && left.entityMutation === right.entityMutation;
+}
+
+function sameIdentity(left: EntityMentionIdentity, right: EntityMentionIdentity): boolean {
+  return sameEntityMentionIdentity(left, right);
 }
 
 function noteRebuild(scopeKey: string): void {
@@ -421,7 +466,7 @@ export function entityMentionScopeKey(
       const aliases = Object.entries(storage.entityAliases ?? {}).sort(([left], [right]) =>
         compareStrings(left, right),
       );
-      return `${path.resolve(storage.dir)}\u001d${storage.hotCacheKeyId?.() ?? ""}\u001d${JSON.stringify(aliases)}`;
+      return `${path.resolve(storage.dir)}\u001d${storage.secureStoreKeyFingerprint?.() ?? storage.hotCacheKeyId?.() ?? ""}\u001d${JSON.stringify(aliases)}`;
     })
     .join("\u001f");
   return `${namespaceKey}\u001e${storageKey}\u001e${nativeRevision}`;
@@ -456,6 +501,24 @@ export function dropEntityMentionIndexCache(scopeKey?: string): void {
   forgetScope(scopeKey, true);
 }
 
+/**
+ * Test-only: drop every in-memory structure a process restart resets —
+ * slots, parsed persisted entries, in-flight loads, and generation maps —
+ * while leaving all on-disk state (the persisted index file and the version
+ * sentinel logs) untouched. `dropEntityMentionIndexCache` cannot simulate a
+ * restart: it also deletes the persisted index file.
+ */
+export function resetEntityMentionIndexMemoryForTest(): void {
+  clearEpoch = 0;
+  slots.clear();
+  rebuildsByScope.clear();
+  localGenerationByDir.clear();
+  publishedGenerationByDir.clear();
+  persistTailByDir.clear();
+  persistedByFile.clear();
+  persistedLoads.clear();
+}
+
 export async function settleEntityMentionIndex(scopeKey?: string): Promise<void> {
   const matches = (slot: Slot) => scopeKey === undefined || slot.scopeKey === scopeKey;
   for (let round = 0; round < SETTLE_ROUNDS; round += 1) {
@@ -472,11 +535,44 @@ export async function settleEntityMentionIndex(scopeKey?: string): Promise<void>
   }
 }
 
+/**
+ * The index a fully current slot would serve without any I/O (issue #3529).
+ * Used by the recall path to run its fast absence check on the warm index
+ * instead of rereading the persisted index file. The gate is stricter than
+ * `resolveEntityMentionIndex`'s serve rule on purpose: resolve serves a
+ * mention-epoch-drifted slot while arming its background reconciliation,
+ * but a peek that served the same stale slot would bypass resolve entirely
+ * and the rebuild would never be scheduled. Any identity drift — mutation
+ * or mention epoch — must fall through to the resolver.
+ */
+export function peekWarmEntityMentionIndex<T>(
+  scopeKey: string,
+  currentIdentity: () => EntityMentionIdentity,
+): T | undefined {
+  const existing = slots.get(scopeKey);
+  if (!existing) return undefined;
+  if (!sameIdentity(existing.identity, currentIdentity())) return undefined;
+  // SAFETY: the slot stores whatever index T this scope's resolver built;
+  // sameIdentity above established the slot belongs to this scope's caller.
+  return existing.index as T;
+}
+
 export async function resolveEntityMentionIndex<T>(options: {
   scopeKey: string;
   currentIdentity: () => EntityMentionIdentity;
   buildFull: (abortSignal?: AbortSignal) => Promise<T>;
   rebuildEntities: (previous: T, abortSignal?: AbortSignal) => Promise<T>;
+  /**
+   * A persisted index the caller already loaded for this scope, offered with
+   * the identity recorded when it was built. Served only when that identity
+   * still equals the live identity — i.e. no corpus or entity write has
+   * landed since the publish — in which case the cold slot is seeded with it
+   * and `buildFull`'s full corpus scan is skipped entirely. Any drift falls
+   * through to the normal build path; a write racing the serve leaves the
+   * slot one identity behind, which the next recall reconciles exactly like
+   * a warm slot's.
+   */
+  loadServablePersisted?: () => { index: T; identity: EntityMentionIdentity } | null;
   abortSignal?: AbortSignal;
 }): Promise<T> {
   const live = options.currentIdentity();
@@ -484,6 +580,31 @@ export async function resolveEntityMentionIndex<T>(options: {
   if (!existing) {
     evictSameFamily(options.scopeKey);
     evictOldest(options.scopeKey);
+    // Generations captured before the persisted read: a clear or family
+    // eviction landing mid-read must not let the serve re-publish the files
+    // it just invalidated, same rule as the buildFull path below.
+    const serveCaptured = captureDirGenerations(options.scopeKey);
+    const persisted = options.loadServablePersisted?.() ?? null;
+    if (
+      persisted &&
+      sameIdentity(persisted.identity, options.currentIdentity()) &&
+      generationsCurrent(serveCaptured)
+    ) {
+      publishDirGenerations(serveCaptured);
+      slots.set(options.scopeKey, {
+        scopeKey: options.scopeKey,
+        index: persisted.index,
+        identity: persisted.identity,
+        token: 0,
+        rebuild: null,
+        entityJob: null,
+        again: false,
+        followUps: 0,
+        currentIdentity: options.currentIdentity,
+        buildFull: options.buildFull,
+      });
+      return persisted.index;
+    }
     noteRebuild(options.scopeKey);
     const captured = captureDirGenerations(options.scopeKey);
     const started = options.currentIdentity();

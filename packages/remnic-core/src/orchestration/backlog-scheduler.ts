@@ -520,7 +520,29 @@ export function wireBacklogScheduler(
         // The daemon's buffer may be lazy: ensure the persisted state is in
         // memory before counting (load is guarded/idempotent).
         await orchestrator.buffer.load();
-        return orchestrator.buffer.entryCounts();
+        const counts = orchestrator.buffer.entryCounts();
+        // buffer.load() is one-shot: sessions another process persists after
+        // the first load never reach entryCounts(). Union the freshly
+        // persisted view each tick (per-key max — in-memory turns may be
+        // newer than the last flush, persisted rows may be sessions this
+        // process never loaded).
+        // peekBufferCounts, not loadBuffer/peekBuffer: discovery needs only
+        // per-key turn counts — reading whole session entries decrypts and
+        // parses every buffered body on every tick.
+        const persisted = await orchestrator.storage.peekBufferCounts();
+        for (const [key, held] of persisted) {
+          const current = counts.get(key);
+          counts.set(
+            key,
+            current === undefined
+              ? held
+              : {
+                  turns: Math.max(current.turns, held.turns),
+                  retainedTurns: Math.max(current.retainedTurns, held.retainedTurns),
+                },
+          );
+        }
+        return counts;
       },
       lease: (ownerId) => {
         const now = new Date().toISOString();

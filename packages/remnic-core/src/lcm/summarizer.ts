@@ -1,4 +1,5 @@
 import { summarizeContextPure, type SummarizeFn } from "../context-summary.js";
+import { preserveEpistemicQualifiersInCompaction } from "./epistemic-compaction-tags.js";
 import { estimateTokens } from "./archive.js";
 import type { LcmArchive, LcmMessage } from "./archive.js";
 import type { LcmDag } from "./dag.js";
@@ -88,17 +89,19 @@ export class LcmSummarizer {
     const targetTokens = Math.max(64, Math.ceil(inputTokens * 0.25));
 
     const summary = await this.summarizeWithEscalation(combinedText, targetTokens);
+    const summaryText = preserveEpistemicQualifiersInCompaction(summary.text, [combinedText]);
 
     this.dag.insertNode({
       id: generateNodeId(),
       session_id: sessionId,
       depth: 0,
       parent_id: null,
-      summary_text: summary.text,
-      token_count: estimateTokens(summary.text),
+      summary_text: summaryText,
+      token_count: estimateTokens(summaryText),
       msg_start: messages[0].turn_index,
       msg_end: messages[messages.length - 1].turn_index,
       escalation: summary.escalation,
+      fallback_reason: summary.fallbackReason,
     });
 
     return true;
@@ -127,6 +130,8 @@ export class LcmSummarizer {
         const targetTokens = Math.max(64, Math.ceil(inputTokens * 0.25));
 
         const summary = await this.summarizeWithEscalation(combinedText, targetTokens);
+        const sourceTexts = batch.map((n) => n.summary_text);
+        const summaryText = preserveEpistemicQualifiersInCompaction(summary.text, sourceTexts);
 
         this.dag.insertNode(
           {
@@ -134,11 +139,12 @@ export class LcmSummarizer {
             session_id: sessionId,
             depth: depth + 1,
             parent_id: null,
-            summary_text: summary.text,
-            token_count: estimateTokens(summary.text),
+            summary_text: summaryText,
+            token_count: estimateTokens(summaryText),
             msg_start: batch[0].msg_start,
             msg_end: batch[batch.length - 1].msg_end,
             escalation: summary.escalation,
+            fallback_reason: summary.fallbackReason,
           },
           batch.map((n) => n.id),
         );
@@ -157,14 +163,23 @@ export class LcmSummarizer {
   private async summarizeWithEscalation(
     text: string,
     targetTokens: number,
-  ): Promise<{ text: string; escalation: number }> {
+  ): Promise<{
+    text: string;
+    escalation: number;
+    fallbackReason: string | null;
+  }> {
     const { deterministicMaxTokens, telemetryPrefilterEnabled } = this.config;
     const result = await summarizeContextPure(text, targetTokens, "auto", {
       llm: this.summarizeFn,
       deterministicMaxTokens,
       telemetryPrefilterEnabled,
     });
-    return { text: result.text, escalation: result.escalation ?? 2 };
+    const escalation = result.escalation ?? 2;
+    const fallbackReason =
+      result.method === "deterministic" && result.fallback
+        ? (result.fallbackReason ?? null)
+        : null;
+    return { text: result.text, escalation, fallbackReason };
   }
 }
 

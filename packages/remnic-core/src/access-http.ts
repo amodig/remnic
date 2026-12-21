@@ -1,4 +1,6 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import { allReadableMemorySearchArgs } from "./access-memory-search-fanout.js";
+import { resolveTemporalPin } from "./access-temporal-pins.js";
 import { randomUUID, timingSafeEqual } from "node:crypto";
 import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
@@ -8,9 +10,10 @@ import { gunzipSync } from "node:zlib";
 import { currentCorrelationId, runWithCorrelationId } from "./access-correlation.js";
 import { log } from "./logger.js";
 import { respondBufferAdmissionError } from "./access-http-admission.js";
-import { qmdWriterAdminAction } from "./access-http-qmd-writers.js";
+import { handleQmdWriterAdmin } from "./access-http-qmd-writers.js";
 import { resolveNamespaceCapabilities } from "./capabilities.js";
 import { WriteRateLimiter, type WriteRateLimitReservation } from "./write-rate-limiter.js";
+import { startEngramAccessHttpLagMonitor } from "./event-loop-lag.js";
 import { abortError, isAbortError } from "./abort-error.js";
 import { BriefingTimeoutError } from "./briefing-deadline.js";
 import { EngramAccessForbiddenError } from "./access-errors.js";
@@ -28,9 +31,9 @@ import {
   respondOfflineSnapshotStream,
 } from "./access-http-offline-stream.js";
 import { peerManifestRevision } from "./reconcile/manifest.js";
-import { nonEmptyQueryParam, optionalNamespaceKindQueryParam, optionalQueryString, positiveIntQueryParam } from "./access-http-query.js";
+import { genericMcpNamespace, nonEmptyQueryParam, optionalNamespaceKindQueryParam, optionalQueryString, positiveIntQueryParam } from "./access-http-query.js";
 import { CorrectionContractError } from "./correction/correction-contract.js";
-import { respondWearablesErrorGlue } from "./wearables/http-glue.js"; import { respondMeetingsList, respondMeetingsGet, respondMeetingsBuild } from "./meetings/http-glue.js"; import { respondLocationStatus, respondLocationCheck, respondLocationSync, respondLocationBackfill, respondLocationDay } from "./location/http-glue.js"; import { respondStandup } from "./standup/http-glue.js"; import { respondDeepRecall } from "./deep-recall-http-glue.js"; import { maybeRespondRecallNavigation } from "./recall-navigation-http-glue.js"; import { maybeRespondMemoryBrowse } from "./memory-browse-http-glue.js";
+import { respondWearablesErrorGlue } from "./wearables/http-glue.js"; import { respondMeetingsList, respondMeetingsGet, respondMeetingsBuild } from "./meetings/http-glue.js"; import { respondLocationStatus, respondLocationCheck, respondLocationSync, respondLocationBackfill, respondLocationDay } from "./location/http-glue.js"; import { respondStandup } from "./standup/http-glue.js"; import { respondDeepRecall } from "./deep-recall-http-glue.js"; import { maybeRespondRecallNavigation } from "./recall-navigation-http-glue.js"; import { maybeRespondMemoryBrowse } from "./memory-browse-http-glue.js"; import { maybeRespondMemoryLearning } from "./memory-learning-http-glue.js";
 import { EngramMcpServer, MCP_SUPPORTED_PROTOCOL_VERSIONS } from "./access-mcp.js";
 import { handleMcpGetSse } from "./access-mcp-sse.js";
 import { validateRequest, type SchemaName, type SchemaTypeFor } from "./access-schema.js";
@@ -79,6 +82,7 @@ import { cleanupExpiredChatSessions, enforceChatSessionNamespace } from "./chat/
 import { isDefaultReviewNamespace, listPairs, readPair } from "./contradiction/contradiction-review.js";
 import { isValidResolutionVerb, executeResolution } from "./contradiction/resolution.js";
 import { RelayMissionStoreError } from "./relay/mission.js";
+import { buildRecallOperationContext, buildRecallTransportEnvelope, RecallFastPath, respondAccessRecallWithFastPath } from "./recall-fast-path.js";
 import { ReviewDeckAccessHttpBase } from "./review/review-deck-http-base.js";
 import { serializeInlineScriptValue } from "./inline-script.js";
 import { toDottedRemnicName } from "./access-mcp-tool-names.js";
@@ -87,12 +91,6 @@ import type {
   AccessHttpReadinessState,
   EngramAccessHttpServerOptions,
   EngramAccessHttpServerStatus,
-  RemnicAdminHarnessStatus,
-  RemnicAdminModelOption,
-  RemnicAdminFeatureStatus,
-  RemnicAdminConfigStatus,
-  RemnicAdminDashboardStatus,
-  RemnicAdminConfigPatch,
   RemnicAdminControls,
 } from "./access-http-types.js";
 export type {
@@ -348,6 +346,9 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
    */
   private chatTtlTimer: NodeJS.Timeout | null = null;
 
+  private readonly recallFastPath = new RecallFastPath();
+  private lagMonitorStop: (() => void) | null = null;
+
   constructor(options: EngramAccessHttpServerOptions) {
     super();
     this.service = options.service;
@@ -358,6 +359,7 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
     this.authTokensGetter = options.authTokensGetter;
     this.authTokenEntriesGetter = options.authTokenEntriesGetter;
     this.tokenPathPolicy = options.tokenPathPolicy;
+    this.recallFastPath.applyTtlOption(options.recallFastPathTtlMs);
     this.authenticatedPrincipal = options.principal?.trim() || undefined;
     this.stopGraceMs = Number.isFinite(options.stopGraceMs) ? Math.max(0, Math.floor(options.stopGraceMs ?? 10_000)) : 10_000;
     this.maxBodyBytes = Number.isFinite(options.maxBodyBytes)
@@ -383,6 +385,7 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
       citationsEnabled: options.citationsEnabled,
       citationsAutoDetect: options.citationsAutoDetect,
       emitLegacyTools: options.emitLegacyTools,
+      toolProfile: options.mcpToolProfile,
       codingDecisionVisible: this.service.decisionRecordSurfaceVisible,
       architectureCardVisible: this.service.architectureCardSurfaceVisible,
       codegraphVisible: this.service.codegraphSurfaceVisible,
@@ -505,6 +508,9 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
     // are no-ops when chat is disabled (no TTL configured).
     this.scheduleChatSessionTtlSweep();
 
+    this.lagMonitorStop?.();
+    this.lagMonitorStop = startEngramAccessHttpLagMonitor();
+
     return this.status();
   }
 
@@ -516,6 +522,9 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
       clearInterval(this.chatTtlTimer);
       this.chatTtlTimer = null;
     }
+    this.lagMonitorStop?.();
+    this.lagMonitorStop = null;
+    this.recallFastPath.clear();
     const server = this.server;
     this.server = null;
     this.boundPort = 0;
@@ -888,17 +897,10 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
       return;
     }
 
-    const writerAction = qmdWriterAdminAction(req.method, pathname);
-    if (writerAction) {
-      // Connector credentials can be unrestricted too; only the configured primary bearer owns this switch.
+    if (handleQmdWriterAdmin(req.method, pathname, res, () => {
       const matched = this.resolveMatchedEntry(req, pathname);
-      if (!this.authToken || !matched || !this.timingSafeStringEqual(matched.token, this.authToken)) {
-        throw new EngramAccessForbiddenError("QMD writer control requires the primary operator token");
-      }
-      res.setHeader("cache-control", "no-store");
-      return this.respondJson(res, 200, writerAction());
-    }
-
+      return !!this.authToken && !!matched && this.timingSafeStringEqual(matched.token, this.authToken);
+    }, status => this.respondJson(res, 200, status))) return;
     if (
       req.method === "GET" &&
       (pathname === "/engram/v1/admin/dashboard" || pathname === "/remnic/v1/admin/dashboard")
@@ -958,18 +960,11 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
       this.enforceTokenOp("memory_search"); // boundary dispatch (issue #1525)
       const operation = getOperation("memory_search");
       if (!operation) throw new EngramAccessInputError("access-boundary: operation not registered: memory_search");
-      // The body `namespace` is user-controlled, so it must pass the same
-      // effective-namespace allow-list gate as every other namespace-scoped
-      // route (issue #1850 finding 2); the authenticated principal — never a
-      // client-supplied value — then scopes the readable namespace fan-out.
-      const body = this.gatedBodyNamespace(req, await this.readJsonBody(req));
-      // memory_search is a FAN-OUT: an absent namespace searches everything
-      // the principal can read. A namespace-scoped bearer may read fewer
-      // namespaces than its principal, so leaving it absent would return
-      // results the token was never authorized for. The allow-list gate above
-      // already proved the server default is permitted for such a token, so
-      // binding the effective namespace explicitly is both safe and closed.
-      if (body.namespace === undefined && tokenCapabilityStore.getStore()?.namespaces !== undefined) {
+      // The explicit wide route intersects the bearer and principal permissions per namespace.
+      const rawBody = await this.readJsonBody(req);
+      const all = allReadableMemorySearchArgs.safeParse(rawBody).success;
+      const body = all ? rawBody : this.gatedBodyNamespace(req, rawBody);
+      if (!all && body.namespace === undefined && tokenCapabilityStore.getStore()?.namespaces !== undefined) {
         body.namespace = this.service.configRef?.defaultNamespace ?? "";
       }
       const output = (await operation.run(body, {
@@ -991,26 +986,19 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
       // silently overridden by a stale URL.  CLAUDE.md rule 51: invalid
       // query-param values throw, never fall back silently.
       const disclosure = this.resolveRecallDisclosure(body.disclosure, parsed);
-      // Issue #680 — historical recall pin (`asOf`). Body field wins
-      // over `?as_of=` query param. Empty query is rejected only when
-      // the body didn't supply a valid pin (codex P2 + cursor Medium).
-      const asOfQueryRaw = parsed.searchParams.get("as_of");
-      const bodyHasAsOf =
-        typeof body.asOf === "string" && body.asOf.length > 0;
-      if (
-        !bodyHasAsOf &&
-        asOfQueryRaw !== null &&
-        asOfQueryRaw.length === 0
-      ) {
-        throw new EngramAccessInputError(
-          "as_of must be a non-empty timestamp (got empty value)",
-        );
-      }
-      const asOf =
-        body.asOf ??
-        (asOfQueryRaw !== null && asOfQueryRaw.length > 0
-          ? asOfQueryRaw
-          : undefined);
+      // Issue #680 historical recall pin (`asOf`) and `as_of_ts` ingestion
+      // rewind: body field wins over the query param; shared resolution
+      // lives in access-temporal-pins (codex P2 + cursor Medium).
+      const asOf = resolveTemporalPin(
+        parsed.searchParams.get("as_of"),
+        body.asOf,
+        "as_of",
+      );
+      const asOfTs = resolveTemporalPin(
+        parsed.searchParams.get("as_of_ts"),
+        body.asOfTs,
+        "as_of_ts",
+      );
       // Tag filter (issue #689). Body presence wins over query params
       // — explicit `tags: []` in body clears the filter even with
       // stale `?tag=` URLs.
@@ -1074,24 +1062,32 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
       if (!op) {
         throw new EngramAccessInputError("access-boundary: operation not registered: recall");
       }
-      const output = (await op.run(
-        {
-          ...body,
-          namespace: this.resolveNamespace(req, body.namespace),
-          ...(disclosure !== undefined ? { disclosure } : {}),
-          ...(asOf !== undefined ? { asOf } : {}),
-          ...(tags !== undefined ? { tags } : {}),
-          ...(tagMatch !== undefined ? { tagMatch } : {}),
-          ...(includeLowConfidence ? { includeLowConfidence: true } : {}),
+      const principal = this.resolveRequestPrincipal(req);
+      const connector = this.resolveConnector(req);
+      const recallEnvelope = buildRecallTransportEnvelope(body, this.resolveNamespace(req, body.namespace), {
+        disclosure,
+        asOf,
+        asOfTs,
+        tags,
+        tagMatch,
+        includeLowConfidence,
+      });
+      await respondAccessRecallWithFastPath({
+        recallFastPath: this.recallFastPath,
+        service: this.service,
+        body,
+        recallEnvelope,
+        principal,
+        connector,
+        namespacesEnabled: Boolean(this.service.configRef && resolveNamespaceCapabilities(this.service.configRef).namespaces),
+        res,
+        respondJson: (r, status, payload) => this.respondJson(r, status, payload),
+        runRecall: async () => {
+          // SAFETY: recall op returns { result: EngramAccessRecallResponse }.
+          const output = (await op.run(recallEnvelope, buildRecallOperationContext(this.service, principal, connector, abortSignal))) as { result: EngramAccessRecallResponse };
+          return output.result;
         },
-        {
-          service: this.service,
-          authenticatedPrincipal: this.resolveRequestPrincipal(req),
-          sourceConnector: this.resolveConnector(req),
-          ...(abortSignal ? { abortSignal } : {}),
-        },
-      )) as { result: EngramAccessRecallResponse };
-      this.respondJson(res, 200, output.result);
+      });
       return;
     }
 
@@ -1114,8 +1110,7 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
         authenticatedPrincipal: this.resolveRequestPrincipal(req),
         remote: true,
       });
-      this.respondJson(res, 200, { ok: true });
-      return;
+      this.recallFastPath.invalidate(); this.respondJson(res, 200, { ok: true }); return;
     }
 
     if (
@@ -1284,7 +1279,6 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
       return;
     }
 
-
     if (
       req.method === "POST" &&
       (pathname === "/engram/v1/offline-sync/snapshot" || pathname === "/remnic/v1/offline-sync/snapshot")
@@ -1365,30 +1359,30 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
       const bytes = this.readRequiredIntegerHeader(req, "x-remnic-file-bytes");
       const offset = this.readOptionalIntegerHeader(req, "x-remnic-chunk-offset") ?? 0;
       const content = await this.readBinaryBody(req, OFFLINE_SYNC_FILE_CONTENT_MAX_CHUNK_BYTES);
-      const result = await this.service.offlineSyncApplyFileContent({
-        namespace: this.resolveNamespace(
-          req,
-          namespaceParam && namespaceParam.length > 0 ? namespaceParam : undefined,
-        ),
-        principal: this.resolveRequestPrincipal(req),
-        includeTranscripts: this.parseOptionalBooleanHeader(
-          req,
-          "x-remnic-include-transcripts",
-          true,
-        ),
-        sourceId: this.readRequiredDecodedHeader(req, "x-remnic-source-id"),
-        path: this.readRequiredDecodedHeader(req, "x-remnic-file-path"),
-        sha256: this.readRequiredHeader(req, "x-remnic-file-sha256"),
-        bytes,
-        mtimeMs: this.readRequiredNumberHeader(req, "x-remnic-file-mtime-ms"),
-        offset,
-        baseSha256: this.readOptionalHeader(req, "x-remnic-base-sha256"),
-        content,
-      });
-      this.respondJson(res, 200, result);
-      return;
+      const result = await this.recallFastPath.runDurableMutation(() =>
+        this.service.offlineSyncApplyFileContent({
+          namespace: this.resolveNamespace(
+            req,
+            namespaceParam && namespaceParam.length > 0 ? namespaceParam : undefined,
+          ),
+          principal: this.resolveRequestPrincipal(req),
+          includeTranscripts: this.parseOptionalBooleanHeader(
+            req,
+            "x-remnic-include-transcripts",
+            true,
+          ),
+          sourceId: this.readRequiredDecodedHeader(req, "x-remnic-source-id"),
+          path: this.readRequiredDecodedHeader(req, "x-remnic-file-path"),
+          sha256: this.readRequiredHeader(req, "x-remnic-file-sha256"),
+          bytes,
+          mtimeMs: this.readRequiredNumberHeader(req, "x-remnic-file-mtime-ms"),
+          offset,
+          baseSha256: this.readOptionalHeader(req, "x-remnic-base-sha256"),
+          content,
+        }),
+      );
+      this.respondJson(res, 200, result); return;
     }
-
 
     if (
       req.method === "POST" &&
@@ -1422,14 +1416,15 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
     ) {
       this.enforceTokenOp("offline_sync_apply"); // boundary dispatch (issue #1525)
       const body = await this.readValidatedBody(req, "offlineSyncApply", OFFLINE_SYNC_APPLY_MAX_BODY_BYTES);
-      const result = await this.service.offlineSyncApply({
-        namespace: this.resolveNamespace(req, body.namespace),
-        principal: this.resolveRequestPrincipal(req),
-        changeset: body.changeset,
-        returnCurrentFiles: body.returnCurrentFiles,
-      });
-      this.respondJson(res, 200, result);
-      return;
+      const result = await this.recallFastPath.runDurableMutation(() =>
+        this.service.offlineSyncApply({
+          namespace: this.resolveNamespace(req, body.namespace),
+          principal: this.resolveRequestPrincipal(req),
+          changeset: body.changeset,
+          returnCurrentFiles: body.returnCurrentFiles,
+        }),
+      );
+      this.respondJson(res, 200, result); return;
     }
 
     if (req.method === "POST" && pathname === "/engram/v1/recall/explain") {
@@ -1571,10 +1566,12 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
         );
       }
       try {
-        const summaries = await this.service.wearablesSync({ source, date, days, signal: abortSignal, forceMemories: body.forceMemories === true, ...this.wearablesScope(req, optionalQueryString(body.namespace, "namespace"), optionalQueryString(body.sessionKey, "sessionKey")) });
+        const summaries = await this.recallFastPath.runDurableMutation(() =>
+          this.service.wearablesSync({ source, date, days, signal: abortSignal, forceMemories: body.forceMemories === true, ...this.wearablesScope(req, optionalQueryString(body.namespace, "namespace"), optionalQueryString(body.sessionKey, "sessionKey")) }),
+        );
         this.respondJson(res, 200, { summaries });
       } catch (err) {
-        if (this.respondWearablesError(res, err)) return;
+        if (err instanceof Error && this.respondWearablesError(res, err)) return;
         throw err;
       }
       return;
@@ -1596,7 +1593,7 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
         const transcripts = await this.service.wearablesTranscriptDay({ date, source: sourceParam && sourceParam.length > 0 ? sourceParam : undefined, ...this.wearablesScope(req, parsed.searchParams.get("namespace") ?? undefined, parsed.searchParams.get("sessionKey") ?? undefined) });
         this.respondJson(res, 200, { transcripts });
       } catch (err) {
-        if (this.respondWearablesError(res, err)) return;
+        if (err instanceof Error && this.respondWearablesError(res, err)) return;
         throw err;
       }
       return;
@@ -1618,7 +1615,7 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
         const results = await this.service.wearablesTranscriptSearch({ query: queryParam, source: nonEmptyQueryParam(parsed.searchParams.get("source")), from: nonEmptyQueryParam(parsed.searchParams.get("from")), to: nonEmptyQueryParam(parsed.searchParams.get("to")), limit: positiveIntQueryParam(parsed.searchParams.get("limit"), "limit"), ...this.wearablesScope(req, parsed.searchParams.get("namespace") ?? undefined, parsed.searchParams.get("sessionKey") ?? undefined) });
         this.respondJson(res, 200, { results });
       } catch (err) {
-        if (this.respondWearablesError(res, err)) return;
+        if (err instanceof Error && this.respondWearablesError(res, err)) return;
         throw err;
       }
       return;
@@ -1633,7 +1630,7 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
         const memories = await this.service.wearablesTranscriptMemories({ source: nonEmptyQueryParam(parsed.searchParams.get("source")), date: nonEmptyQueryParam(parsed.searchParams.get("date")), limit: positiveIntQueryParam(parsed.searchParams.get("limit"), "limit"), ...this.wearablesScope(req, parsed.searchParams.get("namespace") ?? undefined, parsed.searchParams.get("sessionKey") ?? undefined) });
         this.respondJson(res, 200, { memories });
       } catch (err) {
-        if (this.respondWearablesError(res, err)) return;
+        if (err instanceof Error && this.respondWearablesError(res, err)) return;
         throw err;
       }
       return;
@@ -1647,7 +1644,7 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
     if (req.method === "GET" && meetingGetEngram) { this.enforceTokenOp("meetings_get"); await respondMeetingsGet(res, this.respondJson.bind(this), this.service, meetingGetEngram[1] ?? "", this.wearablesScope(req, parsed.searchParams.get("namespace") ?? undefined, parsed.searchParams.get("sessionKey") ?? undefined)); return; }
     const meetingGetRemnic = /^\/remnic\/v1\/meetings\/([^/]+)$/.exec(pathname); if (req.method === "GET" && meetingGetRemnic) { this.enforceTokenOp("meetings_get"); await respondMeetingsGet(res, this.respondJson.bind(this), this.service, meetingGetRemnic[1] ?? "", this.wearablesScope(req, parsed.searchParams.get("namespace") ?? undefined, parsed.searchParams.get("sessionKey") ?? undefined)); return; }
     if (req.method === "POST" && (pathname === "/engram/v1/recall/deep" || pathname === "/remnic/v1/recall/deep")) { this.enforceTokenOp("deep_recall"); await respondDeepRecall(req, res, this.respondJson.bind(this), this.readJsonBody.bind(this), this.service, (ns, sk) => this.wearablesScope(req, ns ?? parsed.searchParams.get("namespace") ?? undefined, sk ?? parsed.searchParams.get("sessionKey") ?? undefined), abortSignal); return; }
-    if (await maybeRespondRecallNavigation(req, res, pathname, req.method, (op) => this.enforceTokenOp(op), this.respondJson.bind(this), this.readJsonBody.bind(this), this.service, (ns, sk) => this.wearablesScope(req, ns ?? parsed.searchParams.get("namespace") ?? undefined, sk ?? parsed.searchParams.get("sessionKey") ?? undefined))) return; if (await maybeRespondMemoryBrowse(req, res, pathname, req.method, (op) => this.enforceTokenOp(op), this.respondJson.bind(this), this.readJsonBody.bind(this), this.service, (ns) => this.wearablesScope(req, ns ?? parsed.searchParams.get("namespace") ?? undefined))) return;
+    if (await maybeRespondRecallNavigation(req, res, pathname, req.method, (op) => this.enforceTokenOp(op), this.respondJson.bind(this), this.readJsonBody.bind(this), this.service, (ns, sk) => this.wearablesScope(req, ns ?? parsed.searchParams.get("namespace") ?? undefined, sk ?? parsed.searchParams.get("sessionKey") ?? undefined))) return; if (await maybeRespondMemoryBrowse(req, res, pathname, req.method, (op) => this.enforceTokenOp(op), this.respondJson.bind(this), this.readJsonBody.bind(this), this.service, (ns) => this.wearablesScope(req, ns ?? parsed.searchParams.get("namespace") ?? undefined))) return; if (await maybeRespondMemoryLearning(req, res, pathname, req.method, (op) => this.enforceTokenOp(op), this.respondJson.bind(this), this.readJsonBody.bind(this), this.service, (ns, sk) => this.wearablesScope(req, ns ?? parsed.searchParams.get("namespace") ?? undefined, sk ?? parsed.searchParams.get("sessionKey") ?? undefined), { enforceQuota: () => this.ensureWriteRateLimitAvailable(req), recordHit: () => this.recordWriteRateLimitHit(req), runDurableMutation: (fn) => this.recallFastPath.runDurableMutation(fn) })) return;
     // Location sync surfaces (issue #2047): thin branches; bodies + boundary dispatch live in location/http-glue.ts.
     if (req.method === "GET" && (pathname === "/engram/v1/location/status" || pathname === "/remnic/v1/location/status")) {
       this.enforceTokenOp("location_status"); await respondLocationStatus(res, this.respondJson.bind(this), this.service); return; }
@@ -1850,7 +1847,7 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
       })) as { result: EngramAccessWriteResponse };
       const response = output.result;
       if (this.shouldCountWriteRateLimit(response as { dryRun?: boolean; idempotencyReplay?: boolean })) {
-        this.recordWriteRateLimitHit(req);
+        this.recordWriteRateLimitHit(req, "full");
       }
       this.respondJson(res, this.writeResponseStatus(response), response);
       return;
@@ -1936,6 +1933,8 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
       });
       return;
     }
+
+    if (req.method === "POST" && (pathname === "/engram/v1/watchdog" || pathname === "/engram/v1/watchdog/rules")) { await (await import("./access-http-watchdog.js")).respondWatchdogHttp(pathname, { gatedBody: this.gatedBodyNamespace(req, await this.readJsonBody(req)), service: this.service, principal: this.resolveRequestPrincipal(req), respondJson: (status, payload) => this.respondJson(res, status, payload), quota: { enforce: () => this.ensureWriteRateLimitAvailable(req), recordHit: () => this.recordWriteRateLimitHit(req) }, abortSignal }); return; }
 
     // ── Correction Contract (issue #1580) — plan / apply / pending ─────────
     // All three routes dispatch through the boundary operations so schema
@@ -2457,12 +2456,11 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
         // new memory directly to the resolved namespace storage, bypassing the
         // extraction write path. Record it so QMD maintenance / writtenSince
         // don't miss the write. Best-effort and failure-tolerant.
-        onMergedMemoryWritten: (namespace, storageDir) => {
+        onMergedMemoryWritten: (_namespace, _storageDir) => {
           // #1522: catalog touch handled at the storage chokepoint.
         },
       });
-      this.respondJson(res, 200, result);
-      return;
+      this.recallFastPath.invalidate(); this.respondJson(res, 200, result); return;
     }
 
     // Graph snapshot (issue #691 PR 2/5) — read-only adjacency view used by
@@ -2794,8 +2792,7 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
             authenticatedPrincipal: this.resolveRequestPrincipal(req),
             sourceConnector: this.resolveConnector(req),
           })) as { result: unknown };
-          this.respondJson(res, 200, output.result);
-          return;
+          this.recallFastPath.invalidate(); this.respondJson(res, 200, output.result); return;
         }
         const op = getOperation("peer_delete"); // boundary dispatch (issue #1525)
         if (!op) throw new EngramAccessInputError("access-boundary: operation not registered: peer_delete");
@@ -2805,8 +2802,7 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
           authenticatedPrincipal: this.resolveRequestPrincipal(req),
           sourceConnector: this.resolveConnector(req),
         })) as { result: unknown };
-        this.respondJson(res, 200, output.result);
-        return;
+        this.recallFastPath.invalidate(); this.respondJson(res, 200, output.result); return;
       }
 
       this.respondJson(res, 405, { error: "method_not_allowed", code: "method_not_allowed" });
@@ -3298,6 +3294,7 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
             writeRateLimitRecorded = true;
             supportPassportQuota?.commit();
             supportPassportQuota = undefined;
+            this.recallFastPath.invalidateForMcpTool(toolName);
           }
       : undefined;
     if (isMcpWrite && !observeSelfEnforcesQuota) {
@@ -3311,32 +3308,43 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
     })();
     const mcpCorrelationId = currentCorrelationId() ?? randomUUID();
     const requestIdentity = this.resolveRequestIdentity(req);
+    let namespaceOverride = requestIdentity.namespace;
     // Per-token namespace enforcement on the MCP dispatch path (issue #1850
     // finding 1): MCP `tools/call` previously never applied the namespace
     // allow-list, so a namespace-scoped bearer could reach another tenant via
     // tool args or the adapter `namespaceOverride`. Run the SAME effective-
     // namespace chokepoint the REST surface runs. The effective namespace is
-    // the explicit tool arg, else the adapter override, else the server
-    // default (op.run with no namespace reaches the default tenant). Only
-    // namespace-scoped tools are gated — namespace-agnostic tools (peer/
-    // wearables) stay ungated, matching the REST surface. Fail closed (403)
-    // BEFORE op.run; no-op for unrestricted tokens.
-    if (request.method === "tools/call" && this.mcpServer.toolAcceptsNamespace(toolName)) {
+    // the explicit tool arg, else the adapter override, else (#3811) the
+    // X-Engram-Namespace header for unrecognized generic HTTP clients, else
+    // the server default (op.run with no namespace reaches the default
+    // tenant). Only namespace-scoped tools are gated - namespace-agnostic
+    // tools (peer/wearables) stay ungated, matching the REST surface. Fail
+    // closed (403) BEFORE op.run; no-op for unrestricted tokens. The header
+    // supplies a per-request default only - never a principal or session -
+    // and is honored only when namespaces are enabled and no adapter matched.
+    if (request.method === "tools/call" && this.mcpServer.toolAcceptsNamespace(toolName)
+      && !(toolName === "remnic.memory_search" && allReadableMemorySearchArgs.safeParse(toolArgs).success)) {
+      const config = this.service.configRef;
+      const header = req.headers["x-engram-namespace"];
       const mcpExplicitNamespace =
         toolArgs !== null && typeof toolArgs === "object" && !Array.isArray(toolArgs)
           && typeof (toolArgs as Record<string, unknown>).namespace === "string"
           && ((toolArgs as Record<string, unknown>).namespace as string).length > 0
           ? ((toolArgs as Record<string, unknown>).namespace as string)
           : undefined;
+      if (namespaceOverride === undefined && header !== undefined && config &&
+        resolveNamespaceCapabilities(config).namespaces) {
+        namespaceOverride = genericMcpNamespace(header, Object.hasOwn(toolArgs ?? {}, "namespace"), mcpExplicitNamespace);
+      }
       enforceNamespaceAllowList(
         tokenCapabilityStore.getStore(),
-        mcpExplicitNamespace ?? requestIdentity.namespace,
-        this.service.configRef?.defaultNamespace,
+        mcpExplicitNamespace ?? namespaceOverride,
+        config?.defaultNamespace,
       );
     }
     const response = await this.mcpServer.handleRequest(request, {
       principalOverride: requestIdentity.principal,
-      namespaceOverride: requestIdentity.namespace,
+      namespaceOverride,
       sessionKeyOverride: requestIdentity.sessionKey,
       sessionId,
       correlationId: mcpCorrelationId,
@@ -3372,8 +3380,9 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
         if (supportPassportQuota) {
           supportPassportQuota.commit();
           supportPassportQuota = undefined;
+          this.recallFastPath.invalidateForMcpTool(toolName);
         } else {
-          this.recordWriteRateLimitHit(req);
+          this.recordWriteRateLimitHit(req, this.recallFastPath.mcpWriteInvalidateMode(toolName));
         }
         writeRateLimitRecorded = true;
       }
@@ -3961,14 +3970,18 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
   }
 
   /** Commit a counted write at the durable boundary; consumes the request's reservation. */
-  protected recordWriteRateLimitHit(req?: IncomingMessage): void {
+  protected recordWriteRateLimitHit(
+    req?: IncomingMessage,
+    recallFastPathInvalidate: "selective" | "full" | "none" = "selective",
+  ): void {
     const pending = req ? this.pendingWriteQuotas.get(req) : undefined;
     if (pending && req) {
       this.pendingWriteQuotas.delete(req);
       pending.commit();
-      return;
+    } else {
+      this.writeLimiter.record(this.principalForRateLimit(req));
     }
-    this.writeLimiter.record(this.principalForRateLimit(req));
+    this.recallFastPath.invalidateAfterWrite(recallFastPathInvalidate);
   }
 
   /** Release an uncommitted reservation after a rejection, failure, or exempt outcome. */
@@ -4001,7 +4014,7 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
   }
 
   /** Map wearables validation errors to 400 (body lives in wearables/http-glue.ts). */
-  private respondWearablesError(res: ServerResponse, err: unknown): boolean {
+  private respondWearablesError(res: ServerResponse, err: Error): boolean {
     return respondWearablesErrorGlue(this.respondJson.bind(this), res, err);
   }
 }

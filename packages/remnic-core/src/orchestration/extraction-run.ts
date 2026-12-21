@@ -27,6 +27,7 @@ import {
 } from "../capabilities.js";
 import { parseFlexibleIsoTimestamp } from "../utils/iso-timestamp.js";
 import { tagPersistedMemories } from "../location/tagging.js";
+import { isAbortError } from "../abort-error.js";
 import { log } from "../logger.js";
 import { emitExtractionLlmFailureError, recordExtractionLlmFailure, recordExtractionLlmSuccess } from "../extraction-llm-health.js";
 import type { PluginConfig, BufferTurn, ExtractionResult, MetaState, ExtractionFailureClass } from "../types.js";
@@ -56,6 +57,8 @@ export class ExtractionDeadlineError extends Error {
  *  post-construction (buffer, extraction, storageRouter, threading). */
 export interface ExtractionRunCoordinatorDeps {
   config: PluginConfig;
+  /** Plugin-instance scope for the extraction-LLM health record (AGENTS: scope singletons per plugin ID). */
+  llmScope?: string;
   getBuffer: () => SmartBuffer;
   getExtraction: () => Pick<ExtractionEngine, "extract">;
   getStorageRouter: () => Pick<NamespaceStorageRouter, "storageFor">;
@@ -418,8 +421,8 @@ export class ExtractionRunCoordinator {
         throw new ExtractionDeadlineError(stage);
       }
     };
-    const throwIfAborted = (stage: string): void => {
-      throwIfRecallAborted(options.abortSignal, `extraction aborted (${stage})`);
+    const throwIfAborted = (stage: string, signal: AbortSignal | undefined = options.abortSignal): void => {
+      throwIfRecallAborted(signal, `extraction aborted (${stage})`);
     };
     const runPassiveCapture = async (
       captureTurns: readonly BufferTurn[],
@@ -689,7 +692,11 @@ export class ExtractionRunCoordinator {
           throwIfDeadlineExceeded(phase);
         }
         if (operationSignal?.aborted) {
-          throwIfAborted(phase);
+          // Throw for the signal this guard just tested (extractionAbortSignal,
+          // which also carries the deadline/shutdown signals), not only the
+          // caller's raw signal — otherwise an aborted run proceeds and starts
+          // the phase's operation anyway.
+          throwIfAborted(phase, operationSignal);
         }
         return await raceRecallAbort(
           operation(),
@@ -794,6 +801,9 @@ export class ExtractionRunCoordinator {
         }
       } catch (err) {
         if (err instanceof ExtractionDeadlineError) throw err;
+        // An aborted run (force-flush preemption, shutdown) stops here instead
+        // of continuing fail-open into the extract call with a dead signal.
+        if (isAbortError(err)) throw err;
         // Fail-open: a gate error must never block extraction.
         log.warn("runExtraction: extraction retry gate check failed; proceeding (fail-open)", err);
       }
@@ -918,13 +928,14 @@ export class ExtractionRunCoordinator {
     // Issue #3140: surface extraction-LLM outages on /health and as an
     // ERROR-level deduplicated event; a later success clears the failure.
     if (extractionFailure) {
-      recordExtractionLlmFailure(extractionFailure);
-      emitExtractionLlmFailureError(extractionFailure, result.extractionFailureClass);
+      const llmScope = this.deps.llmScope;
+      recordExtractionLlmFailure(extractionFailure, Date.now(), llmScope);
+      emitExtractionLlmFailureError(extractionFailure, result.extractionFailureClass, Date.now(), llmScope);
     } else if (result.extractionSkippedReason !== undefined) {
       // Prefiltered batch: no LLM was contacted, so we cannot confirm or deny
       // reachability. Do not clear the outage state.
     } else {
-      recordExtractionLlmSuccess();
+      recordExtractionLlmSuccess(this.deps.llmScope);
     }
     let recordedRetryFailure = false;
     let deadLetteredWindow = false;

@@ -2,8 +2,9 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import os from "node:os";
 import path from "node:path";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { StorageManager } from "@remnic/core/storage";
+import { decryptMemoryDirToPlaintext, migrateMemoryDirToEncrypted } from "@remnic/core/secure-store/index";
 
 test("artifact cache supports immediate recall for newly written artifacts", async () => {
   const dir = await mkdtemp(path.join(os.tmpdir(), "openclaw-engram-artifact-cache-"));
@@ -165,4 +166,119 @@ test("writeArtifact rejects unsafe sanitized content", async () => {
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test("artifact restart, peer writes and edits read only changed files and live matches", async t => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "artifact-index-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const writer = new StorageManager(dir);
+  await writer.ensureDirectories();
+  await writer.writeArtifact("unrelated grocery list");
+  await writer.writeArtifact("deploy runbook", { tags: ["rollback"] });
+  const [original] = await writer.searchArtifacts("rollback", 1);
+  assert.ok(original);
+
+  const reader = new StorageManager(dir);
+  const reads = t.mock.method(reader, "readMemoryByPath");
+  assert.equal((await reader.searchArtifacts("rollback", 1))[0]?.path, original.path);
+  assert.deepEqual(reads.mock.calls.map(c => c.arguments[0]), [original.path]);
+  const added = await writer.writeArtifact("new deployment checklist");
+  reads.mock.resetCalls();
+  assert.deepEqual(await reader.searchArtifacts("absent", 10), []);
+  assert.deepEqual(reads.mock.calls.map(c => path.basename(c.arguments[0])), [`${added}.md`]);
+
+  const raw = await readFile(original.path, "utf8");
+  await writeFile(original.path, raw.replace("runbook", "hotfixes"));
+  const restarted = new StorageManager(dir);
+  const refreshed = t.mock.method(restarted, "readMemoryByPath");
+  assert.equal((await restarted.searchArtifacts("hotfixes", 1))[0]?.path, original.path);
+  assert.ok(refreshed.mock.calls.every(c => c.arguments[0] === original.path));
+  await rm(original.path);
+  assert.deepEqual(await new StorageManager(dir).searchArtifacts("hotfixes", 1), []);
+});
+
+test("artifact refresh reuses stable rows when a peer writes during a scan", async t => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "artifact-race-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const store = new StorageManager(dir);
+  await store.ensureDirectories();
+  const seed = await store.writeArtifact("baseline deployment");
+  const read = store.readMemoryByPath.bind(store);
+  let seedReads = 0;
+  t.mock.method(store, "readMemoryByPath", async (file: string) => {
+    if (file.endsWith(`${seed}.md`) && ++seedReads === 1) await store.writeArtifact("concurrent update");
+    return read(file);
+  });
+  assert.equal((await store.searchArtifacts("concurrent", 5)).length, 1);
+  assert.equal(seedReads, 1);
+});
+
+test("artifact tokens use secure storage and cannot authorize reads after lock", async t => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "artifact-secure-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const store = new StorageManager(dir);
+  await store.ensureDirectories();
+  await store.setSecureStoreKeyAndWait(Buffer.alloc(32, 7));
+  await store.writeArtifact("confidentialtoken release");
+  assert.equal((await store.searchArtifacts("confidentialtoken", 1)).length, 1);
+  const index = await readFile(path.join(dir, ".remnic", "artifact-tokens-v1.json"));
+  assert.equal(index.includes("confidentialtoken"), false);
+  store.setSecureStoreKey(null);
+  await assert.rejects(store.searchArtifacts("confidentialtoken", 1), { name: "SecureStoreLockedError" });
+});
+
+test("corrupt index falls back and a symlink substituted for a warm hit is never opened", async t => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "artifact-link-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const writer = new StorageManager(dir);
+  await writer.ensureDirectories();
+  await writer.writeArtifact("example deployment");
+  await writer.searchArtifacts("deployment", 1);
+  await writeFile(path.join(dir, ".remnic", "artifact-tokens-v1.json"), "not json");
+  const reader = new StorageManager(dir);
+  const [hit] = await reader.searchArtifacts("deployment", 1);
+  assert.ok(hit);
+  await rm(hit.path);
+  await symlink(path.join(dir, "profile.md"), hit.path);
+  t.mock.method(reader, "readMemoryByPath", () => assert.fail("must not follow a symlink"));
+  assert.deepEqual(await reader.searchArtifacts("deployment", 1), []);
+});
+
+test("secure-store migration protects existing artifact tokens in root and namespace stores", async t => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "artifact-migration-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const key = Buffer.alloc(32, 9);
+  const indexes = new Map<string, Buffer>();
+  for (const root of [dir, path.join(dir, "namespaces", "team")]) {
+    const store = new StorageManager(root);
+    await store.ensureDirectories();
+    await store.writeArtifact("confidentialtoken launch");
+    await store.searchArtifacts("launch", 1);
+    const file = path.join(root, ".remnic", "artifact-tokens-v1.json");
+    const before = await readFile(file);
+    assert.ok(before.includes("confidentialtoken"));
+    indexes.set(file, before);
+  }
+  assert.deepEqual((await migrateMemoryDirToEncrypted(dir, key)).errors, []);
+  for (const file of indexes.keys()) assert.ok(!(await readFile(file)).includes("confidentialtoken"));
+  assert.deepEqual((await decryptMemoryDirToPlaintext(dir, key)).errors, []);
+  for (const [file, before] of indexes) assert.deepEqual(await readFile(file), before);
+});
+
+test("a warm limit-one search backfills externally deleted and edited top matches", async t => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "artifact-backfill-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const store = new StorageManager(dir);
+  await store.ensureDirectories();
+  const query = "deploy rollback checklist";
+  await store.writeArtifact(query);
+  await store.writeArtifact("deploy rollback");
+  const survivor = await store.writeArtifact("deploy");
+  const [first, second] = await store.searchArtifacts(query, 2);
+  assert.ok(first && second);
+  await rm(first.path);
+  await writeFile(second.path, "no longer matches");
+  const reads = t.mock.method(store, "readMemoryByPath");
+  assert.equal((await store.searchArtifacts(query, 1))[0]?.frontmatter.id, survivor);
+  assert.equal(reads.mock.callCount(), 1);
 });

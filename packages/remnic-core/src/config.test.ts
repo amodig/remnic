@@ -524,8 +524,8 @@ test("parseConfig coerces boolean-like strings for all recallPlanner gates (issu
 });
 
 test("parseConfig recall concurrency + single-flight knobs (issue #1906)", () => {
-  // Defaults: cap 4, single-flight on.
-  assert.equal(parseConfig({}).recallMaxConcurrentPerPrincipal, 4);
+  // Defaults: cap 24, single-flight on.
+  assert.equal(parseConfig({}).recallMaxConcurrentPerPrincipal, 24);
   assert.equal(parseConfig({}).recallSingleFlightEnabled, true);
   // 0 (unlimited) is honored, not coerced to the default.
   assert.equal(
@@ -543,23 +543,23 @@ test("parseConfig recall concurrency + single-flight knobs (issue #1906)", () =>
     8,
   );
   // Fractional values are NOT floored (a typo like 0.5 must not become 0 =
-  // unlimited): they fall back to the default 4 (issue #1906 review round 3 #4).
+  // unlimited): they fall back to the default 24 (issue #1906 review round 3 #4).
   assert.equal(
     parseConfig({ recallMaxConcurrentPerPrincipal: 0.5 }).recallMaxConcurrentPerPrincipal,
-    4,
+    24,
   );
   assert.equal(
     parseConfig({ recallMaxConcurrentPerPrincipal: 3.9 }).recallMaxConcurrentPerPrincipal,
-    4,
+    24,
   );
-  // Negative / NaN fall back to the default 4.
+  // Negative / NaN fall back to the default 24.
   assert.equal(
     parseConfig({ recallMaxConcurrentPerPrincipal: -1 }).recallMaxConcurrentPerPrincipal,
-    4,
+    24,
   );
   assert.equal(
     parseConfig({ recallMaxConcurrentPerPrincipal: "abc" }).recallMaxConcurrentPerPrincipal,
-    4,
+    24,
   );
   // Single-flight disable via boolean and boolean-like string.
   assert.equal(
@@ -2783,6 +2783,23 @@ test("parseConfig validates converge conflict policy and defaults to newest-wins
   assert.throws(
     () => parseConfig({ converge: { conflictPolciy: "manual" } }),
     /converge contains unknown key "conflictPolciy"/,
+  );
+});
+
+test("parseConfig enables consolidation by default and lets a replica opt out", () => {
+  // #3833: a failover replica must not run the retention pass, so the default
+  // stays on for every existing daemon and only an explicit false turns it off.
+  assert.equal(parseConfig({}).consolidationEnabled, true);
+  assert.equal(parseConfig({ consolidationEnabled: false }).consolidationEnabled, false);
+  assert.equal(parseConfig({ consolidationEnabled: true }).consolidationEnabled, true);
+  // A replica configured from JSON or env must not stay a primary because the
+  // value arrived as a string.
+  for (const value of ["false", "0", "no", "off"]) {
+    assert.equal(parseConfig({ consolidationEnabled: value }).consolidationEnabled, false, String(value));
+  }
+  assert.throws(
+    () => parseConfig({ consolidationEnabled: "maybe" }),
+    /consolidationEnabled must be a boolean-like value/
   );
 });
 test("parseConfig parses contradictionLocalization defaults, string booleans, and integer caps", () => {

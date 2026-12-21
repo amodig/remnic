@@ -1,7 +1,7 @@
 /**
  * Cancellation contract for the shared full-corpus read primitives (issue #2307).
  *
- * `readAllArtifactsCached`, `readAllEntityFiles`, and `readAllMemories`
+ * `ArtifactIndex.search`, `readAllEntityFiles`, and `readAllMemories`
  * walk and parse entire trees; artifact source checks parse only matches. Issue
  * #2291 bounded the recall providers that call them, so a timed-out recall returns
  * on time — but the scan underneath kept running, and for the primitives without

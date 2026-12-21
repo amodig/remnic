@@ -14,13 +14,14 @@ import path from "node:path";
 import test from "node:test";
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { parseConfig } from "@remnic/core/config";
-import { buildEntityRecallSection } from "@remnic/core/entity-retrieval";
+import { buildEntityRecallSection, type BuildEntityRecallSectionOptions } from "@remnic/core/entity-retrieval";
 import { StorageManager } from "@remnic/core/storage";
 import type { PluginConfig } from "@remnic/core/types";
 import {
   dropEntityMentionIndexCache,
   persistedMentionIndexCachedFilesForTest,
   readPersistedEntityMentionIndex,
+  resetEntityMentionIndexMemoryForTest,
   setPersistedMentionIndexReadObserverForTest,
   settleEntityMentionIndex,
 } from "../packages/remnic-core/src/entity-mention-index-cache.js";
@@ -51,7 +52,12 @@ async function buildHarness(prefix: string) {
   return { memoryDir, workspaceDir, config, storage };
 }
 
-async function recall(config: PluginConfig, storage: StorageManager, query: string) {
+async function recall(
+  config: PluginConfig,
+  storage: StorageManager,
+  query: string,
+  scope?: Pick<BuildEntityRecallSectionOptions, "recallNamespaces" | "namespaceStorage" | "abortSignal">,
+) {
   return buildEntityRecallSection({
     config,
     storage,
@@ -62,6 +68,7 @@ async function recall(config: PluginConfig, storage: StorageManager, query: stri
     maxRelatedEntities: 3,
     maxChars: 2400,
     transcriptEntries: [],
+    ...scope,
   });
 }
 
@@ -174,6 +181,10 @@ test("an index invalidated during its load does not short-circuit the recall (#3
       return originalReadAllEntityFiles(...args);
     };
 
+    // Move the mention epoch so no warm slot can serve the absence check and
+    // the recall takes the persisted-load path under test (#3529).
+    await storage.writeMemory("fact", "The tide tables arrive every Tuesday.", {});
+
     // Names no entity, so a usable persisted index would answer "absent" without a scan.
     await recall(config, storage, "what should I pack for the weekend");
 
@@ -211,5 +222,236 @@ test("cached persisted indexes stay bounded across many storage roots (#3752 rev
     setPersistedMentionIndexReadObserverForTest(undefined);
     dropEntityMentionIndexCache();
     await rm(base, { recursive: true, force: true, maxRetries: 5 });
+  }
+});
+
+test("a daemon restart serves a fresh persisted mention index without a corpus rescan", async () => {
+  const { memoryDir, workspaceDir, config, storage } = await buildHarness("remnic-restart-serve");
+  try {
+    await seed(storage);
+    const warm = await recall(config, storage, QUERY);
+    assert.ok(warm !== null, "fixture recall should surface the seeded entity");
+    await settleEntityMentionIndex();
+
+    // A process restart clears every in-memory slot and parsed-file entry but
+    // leaves the persisted index and the version sentinel logs on disk. With
+    // no writes since the publish, the persisted index is still current, so
+    // the first recall of the new process must not pay a full corpus scan.
+    resetEntityMentionIndexMemoryForTest();
+    const restartedStorage = new StorageManager(memoryDir, config.entitySchemas);
+
+    let entityScans = 0;
+    let memoryScans = 0;
+    const originalReadAllEntityFiles = restartedStorage.readAllEntityFiles.bind(restartedStorage);
+    const originalReadAllMemories = restartedStorage.readAllMemories.bind(restartedStorage);
+    restartedStorage.readAllEntityFiles = async (...args) => {
+      entityScans += 1;
+      return originalReadAllEntityFiles(...args);
+    };
+    restartedStorage.readAllMemories = async (...args) => {
+      memoryScans += 1;
+      return originalReadAllMemories(...args);
+    };
+
+    const cold = await recall(config, restartedStorage, QUERY);
+    assert.equal(cold, warm, "the persisted index should produce the same section as the in-memory build");
+    assert.equal(entityScans, 0, "first recall after a restart re-scanned every entity file");
+    assert.equal(memoryScans, 0, "first recall after a restart re-scanned the memory corpus");
+  } finally {
+    await removeHarness(memoryDir, workspaceDir);
+  }
+});
+
+test("a cold single-namespace resolver serves explicit and negative queries without either bulk read", async (t) => {
+  const { memoryDir, workspaceDir, config, storage } = await buildHarness("remnic-restart-scoped");
+  t.after(() => removeHarness(memoryDir, workspaceDir));
+  config.namespacesEnabled = true;
+  await seed(storage);
+  const recallNamespaces = [config.defaultNamespace];
+  const query = "Who is Cedar Lattice?";
+  const expected = await recall(config, storage, query, { recallNamespaces, namespaceStorage: async () => storage });
+  assert.match(expected ?? "", /pier/);
+
+  const reader = new StorageManager(memoryDir, config.entitySchemas);
+  const entities = t.mock.method(reader, "readAllEntityFiles");
+  const memories = t.mock.method(reader, "readAllMemories");
+  const scope = { recallNamespaces, namespaceStorage: async () => reader };
+  for (const prompt of [query, "Cedar Lattice harbor lights", "unrelated weekend plans"]) {
+    resetEntityMentionIndexMemoryForTest();
+    const reads = countPersistedReads(memoryDir);
+    const result = await recall(config, reader, prompt, scope);
+    if (prompt.startsWith("unrelated")) assert.equal(result, null);
+    else assert.match(result ?? "", /pier/);
+    assert.equal(await recall(config, reader, query, scope), expected);
+    await settleEntityMentionIndex();
+    assert.equal(entities.mock.callCount(), 0);
+    assert.equal(memories.mock.callCount(), 0);
+    assert.equal(reads.reads(), 1);
+  }
+});
+
+test("missing namespace resolution cannot serve the profile or replace its persisted index", async (t) => {
+  const { memoryDir, workspaceDir, config, storage } = await buildHarness("remnic-restart-missing");
+  t.after(() => removeHarness(memoryDir, workspaceDir));
+  config.namespacesEnabled = true;
+  await seed(storage);
+  const recallNamespaces = [config.defaultNamespace];
+  const query = "Who is Cedar Lattice?";
+  assert.ok(await recall(config, storage, query, { recallNamespaces, namespaceStorage: async () => storage }));
+  resetEntityMentionIndexMemoryForTest();
+  const entities = t.mock.method(storage, "readAllEntityFiles");
+  const missing = async () => { throw new Error("unresolved"); };
+  assert.equal(await recall(config, storage, query, { recallNamespaces, namespaceStorage: missing }), null);
+  assert.equal(await recall(config, storage, query, { recallNamespaces }), null);
+  assert.equal(entities.mock.callCount(), 0);
+});
+
+test("cancelling a cold scoped read does not start a fallback scan", async (t) => {
+  const { memoryDir, workspaceDir, config, storage } = await buildHarness("remnic-scoped-cancel");
+  t.after(() => removeHarness(memoryDir, workspaceDir));
+  config.namespacesEnabled = true;
+  await seed(storage);
+  const scope = { recallNamespaces: [config.defaultNamespace], namespaceStorage: async () => storage };
+  await recall(config, storage, QUERY, scope);
+  resetEntityMentionIndexMemoryForTest();
+  const entities = t.mock.method(storage, "readAllEntityFiles");
+  const memories = t.mock.method(storage, "readAllMemories");
+  const controller = new AbortController();
+  setPersistedMentionIndexReadObserverForTest(() => controller.abort());
+  await assert.rejects(recall(config, storage, "Who is Cedar Lattice?", {
+    ...scope, abortSignal: controller.signal,
+  }), { name: "AbortError" });
+  assert.equal(entities.mock.callCount(), 0);
+  assert.equal(memories.mock.callCount(), 0);
+});
+
+test("cold scoped recall rejects changed namespace, aliases, key fingerprint and epoch, even for negatives", async (t) => {
+  const { memoryDir, workspaceDir, config, storage } = await buildHarness("remnic-scoped-drift");
+  t.after(() => removeHarness(memoryDir, workspaceDir));
+  config.namespacesEnabled = true;
+  await seed(storage);
+  const scope = { recallNamespaces: [config.defaultNamespace], namespaceStorage: async () => storage };
+  await recall(config, storage, QUERY, scope);
+  const entities = t.mock.method(storage, "readAllEntityFiles");
+  const memories = t.mock.method(storage, "readAllMemories");
+  const checkMiss = async (reason: string) => {
+    resetEntityMentionIndexMemoryForTest();
+    entities.mock.resetCalls();
+    memories.mock.resetCalls();
+    assert.equal(await recall(config, storage, "unrelated weekend plans", scope), null);
+    assert.equal(entities.mock.callCount(), 1, reason);
+    assert.equal(memories.mock.callCount(), 1, reason);
+  };
+  scope.recallNamespaces = ["other"];
+  await checkMiss("namespace");
+  await mkdir(path.join(memoryDir, "config"), { recursive: true });
+  await writeFile(path.join(memoryDir, "config", "aliases.json"), JSON.stringify({ beacon: "project-lighthouse" }));
+  await storage.loadAliases();
+  await checkMiss("aliases");
+  t.mock.method(storage, "secureStoreKeyFingerprint", () => "secure-store:sha256:rotated");
+  await checkMiss("key");
+  await storage.writeMemory("fact", "Tide tables arrive every Tuesday.", {});
+  await checkMiss("epoch");
+});
+
+test("a mixed scope cannot overwrite a single-store index, including when both names resolve to one root", async (t) => {
+  const { memoryDir, workspaceDir, config, storage } = await buildHarness("remnic-scoped-mixed");
+  t.after(() => removeHarness(memoryDir, workspaceDir));
+  config.namespacesEnabled = true;
+  await seed(storage);
+  const shared = new StorageManager(path.join(memoryDir, "namespaces", "shared"), config.entitySchemas);
+  await shared.ensureDirectories();
+  await shared.writeEntity("Cedar Lattice", "project", ["Shared marker."]);
+  const home = config.defaultNamespace;
+  const query = "Who is Cedar Lattice?";
+  await recall(config, storage, query, { recallNamespaces: [home], namespaceStorage: async () => storage });
+  const file = path.join(memoryDir, "state", "entity-mention-index.json");
+  const before = await Promise.all([readFile(file), readFile(`${file}.meta`)]);
+  const recallNamespaces = [home, config.sharedNamespace];
+  for (const second of [shared, storage]) {
+    resetEntityMentionIndexMemoryForTest();
+    const result = await recall(config, storage, query, {
+      recallNamespaces,
+      namespaceStorage: async (name) => name === home ? storage : second,
+    });
+    assert.match(result ?? "", second === shared ? /Shared marker/ : /harbor lights/);
+    assert.deepEqual(await Promise.all([readFile(file), readFile(`${file}.meta`)]), before);
+  }
+});
+
+test("a persisted index stale at restart still rebuilds from the corpus", async () => {
+  const { memoryDir, workspaceDir, config, storage } = await buildHarness("remnic-restart-stale");
+  try {
+    await seed(storage);
+    await recall(config, storage, QUERY);
+    await settleEntityMentionIndex();
+
+    // A write after the publish moves the mention epoch, so the persisted
+    // index no longer matches live identity at the next process start.
+    await storage.writeMemory("fact", "The tide tables arrive every Tuesday.", {});
+    resetEntityMentionIndexMemoryForTest();
+    const restartedStorage = new StorageManager(memoryDir, config.entitySchemas);
+
+    let entityScans = 0;
+    const originalReadAllEntityFiles = restartedStorage.readAllEntityFiles.bind(restartedStorage);
+    restartedStorage.readAllEntityFiles = async (...args) => {
+      entityScans += 1;
+      return originalReadAllEntityFiles(...args);
+    };
+
+    const cold = await recall(config, restartedStorage, QUERY);
+    assert.ok(cold !== null, "a rebuilt index should still surface the seeded entity");
+    assert.ok(entityScans > 0, "a stale persisted index must not be served as current");
+  } finally {
+    await removeHarness(memoryDir, workspaceDir);
+  }
+});
+
+test("a carried-snippet rebuild never stamps a cold-servable sidecar", async () => {
+  const { memoryDir, workspaceDir, config, storage } = await buildHarness("remnic-restart-carried");
+  let releaseMemories: () => void = () => {};
+  try {
+    await seed(storage);
+    await recall(config, storage, QUERY);
+    await settleEntityMentionIndex();
+
+    // Memory corpus drifts, then an entity write bumps the mutation version:
+    // the next warm recall takes the entity-only rebuild path and carries the
+    // previous index's snippets rather than rescanning the corpus, so the
+    // index it publishes cannot claim the post-write mention identity.
+    await storage.writeMemory("fact", "The tide tables arrive every Tuesday.", {});
+    await storage.writeEntity("Fern Relay", "project", ["Fern Relay watches the fog line."]);
+
+    // Hold the corpus reads the armed follow-up full rebuild needs, so the
+    // disk state the carried rebuild published is what a restart would serve.
+    const originalReadAllMemories = storage.readAllMemories.bind(storage);
+    const gate = new Promise<void>((resolve) => {
+      releaseMemories = resolve;
+    });
+    storage.readAllMemories = (...args: Parameters<typeof originalReadAllMemories>) =>
+      gate.then(() => originalReadAllMemories(...args));
+
+    await recall(config, storage, QUERY);
+
+    resetEntityMentionIndexMemoryForTest();
+    releaseMemories();
+    const restartedStorage = new StorageManager(memoryDir, config.entitySchemas);
+
+    let entityScans = 0;
+    const originalReadAllEntityFiles = restartedStorage.readAllEntityFiles.bind(restartedStorage);
+    restartedStorage.readAllEntityFiles = async (...args) => {
+      entityScans += 1;
+      return originalReadAllEntityFiles(...args);
+    };
+
+    const cold = await recall(config, restartedStorage, QUERY);
+    assert.ok(cold !== null, "a rebuilt index should still surface the seeded entity");
+    assert.ok(
+      entityScans > 0,
+      "a carried build's index must not be served to a cold process claiming the current identity",
+    );
+  } finally {
+    releaseMemories();
+    await removeHarness(memoryDir, workspaceDir);
   }
 });

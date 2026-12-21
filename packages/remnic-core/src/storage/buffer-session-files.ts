@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import type { Stats } from "node:fs";
 import { lstat, readdir, unlink } from "node:fs/promises";
 import path from "node:path";
-import { subtractBufferTurns, subtractBufferTurnsByMarkers } from "../buffer-turn-helpers.js";
+import { bufferEntryCounts, subtractBufferTurns, subtractBufferTurnsByMarkers, type BufferEntryCounts } from "../buffer-turn-helpers.js";
 import { log } from "../logger.js";
 import { SecureStoreDecryptError, SecureStoreLockedError } from "../secure-store/secure-fs.js";
 import type { BufferEntryState, BufferState, BufferTurn } from "../types.js";
@@ -427,6 +427,34 @@ export class BufferSessionFiles {
         if (!(err instanceof Error) || !isMissing(asFsError(err))) throw err;
       }
     }
+    return this.toBufferState(entries);
+  }
+
+  /**
+   * Read-only twin of load() for dry-run planning: merges a legacy
+   * buffer.json in memory WITHOUT writing session files or retiring
+   * buffer.json — the command's "change nothing" promise.
+   */
+  async loadReadOnly(): Promise<BufferState> {
+    const { entries, fileCount } = await this.readAll();
+    const legacy = await this.readLegacy(fileCount > 0);
+    if (legacy !== null) {
+      for (const [key, entry] of legacyStateToEntries(legacy)) {
+        if (!entries.has(key)) entries.set(key, entry);
+      }
+    }
+    return this.toBufferState(entries);
+  }
+
+  /** Count-only twin of loadReadOnly for backlog polling: the file backend
+   *  keeps turn counts only inside each session document, so it reads the
+   *  same files and counts the parsed turns — interface parity with the
+   *  WAL backend, which answers this without decrypting row bodies. */
+  async peekCounts(): Promise<Map<string, BufferEntryCounts>> {
+    return bufferEntryCounts(await this.loadReadOnly());
+  }
+
+  private async toBufferState(entries: Map<string, BufferEntryState>): Promise<BufferState> {
     const out: NonNullable<BufferState["entries"]> = Object.create(null);
     for (const [key, entry] of entries) out[key] = entry;
     const def = entries.get("default");

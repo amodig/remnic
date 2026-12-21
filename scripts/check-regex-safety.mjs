@@ -293,6 +293,7 @@ function tryGit(args, cwd = ROOT) {
     return execFileSync("git", args, {
       cwd,
       encoding: "utf8",
+      maxBuffer: 64 * 1024 * 1024, // Match the anti-slop gate for large upstream merges.
       stdio: ["ignore", "pipe", "pipe"],
     });
   } catch {

@@ -53,6 +53,8 @@ import { parseDirectorySidecarsEnabled } from "./directory-sidecars.js";
 import { parseOutcomeBoostWeight } from "./rerank-outcome.js";
 import { parseRecognitionIndexMaxEntries, parseRecallRecognitionTier } from "./recall-recognition-tier.js";
 import { parseRecallConcurrencyConfig } from "./recall-concurrency-config.js";
+import { parseBufferSessionStoreConfig } from "./config-buffer-store.js";
+import { parseRecallAuditConfig } from "./recall-audit-config.js";
 import { parseExtractionFields } from "./extraction-span-config.js";
 import { parseReplicaPeersConfig } from "./replica-peers-config.js";
 import { parseDependencyPropagationConfig } from "./dependency-propagation-config.js";
@@ -61,6 +63,7 @@ import { parseActiveContextFields } from "./active-context-config.js";
 import { parseSkillProjectionConfig } from "./procedural/skill-projection.js";
 import { parseDriftDetectionConfig } from "./preferences/drift-config.js";
 import { parseDeepRecallConfig } from "./deep-recall-config.js";
+import { parseQuestionLifecycleConfig } from "./questions-lifecycle-config.js";
 import { parseRecallNavigationConfig } from "./recall-navigation-config.js";
 import { parseSessionExperienceConfig } from "./experience/session-experience-config.js";
 import { parseSeedGraduationConfig } from "./lifecycle/seed-graduation.js";
@@ -82,6 +85,7 @@ import {
   resolveEmitLegacyTools,
   resolveNamespaceCatalogEnabled,
 } from "./emit-legacy-tools.js";
+import { resolveMcpToolProfile, type McpToolProfileInput } from "./mcp-tool-profile.js";
 import { parseWearablesConfig } from "./wearables/config.js";
 import { parseCaptureCompanionConfigs } from "./location/parse-companions.js";
 import { parseLocationConfig } from "./location/config.js";
@@ -1519,6 +1523,13 @@ export function parseConfig(
     ...cfg,
     sharedContextEnabled,
   });
+  const recallQmdFetchDeadlineCoerced = coerceNumber(cfg.recallQmdFetchDeadlineMs);
+  const recallQmdFetchDeadlineMs =
+    recallQmdFetchDeadlineCoerced === undefined
+      ? 2_000
+      : recallQmdFetchDeadlineCoerced <= 0
+        ? 0
+        : parseBoundedIntegerMs(cfg.recallQmdFetchDeadlineMs, 2_000, 500, 10_000);
   const maintenanceNamespaceFanoutEnabled = resolveBooleanConfig(
     readFlatOrNestedConfig(
       cfg,
@@ -1728,6 +1739,10 @@ export function parseConfig(
       typeof cfg.embeddingFallbackModel === "string" && cfg.embeddingFallbackModel.length > 0
         ? cfg.embeddingFallbackModel
         : "",
+    // Opt-in in-memory HNSW index for the embedding-fallback scan (#3867).
+    // coerceBooleanLike accepts the string forms a plugin manifest may carry;
+    // a bare `=== true` would silently disable the flag on "true".
+    embeddingAnnIndexEnabled: coerceBooleanLike(cfg.embeddingAnnIndexEnabled) ?? false,
     qmdPath:
       typeof cfg.qmdPath === "string" && cfg.qmdPath.length > 0
         ? cfg.qmdPath
@@ -1804,7 +1819,11 @@ export function parseConfig(
     rerankCacheEnabled: cfg.rerankCacheEnabled !== false,
     rerankCacheTtlMs:
       typeof cfg.rerankCacheTtlMs === "number" ? cfg.rerankCacheTtlMs : 60 * 60 * 1000,
-    feedbackEnabled: cfg.feedbackEnabled === true,
+    // Cloud rerank endpoint settings (issue #3867; used when rerankProvider=cloud).
+    rerankCloudUrl: parseOptionalNonEmptyString(cfg.rerankCloudUrl),
+    rerankCloudModel: parseOptionalNonEmptyString(cfg.rerankCloudModel),
+    rerankCloudApiKeyEnv: parseOptionalNonEmptyString(cfg.rerankCloudApiKeyEnv),
+    feedbackEnabled: cfg.feedbackEnabled === undefined ? true : coerceBool(cfg.feedbackEnabled) === true,
     // v2.2 Negative Examples (safe defaults: off unless enabled)
     negativeExamplesEnabled: cfg.negativeExamplesEnabled === true,
     negativeExamplesPenaltyPerHit:
@@ -1840,6 +1859,8 @@ export function parseConfig(
     driftDetection: parseDriftDetectionConfig(cfg.driftDetection),
     // Budgeted deep-recall surface (issue #2332)
     deepRecall: parseDeepRecallConfig(cfg.deepRecall),
+    // Open-question lifecycle: cap, expire and answered-detection (default off)
+    questionLifecycle: parseQuestionLifecycleConfig(cfg.questionLifecycle),
     // Session-scoped recall navigation (issue #1956)
     recallNavigation: parseRecallNavigationConfig(cfg.recallNavigation),
     // Session-end experience extraction (issue #2979) — default off.
@@ -1872,7 +1893,8 @@ export function parseConfig(
     correctionCaptureMode: (() => {
       const nested = (cfg.correctionCapture as Record<string, unknown> | undefined)?.mode;
       const raw = nested !== undefined ? nested : cfg.correctionCaptureMode;
-      if (raw === undefined || raw === null) return "off" as const;
+      if (raw === undefined) return "auto" as const;
+      if (raw === null) return "off" as const;
       if (raw === "off" || raw === "queue" || raw === "auto") return raw;
       throw new Error(
         `Invalid correctionCapture.mode: expected one of "off", "queue", "auto", got ${JSON.stringify(raw)}`,
@@ -2020,45 +2042,8 @@ export function parseConfig(
       return n !== undefined && n > 0 ? Math.floor(n) : 30;
     })(),
     ...parseRecallConcurrencyConfig(cfg),
-    // Recall-audit anomaly detector (issue #565 PR 5/5). Defaults off so
-    // existing deployments are unaffected; enable explicitly to let the
-    // access surfaces flag suspicious query patterns derived from the
-    // audit trail. Thresholds floor AFTER validating the floored value
-    // is still >= 1 — a `0.5` input that floors to 0 would turn every
-    // detector into a flood-on-anything, flipping the default to
-    // max-noise instead of max-silence.
-    recallAuditAnomalyDetectionEnabled:
-      coerceBool(cfg.recallAuditAnomalyDetectionEnabled) ?? false,
-    recallAuditAnomalyWindowMs: (() => {
-      const n = coerceNumber(cfg.recallAuditAnomalyWindowMs);
-      if (n === undefined) return 5 * 60_000;
-      const floored = Math.floor(n);
-      return floored >= 1 ? floored : 5 * 60_000;
-    })(),
-    recallAuditAnomalyRepeatQueryLimit: (() => {
-      const n = coerceNumber(cfg.recallAuditAnomalyRepeatQueryLimit);
-      if (n === undefined) return 5;
-      const floored = Math.floor(n);
-      return floored >= 1 ? floored : 5;
-    })(),
-    recallAuditAnomalyNamespaceWalkLimit: (() => {
-      const n = coerceNumber(cfg.recallAuditAnomalyNamespaceWalkLimit);
-      if (n === undefined) return 3;
-      const floored = Math.floor(n);
-      return floored >= 1 ? floored : 3;
-    })(),
-    recallAuditAnomalyHighCardinalityLimit: (() => {
-      const n = coerceNumber(cfg.recallAuditAnomalyHighCardinalityLimit);
-      if (n === undefined) return 50;
-      const floored = Math.floor(n);
-      return floored >= 1 ? floored : 50;
-    })(),
-    recallAuditAnomalyRapidFireLimit: (() => {
-      const n = coerceNumber(cfg.recallAuditAnomalyRapidFireLimit);
-      if (n === undefined) return 30;
-      const floored = Math.floor(n);
-      return floored >= 1 ? floored : 30;
-    })(),
+    ...parseRecallAuditConfig(cfg),
+    ...parseBufferSessionStoreConfig(cfg),
 
     // Memory Worth recall filter (issue #560 PR 4, default flipped in PR 5).
     // Bench result on the seeded fixture: precision@5 lifts from 0.00 to
@@ -2625,10 +2610,10 @@ export function parseConfig(
       5,
       "peerProfileRecallMaxFields",
     ),
-    creationMemoryEnabled: cfg.creationMemoryEnabled === true,
+    creationMemoryEnabled: cfg.creationMemoryEnabled === undefined ? true : coerceBool(cfg.creationMemoryEnabled) === true,
     memoryUtilityLearningEnabled: cfg.memoryUtilityLearningEnabled === true,
     promotionByOutcomeEnabled: cfg.promotionByOutcomeEnabled === true,
-    commitmentLedgerEnabled: cfg.commitmentLedgerEnabled === true,
+    commitmentLedgerEnabled: cfg.commitmentLedgerEnabled === undefined ? true : coerceBool(cfg.commitmentLedgerEnabled) === true,
     commitmentLifecycleEnabled: cfg.commitmentLifecycleEnabled === true,
     commitmentStaleDays:
       typeof cfg.commitmentStaleDays === "number" ? cfg.commitmentStaleDays : 14,
@@ -2796,6 +2781,9 @@ export function parseConfig(
     consolidationRequireNonZeroExtraction: cfg.consolidationRequireNonZeroExtraction !== false,
     // Issue #678 PR 2/4: dreams.phases.rem.minIntervalMs WINS when set.
     consolidationMinIntervalMs: dreamsRem.minIntervalMs,
+    // #3833: false on a failover replica - no background consolidation pass and
+    // no retention deletes; the primary owns what expires.
+    consolidationEnabled: resolveBooleanConfig(cfg.consolidationEnabled, true, "consolidationEnabled"),
     // QMD maintenance (debounced singleflight)
     qmdMaintenanceEnabled: cfg.qmdMaintenanceEnabled !== false,
     qmdMaintenanceDebounceMs:
@@ -3119,6 +3107,7 @@ export function parseConfig(
       typeof cfg.recallEnrichmentDeadlineMs === "number"
         ? Math.max(0, Math.floor(cfg.recallEnrichmentDeadlineMs))
         : 60_000,
+    recallQmdFetchDeadlineMs,
     recallPipeline: recallPipelineConfig.pipeline,
     recallMmrEnabled: cfg.recallMmrEnabled !== false,
     recallMmrLambda:
@@ -3319,9 +3308,9 @@ export function parseConfig(
     // shadow-mode/telemetry/enable flags are documented rollout switches and
     // must not silently ignore string values (gotcha #36, #1428 review).
     recallPlannerEnabled: coerceBooleanLike(cfg.recallPlannerEnabled) ?? true,
-    // Issue #1367 / Option C: LLM-based recall planning is opt-in so the
-    // default recall path stays heuristic (no added latency / LLM call unless
-    // the operator asks for it — gotcha #30). Coerce boolean-like strings so
+    recallExplicitMinimumEnabled: coerceBooleanLike(cfg.recallExplicitMinimumEnabled) ?? false,
+    // LLM-based recall planning is opt-in so the
+    // default stays heuristic. Coerce boolean-like strings so
     // CLI/env surfaces (`--config recallPlannerLlmEnabled=true`) actually
     // enable it (gotcha #36); defaults off.
     recallPlannerLlmEnabled: coerceBooleanLike(cfg.recallPlannerLlmEnabled) ?? false,
@@ -4063,6 +4052,12 @@ export function parseConfig(
     // the REMNIC_/ENGRAM_ env var (gotcha #9); default true for back-compat.
     // Malformed values fail fast rather than silently defaulting (gotcha #51).
     emitLegacyTools: resolveEmitLegacyTools(cfg.emitLegacyTools, rawOperatorConfig, runtimeSet),
+    // MCP tools/list surface profile (Workbook #204). Unknown values fail
+    // fast via resolveMcpToolProfile (rule 51); default "full" keeps the
+    // historical surface for existing installs.
+    // SAFETY: cfg values are untyped JSON; resolveMcpToolProfile normalizes
+    // scalars via String() and throws on unrecognized spellings (rule 51).
+    mcpToolProfile: resolveMcpToolProfile(cfg.mcpToolProfile as McpToolProfileInput),
     // Codex citation parity (issue #379)
     citationsEnabled: cfg.citationsEnabled === true,
     citationsAutoDetect: cfg.citationsAutoDetect !== false,

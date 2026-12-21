@@ -15,6 +15,7 @@
 import { z } from "zod";
 
 import { defineOperation } from "./access-boundary.js";
+import type { MemorySearchResult } from "./access-memory-search-fanout.js";
 import { memoryStoreRequestSchema, retainedCategoryAlias, type MemoryStoreRequest } from "./access-schema.js";
 import { EngramAccessInputError } from "./access-service.js";
 import { CorrectionContractError } from "./correction/correction-contract.js";
@@ -96,6 +97,7 @@ export const memoryGetOperation = defineOperation<MemoryGetInput, MemoryGetOutpu
 
 const memorySearchSchema = z.object({
   query: z.string().trim().min(1, "query is required").max(2048),
+  scope: z.literal("all").optional(),
   namespace: z.string().trim().max(256).nullable().optional(),
   // No upper cap: the pre-boundary MCP handler forwarded any finite number to
   // memorySearch, and the QMD/search backends honor large limits. Capping at
@@ -106,21 +108,29 @@ const memorySearchSchema = z.object({
   // asks for vector or lexical ranking gets the same semantics whether it
   // talks to an embedded orchestrator or a standalone daemon (issue #2120).
   mode: z.enum(["search", "hybrid", "bm25", "vector"]).nullable().optional(),
+  // Ingestion-rewind anchor (`as_of_ts` on the wire): drop every hit whose
+  // `created` is after this ISO 8601 timestamp — checkpoint-replay evals
+  // must never see post-anchor memories.
+  asOfTs: z.string().trim().min(1, "asOfTs must be a non-empty ISO 8601 timestamp").max(64).nullable().optional(),
 });
 
 export interface MemorySearchInput {
   readonly query: string;
+  readonly scope?: "all";
   readonly namespace?: string | null;
   readonly maxResults?: number | null;
   readonly collection?: string | null;
   readonly mode?: "search" | "hybrid" | "bm25" | "vector" | null;
+  readonly asOfTs?: string | null;
 }
 
 export interface MemorySearchOutput {
   readonly result: {
     readonly query: string;
-    readonly results: ReadonlyArray<{ path: string; score: number; snippet: string }>;
+    readonly results: ReadonlyArray<MemorySearchResult>;
     readonly count: number;
+    readonly scope?: "all";
+    readonly inventoryComplete?: boolean;
   };
 }
 
@@ -131,10 +141,12 @@ export const memorySearchOperation = defineOperation<MemorySearchInput, MemorySe
   handler: async (input, ctx) => {
     const result = await ctx.service.memorySearch({
       query: input.query,
+      scope: input.scope,
       namespace: input.namespace ?? undefined,
       maxResults: input.maxResults ?? undefined,
       collection: input.collection ?? undefined,
       mode: input.mode ?? undefined,
+      asOfTs: input.asOfTs ?? undefined,
       principal: ctx.authenticatedPrincipal,
     });
     return { result };

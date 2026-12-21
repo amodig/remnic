@@ -1,4 +1,5 @@
 import { abortError, throwIfAborted } from "./abort-error.js";
+import { qmdIndexMutationEnded, qmdIndexMutationStarted } from "./qmd-index-mutation.js";
 import type { CommandChildProcess } from "./runtime/child-process.js";
 
 type WriterStatus = { state: "running" | "draining" | "drained"; active: number };
@@ -49,6 +50,10 @@ export function scheduleQmdCommand<T>(
       throwIfAborted(signal);
       const { child, result } = spawn();
       // Timeout, cancellation and process errors can reject before the child closes.
+      if (writer) {
+        child.once("close", qmdIndexMutationEnded);
+        qmdIndexMutationStarted();
+      }
       child.once("close", release);
       return result;
     } catch (error) {

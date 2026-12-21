@@ -88,6 +88,7 @@ import {
   StorageManager,
   ContentHashIndex,
 } from "./storage.js";
+import { registerBufferSessionStoreMode } from "./storage/buffer-session-store.js";
 import { sanitizeMemoryContent } from "./sanitize.js";
 import { ThreadingManager } from "./threading.js";
 import { extractTopics } from "./topics.js";
@@ -220,7 +221,7 @@ export {
   type RecallInvocationOptions,
   type RecallModeDecision,
 } from "./orchestration/orchestrator-helpers.js";
-export { qmdStartupCollectionChecksWithTimeout } from "./orchestration/startup-collection-checks.js";
+export { qmdStartupCollectionChecksWithTimeout, rewarmUnknownQmdCollections } from "./orchestration/startup-collection-checks.js";
 export { filterRecallCandidates } from "./orchestration/generic-recall-paths.js";
 
 export { hasIdentityRecoveryIntent, resolveEffectiveIdentityInjectionMode } from "./orchestration/recall-result-formatter.js";
@@ -270,7 +271,6 @@ import { NegativeExampleStore } from "./negative.js";
 import {
   LastRecallStore,
   RecallHandleHistoryStore,
-  type IncludedMemory,
   type LastRecallBudgetSummary,
   TierMigrationStatusStore,
   clampGraphRecallExpandedEntries,
@@ -654,6 +654,10 @@ export class Orchestrator {
   private readonly extraction: ExtractionEngine;
   private drainExtraction: ExtractionEngine | undefined;
   readonly config: PluginConfig;
+  /** Host-stamped plugin-instance identity; scopes per-instance singletons
+   * such as the extraction-LLM health record when canonical + legacy plugin
+   * IDs coexist in one process. */
+  readonly serviceId?: string;
   readonly profiler: ProfilingCollector;
   private readonly threading: ThreadingManager;
   /** v8.2: Per-namespace multi-graph memory indexes (entity/time/causal edges) */
@@ -781,6 +785,7 @@ export class Orchestrator {
   private extractionRunDeps(getBuffer: () => SmartBuffer): ExtractionRunCoordinatorDeps {
     return {
       config: this.config,
+      llmScope: this.serviceId,
       getBuffer,
       providerBreaker: this.providerBreaker,
       getExtraction: () => this.extraction,
@@ -1470,16 +1475,18 @@ export class Orchestrator {
     return this.persistenceIndexCoordinator.saveContentHashIndexes();
   }
 
-  constructor(config: PluginConfig, serverStopSignal?: AbortSignal) {
+  constructor(config: PluginConfig, serviceIdOrStop?: string | AbortSignal) {
+    const serverStopSignal = serviceIdOrStop instanceof AbortSignal ? serviceIdOrStop : undefined;
     // Admission waits must end before the server awaits readiness and scheduler teardown.
     const writerStop = serverStopSignal ? AbortSignal.any([serverStopSignal, this.shutdownSignal]) : this.shutdownSignal;
     this.config = config;
+    this.serviceId = serviceIdOrStop instanceof AbortSignal ? undefined : serviceIdOrStop;
     // Thread the hot-memories cache escape hatch (issue #1902) to the storage
     // layer BEFORE any StorageManager is constructed below, so every instance
     // — including the ephemeral ones recall sub-stages build over the same dir
     // — honors the operator's setting. Destructured (not `config.<flag>`) so
     // this single access-layer read stays off the scattered-flag ratchet.
-    const { hotMemoriesCacheEnabled, scopedCacheInvalidationEnabled } = config;
+    const { hotMemoriesCacheEnabled, scopedCacheInvalidationEnabled, bufferSessionWalEnabled } = config;
     StorageManager.setHotMemoriesCacheDefault(
       config.memoryDir,
       hotMemoriesCacheEnabled,
@@ -1491,6 +1498,10 @@ export class Orchestrator {
     StorageManager.setScopedCacheInvalidationDefault(config.memoryDir, scopedCacheInvalidationEnabled);
     // OKF conformance gate (issue #1946): child dirs (namespaces, cold roots) inherit via ancestor walk.
     StorageManager.setOkfConformanceDefault(config.memoryDir, config.okf?.conformanceEnabled);
+    // Buffer session-store mode (issue #3867): registered before any
+    // StorageManager is built so every store over this root (and its
+    // namespace/cold children) shares the operator's backend choice.
+    registerBufferSessionStoreMode(config.memoryDir, bufferSessionWalEnabled);
     this.profiler = new ProfilingCollector({
       enabled: resolvePipelineProcessingCapabilities(this.config).profiling,
       storageDir: config.profilingStorageDir || path.join(config.memoryDir, "profiling"),
@@ -1795,31 +1806,27 @@ export class Orchestrator {
         const instructionText = aggressive
           ? `Compress the following into bullet points. One bullet per distinct fact or decision. Maximum ${effectiveTargetTokens} tokens total. No prose.`
           : `Compress the following conversation segment into a dense summary. Preserve: decisions made, code artifacts mentioned, errors encountered, open questions, and any commitments or next-steps. Omit: pleasantries, restatements, and anything the agent would not need to recall later. Output a single paragraph, maximum ${effectiveTargetTokens} tokens.`;
-        try {
-          const messages = [
-            { role: "system" as const, content: instructionText },
-            { role: "user" as const, content: promptText },
-          ];
-          const result = this.config.modelSource === "gateway" && this._fastGatewayLlm
-            ? await this._fastGatewayLlm.chatCompletion(messages, {
-                maxTokens: maxCompletionTokens,
-                timeoutMs: this.config.localLlmFastTimeoutMs,
-                // LCM is latency-sensitive. A configured fast persona is the
-                // explicit fast-tier route; otherwise use taskModelChain so LCM
-                // avoids falling to an expensive gateway default. Issue #1473.
-                ...(this.config.fastGatewayAgentId
-                  ? { agentId: this.config.fastGatewayAgentId }
-                  : gatewayTaskChainOptions(this.config)),
-              })
-            : await this.fastLlm.chatCompletion(messages, {
-                maxTokens: maxCompletionTokens,
-                operation: "lcm-summarize",
-                priority: "background",
-              });
-          return result?.content ?? null;
-        } catch {
-          return null;
-        }
+        const messages = [
+          { role: "system" as const, content: instructionText },
+          { role: "user" as const, content: promptText },
+        ];
+        const result = this.config.modelSource === "gateway" && this._fastGatewayLlm
+          ? await this._fastGatewayLlm.chatCompletion(messages, {
+              maxTokens: maxCompletionTokens,
+              timeoutMs: this.config.localLlmFastTimeoutMs,
+              // LCM is latency-sensitive. A configured fast persona is the
+              // explicit fast-tier route; otherwise use taskModelChain so LCM
+              // avoids falling to an expensive gateway default. Issue #1473.
+              ...(this.config.fastGatewayAgentId
+                ? { agentId: this.config.fastGatewayAgentId }
+                : gatewayTaskChainOptions(this.config)),
+            })
+          : await this.fastLlm.chatCompletion(messages, {
+              maxTokens: maxCompletionTokens,
+              operation: "lcm-summarize",
+              priority: "background",
+            });
+        return result?.content ?? null;
       };
       this.lcmEngine = new LcmEngine(config, summarizeFn);
     }
@@ -2787,17 +2794,7 @@ export class Orchestrator {
   private assembleRecallSections(
     sectionBuckets: RecallSectionBuckets,
     budgetOverride?: number,
-  ): {
-    sections: string[];
-    includedIds: string[];
-    omittedIds: string[];
-    truncated: boolean;
-    includedMemories: IncludedMemory[];
-    includedMemoryIds: string[];
-    includedMemoryPaths: string[];
-    includedMemoryNamespaces: Array<string | undefined>;
-    omittedMemoryIds: string[];
-  } {
+  ): ReturnType<RecallSectionCoordinator["assembleRecallSections"]> {
     return this.recallSectionCoordinator.assembleRecallSections(
       sectionBuckets,
       budgetOverride,
@@ -3717,6 +3714,8 @@ export class Orchestrator {
       allowLifecycleFiltered?: boolean;
       allowDedicatedSurface?: boolean;
       asOfMs?: number;
+      /** Rewind anchor in ms-since-epoch — drops memories created after it (as_of_ts). */
+      asOfTsMs?: number;
       blockedPaths?: Set<string>;
       requestingConnector?: string;
     },
@@ -3735,6 +3734,8 @@ export class Orchestrator {
       allowLifecycleFiltered?: boolean;
       allowDedicatedSurface?: boolean;
       asOfMs?: number;
+      /** Rewind anchor in ms-since-epoch — drops memories created after it (as_of_ts). */
+      asOfTsMs?: number;
       deadlineAtMs?: number | null;
       abortSignal?: AbortSignal;
       dropUnresolved?: boolean;
@@ -3765,6 +3766,8 @@ export class Orchestrator {
        * string at the input boundary (CLI / HTTP / MCP).
        */
       asOfMs?: number;
+      /** Rewind anchor in ms-since-epoch — drops memories created after it (as_of_ts). */
+      asOfTsMs?: number;
       requestingConnector?: string;
     },
   ): Promise<QmdSearchResult[]> {

@@ -1,13 +1,4 @@
-/**
- * Verbatim-artifact keyword scan — extracted from `storage.ts` so the scan can
- * be made interruptible without growing that file (issue #2291).
- *
- * The scan re-tokenizes every stored artifact, and `fetchActiveArtifactsForNamespace`
- * repeats it with a growing fetch limit. On a large artifact tier that is long
- * enough to starve the event loop, which would stop a recall section deadline
- * from ever firing — so the loop yields periodically and observes cancellation.
- */
-
+/** Shared scoring for the token index and the live artifacts it nominates. */
 import { throwIfAborted } from "./abort-error.js";
 import { yieldToEventLoop } from "./recall-qos.js";
 import type { MemoryFile } from "./types.js";
@@ -58,6 +49,10 @@ export function tokenizeArtifactSearchText(input: string): string[] {
     .filter((t) => !ARTIFACT_SEARCH_STOPWORDS.has(t));
 }
 
+export function artifactTokens(memory: MemoryFile): string[] {
+  return [...new Set(tokenizeArtifactSearchText(`${memory.content} ${(memory.frontmatter.tags ?? []).join(" ")}`))];
+}
+
 export interface ArtifactSearchOptions {
   abortSignal?: AbortSignal;
 }
@@ -75,21 +70,23 @@ export interface ArtifactSearchOptions {
  * checks the caller's signal there, so a pending recall section deadline can fire
  * mid-scan and an abandoned recall stops scanning instead of running to the end.
  */
-export async function selectArtifactMatches(
-  loadArtifacts: () => Promise<MemoryFile[]>,
+export async function selectArtifactMatches<T extends MemoryFile | { tokens: string[] }>(
+  loadArtifacts: () => Promise<T[]>,
   query: string,
   maxResults: number,
   options: ArtifactSearchOptions = {},
-): Promise<MemoryFile[]> {
+): Promise<T[]> {
   throwIfAborted(options.abortSignal, "artifact search aborted");
   const tokens = tokenizeArtifactSearchText(query);
   if (tokens.length === 0) return [];
 
+  const weights = new Map<string, number>();
+  for (const token of tokens) weights.set(token, (weights.get(token) ?? 0) + 1);
   const artifacts = await loadArtifacts();
   // The scan below never awaits real I/O, so this is the last chance to observe a
   // signal that fired while the tier was being read.
   throwIfAborted(options.abortSignal, "artifact search aborted");
-  const hits: Array<{ score: number; memory: MemoryFile }> = [];
+  const hits: Array<{ score: number; memory: T }> = [];
   let scanned = 0;
   for (const memory of artifacts) {
     scanned += 1;
@@ -97,13 +94,9 @@ export async function selectArtifactMatches(
       await yieldToEventLoop();
       throwIfAborted(options.abortSignal, "artifact search aborted");
     }
-    const indexedTokens = new Set(
-      tokenizeArtifactSearchText(`${memory.content} ${(memory.frontmatter.tags ?? []).join(" ")}`),
-    );
+    const indexedTokens = "tokens" in memory ? memory.tokens : artifactTokens(memory);
     let score = 0;
-    for (const token of tokens) {
-      if (indexedTokens.has(token)) score += 1;
-    }
+    for (const token of indexedTokens) score += weights.get(token) ?? 0;
     if (score > 0) {
       hits.push({ score, memory });
     }
