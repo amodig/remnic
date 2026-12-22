@@ -24,7 +24,7 @@ import { log } from "../logger.js";
  * commitConsolidatedProfile.
  */
 
-interface FactDedupMatchOptions {
+export interface FactDedupMatchOptions {
   readonly category: string;
   readonly contentHashDedupKey: string;
   readonly connector?: string;
@@ -48,6 +48,28 @@ function matchesActiveConnectorDuplicate(memory: MemoryFile, opts: FactDedupMatc
 }
 
 /**
+ * Find the confirmed surviving duplicate — the complete predicate (same
+ * category, active, same normalized content, same connector) that
+ * `confirmActiveFactDuplicate` applies. Shared by the persist-time confirm
+ * and the dedup-path contradiction resolve so the resolve re-targets the
+ * copy the confirm actually matched, never a content-only lookalike.
+ */
+export async function findActiveConnectorDuplicate(
+  storage: StorageManager,
+  opts: FactDedupMatchOptions,
+): Promise<MemoryFile | null> {
+  const [hotMems, coldMems] = await Promise.all([
+    storage.readAllMemories(),
+    storage.readAllColdMemories(),
+  ]);
+  return (
+    hotMems.find((m) => matchesActiveConnectorDuplicate(m, opts)) ??
+    coldMems.find((m) => matchesActiveConnectorDuplicate(m, opts)) ??
+    null
+  );
+}
+
+/**
  * Connector-aware duplicate confirm: same final semantics as the persist-time
  * check — an authoritative index miss is a clean NOT-duplicate, a hash hit or
  * a non-authoritative/failed lookup must be confirmed against the hot+cold
@@ -55,16 +77,16 @@ function matchesActiveConnectorDuplicate(memory: MemoryFile, opts: FactDedupMatc
  * and a corpus-scan failure fails OPEN so an unverifiable state cannot
  * silently drop content.
  */
-export async function confirmActiveFactDuplicate(
+export async function lookupActiveFactDuplicate(
   storage: StorageManager,
   opts: FactDedupMatchOptions,
-): Promise<boolean> {
+): Promise<MemoryFile | null> {
   try {
     // One lookup returns the MISS together with the authority behind it, so a
     // stale MISS is never paired with authority from another moment: any
     // second read of authority can rebuild the index and bless it (#3312).
     const lookup = await storage.lookupContentHash(opts.contentHashDedupKey);
-    if (!lookup.present && lookup.authoritative) return false;
+    if (!lookup.present && lookup.authoritative) return null;
   } catch {
     // Dedup lookup failed (e.g. the authoritative rebuild could not run). Do
     // NOT fail-open into a possible duplicate — confirm against the corpus.
@@ -73,18 +95,20 @@ export async function confirmActiveFactDuplicate(
     // #2016 cold-tier finding: the authoritative content-hash rebuild unions
     // the HOT and COLD tiers, so a cold-only active copy must still confirm
     // the duplicate and suppress the redundant hot write.
-    const [hotMems, coldMems] = await Promise.all([
-      storage.readAllMemories(),
-      storage.readAllColdMemories(),
-    ]);
-    return hotMems.some((m) => matchesActiveConnectorDuplicate(m, opts)) ||
-      coldMems.some((m) => matchesActiveConnectorDuplicate(m, opts));
+    return await findActiveConnectorDuplicate(storage, opts);
   } catch (err) {
     log.warn(
       `connector-aware dedup scan failed for storage ${storage.dir}; writing fail-open: ${err instanceof Error ? err.message : String(err)}`,
     );
-    return false;
+    return null;
   }
+}
+
+export async function confirmActiveFactDuplicate(
+  storage: StorageManager,
+  opts: FactDedupMatchOptions,
+): Promise<boolean> {
+  return (await lookupActiveFactDuplicate(storage, opts)) !== null;
 }
 
 export type FactDedupWindowOutcome<T> = { suppressed: true } | { suppressed: false; result: T };
