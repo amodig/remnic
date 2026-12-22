@@ -1,5 +1,5 @@
 import { classifyExtractionOrigin, type ExtractionSourceContext } from "./extraction-origin-context.js";
-import { confirmActiveFactDuplicate, persistUnderFactDedupWindow } from "./fact-dedup-window.js";
+import { confirmActiveFactDuplicate, lookupActiveFactDuplicate, persistUnderFactDedupWindow } from "./fact-dedup-window.js";
 import { backfillDuplicateTemporalBounds, resolveDedupContradictionOnSurvivor, runDedupPostConfirm, type DedupPostConfirmContext } from "./extraction-persist-dedup.js";
 import { writePromotionUnderFactDedupWindow } from "./promotion-dedup-window.js";
 import { CommittedWriteFinalization, rethrowAfterCommittedWriteFinalization } from "./extraction-persist-failure.js";
@@ -1699,11 +1699,15 @@ export class ExtractionPersistCoordinator {
         citationEnabled,
         citationTemplate,
       });
+      const dedupMatchOpts = raceDedupOpts(contentHashDedupKey);
       // Fact dedup disabled → skip the authority check AND the corpus
       // confirmation, so a disabled deployment never suppresses a write via
       // dedup (PR #2016 thread SD-nH).
+      let survivorId: string | undefined;
       if (factDedupEnabled) {
-        exactDuplicate = await confirmActiveFactDuplicate(targetStorage, raceDedupOpts(contentHashDedupKey));
+        const survivor = await lookupActiveFactDuplicate(targetStorage, dedupMatchOpts);
+        exactDuplicate = survivor !== null;
+        survivorId = survivor?.frontmatter.id;
       }
       // PR #2016/#3231: finalize committed writes before a fail-closed
       // window throw propagates (PRRT_kwDORJXyws6zxG6H).
@@ -1737,19 +1741,14 @@ export class ExtractionPersistCoordinator {
         judgeVerdictsByFactIndex,
         biTemporal,
         contentHashDedupKey,
-        dedupMatchOpts: raceDedupOpts(contentHashDedupKey),
+        dedupMatchOpts,
+        survivorId,
         sourceConnector: sourceContext?.sourceConnector,
         anchorSnapshots,
         backfillPromotionCopies: backfillTemporalBoundsOnPromotionCopies,
       };
       if (exactDuplicate && injectionScreenStatus !== "pending_review") {
-        // Repeated identical evidence must still advance the CUSUM gate:
-        // the duplicate is evidence the same contradiction persists, and
-        // skipping the check entirely would freeze the accumulator below
-        // alarm forever. Run detection against the surviving copy; the
-        // gate observation happens inside checkForContradiction. When the
-        // alarm fires, resolve against the existing replacement instead
-        // of writing another copy.
+        // Repeated evidence must advance CUSUM without comparing the survivor to itself.
         await runDedupPostConfirm(dedupPostConfirmCtx);
         log.debug(
           `dedup: skipping duplicate fact "${fact.content.slice(0, 60)}…" in storage ${targetStorage.dir}`,

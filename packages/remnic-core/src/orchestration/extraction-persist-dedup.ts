@@ -21,6 +21,7 @@ import type { JudgeVerdict } from "../extraction-judge.js";
 import { isAboveImportanceThreshold } from "../importance.js";
 import { resolveRecallEnhancementCapabilities } from "../capabilities.js";
 import { log } from "../logger.js";
+import { optionalString } from "../store-contract.js";
 import { findActiveConnectorDuplicate, type FactDedupMatchOptions } from "./fact-dedup-window.js";
 import type { ExtractionAnchorSnapshot } from "./extraction-anchor-snapshot.js";
 import type { ExtractionPersistDeps } from "./extraction-persist-deps.js";
@@ -56,6 +57,7 @@ export interface DedupPostConfirmContext {
   biTemporal?: FactEventTime;
   contentHashDedupKey: string;
   dedupMatchOpts: FactDedupMatchOptions;
+  survivorId?: string;
   sourceConnector?: string;
   anchorSnapshots: ExtractionAnchorSnapshot;
   backfillPromotionCopies: DedupPromotionBackfill;
@@ -103,13 +105,9 @@ export type DedupContradictionVerdict = {
   supersedeAuthorized?: boolean;
 };
 
-/** Repeated identical evidence still advances the per-entity CUSUM gate —
- *  skipping the check would freeze the accumulator below alarm forever.
- *  Detection runs against the surviving copy; when the alarm fires the
- *  resolve targets that same copy (the complete dedup predicate — same
- *  category, active, normalized content, connector — picks the survivor the
- *  confirm matched, never a content-only lookalike), and every detected
- *  verdict records a `contradicts` link on it for review. */
+/** Repeated evidence still advances CUSUM. Exclude the survivor from the
+ *  comparison (a compatible self-match would reset the entity signal), then
+ *  recheck the full dedup predicate before resolving or annotating it. */
 async function observeAndResolveDedupContradiction(ctx: DedupPostConfirmContext): Promise<void> {
   let contradiction: DedupContradictionVerdict | null | undefined;
   if (
@@ -117,14 +115,16 @@ async function observeAndResolveDedupContradiction(ctx: DedupPostConfirmContext)
     dedupFactEligibleForResolution(ctx)
   ) {
     const targetNamespace = ctx.deps.storageDirNamespace(ctx.storage.dir);
+    const entityRef = optionalString(ctx.fact.entityRef);
     contradiction = await ctx.deps.checkForContradiction(
       ctx.fact.content,
       ctx.writeCategory,
       targetNamespace,
       {
-        entityRef: ctx.fact.entityRef,
+        entityRef,
+        excludeMemoryId: ctx.survivorId,
         structuredAttributes: ctx.fact.structuredAttributes,
-        storageSnapshot: await ctx.anchorSnapshots.get(ctx.storage, ctx.fact.entityRef),
+        storageSnapshot: await ctx.anchorSnapshots.get(ctx.storage, entityRef),
       },
     );
   }
