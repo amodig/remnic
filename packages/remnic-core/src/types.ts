@@ -12,10 +12,10 @@ import type { SessionObserverBandConfig } from "./session-observer-bands.js";
 import type { ReplicaPeersConfig } from "./replica-peers-config.js";
 import type { ExternalWikiRoot } from "./external-wiki-config.js";
 import type { StateViewResult } from "./recall-state-view.js";
-import type { ContradictionLocalizationConfig, ContradictionScanConfig } from "./contradiction-config.js";
+import type { ContradictionCusumConfig, ContradictionLocalizationConfig, ContradictionScanConfig } from "./contradiction-config.js";
 import type { GraphPathScoringConfig } from "./graph-path-scoring-config.js"; export type { GraphPathScoringConfig };
 import type { OutcomeBoostConfig } from "./outcome-boost-config.js"; export type { OutcomeBoostConfig };
-export type { ContradictionLocalizationConfig, ContradictionScanConfig } from "./contradiction-config.js";
+export type { ContradictionCusumConfig, ContradictionLocalizationConfig, ContradictionScanConfig } from "./contradiction-config.js";
 export type { BackgroundGenerationConfig } from "./background-generation-config.js";
 import type { BackgroundGenerationConfig } from "./background-generation-config.js";
 import type {
@@ -894,7 +894,7 @@ export interface PluginConfig
   /** Nightly contradiction-scan cron config (issue #520). */
   contradictionScan: ContradictionScanConfig;
   /** Anchor-first contradiction candidate localization settings (issue #2327). */
-  contradictionLocalization: ContradictionLocalizationConfig;
+  contradictionLocalization: ContradictionLocalizationConfig; /** Alarm-guarded CUSUM supersede gating (issue #218). */ contradictionCusum: ContradictionCusumConfig;
   /** One-hop dependency invalidation propagation settings (issue #2326). */
   dependencyPropagation: DependencyPropagationConfig;
   // Temporal Supersession (issue #375)
@@ -2334,7 +2334,7 @@ export interface PluginConfig
    * `REMNIC_EMIT_LEGACY_TOOLS` (falls back to `ENGRAM_EMIT_LEGACY_TOOLS`).
    */
   emitLegacyTools: boolean;
-  /** MCP `tools/list` surface profile: `"full"` (default) or `"core"` minimal verbs + `tools_discover` (Workbook #204). */
+  /** MCP `tools/list` surface profile: `"core"` (default, 17 high-frequency tools) or `"full"`. Also `REMNIC_MCP_TOOL_PROFILE` / `--profile`. */
   mcpToolProfile: "full" | "core";
   // Codex citation parity (issue #379)
   /** Enable oai-mem-citation blocks in recall responses. Default false. */

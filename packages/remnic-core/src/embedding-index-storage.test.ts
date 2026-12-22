@@ -12,7 +12,13 @@ import os from "node:os";
 import path from "node:path";
 import { chmod, lstat, mkdtemp, mkdir, readFile, readdir, rename, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import { EmbeddingGenerationLockLostError } from "./embedding-generation-lock.js";
-import { EmbeddingIndexFileStore, EmbeddingIndexStorageError, type EmbeddingIndexStoreIo } from "./embedding-index-storage.js";
+import {
+  EmbeddingIndexFileStore,
+  EmbeddingIndexStorageError,
+  shardEntriesForIndex,
+  type EmbeddingIndexEntry,
+  type EmbeddingIndexStoreIo,
+} from "./embedding-index-storage.js";
 
 const SHARD_FILE = JSON.stringify({
   version: 1,
@@ -29,6 +35,49 @@ function newStore(memoryDir: string): EmbeddingIndexFileStore {
     path.join(stateDir, "embedding-fallback-status.json"),
   );
 }
+
+test("legacy reads and shard grouping keep mutable arrays unless the fallback opts into packing", async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "embedding-legacy-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const store = newStore(dir);
+  const original = JSON.parse(SHARD_FILE);
+  original.entries["mem-old"].vector = new Array<number>(128).fill(0.5);
+  await mkdir(path.join(dir, "state"));
+  await writeFile(path.join(dir, "state", "embeddings.json"), JSON.stringify(original));
+  const read: Awaited<ReturnType<typeof store.readFileAt>> = await store.readLegacy();
+  assert.equal(read.outcome, "ok");
+  const [shard] = shardEntriesForIndex(read.file).values();
+  assert.equal(shard["mem-old"].vector.push(1), 129);
+  const packed = await store.readLegacy(true);
+  assert.equal(packed.outcome, "ok");
+  assert.ok(packed.file.entries["mem-old"].vector instanceof Float32Array);
+  assert.deepEqual(JSON.parse(JSON.stringify(packed.file)), original);
+});
+
+test("shard loads compact only exact vectors and rewrites preserve the JSON array and every value", async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "embedding-precision-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const store = newStore(dir);
+  const shards = path.join(dir, "state", "embeddings");
+  await mkdir(shards, { recursive: true });
+  const file = path.join(shards, "shard-0058.json");
+  for (const last of [Math.fround(0.1), 0.1]) {
+    const vector = [...new Array<number>(1535).fill(-0.5), last];
+    const original = JSON.parse(SHARD_FILE);
+    original.entries["mem-old"].vector = vector;
+    await writeFile(file, JSON.stringify(original));
+    const entries: Record<string, EmbeddingIndexEntry> = {};
+    await store.readShardGenerationInto(entries);
+    assert.ok(Array.isArray(entries["mem-old"].vector));
+    const identity = await store.readShardGenerationInto(entries, true);
+    assert.ok(identity);
+    const loaded = entries["mem-old"].vector;
+    assert.equal(loaded instanceof Float32Array, last === Math.fround(last));
+    assert.deepEqual([...loaded], vector);
+    await store.persist({ version: 1, ...identity, entries }, { touchedIds: ["mem-old"] });
+    assert.deepEqual(JSON.parse(await readFile(file, "utf8")), original);
+  }
+});
 
 test("detectLayout returns sharded on the first post-gap call and ignores a stray legacy file", async () => {
   const memoryDir = await mkdtemp(path.join(os.tmpdir(), "remnic-emb3146-gapfirst-"));

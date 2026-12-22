@@ -27,26 +27,27 @@ import {
 } from "./embedding-generation-marker.js";
 import { readEnvVar } from "./runtime/env.js";
 import type { EmbeddingGenerationFence } from "./embedding-generation-lock.js";
+import { checkedVector, type PackedVector } from "./embedding-vector.js";
 
 export type EmbeddingProviderType = "openai" | "local" | "host";
 
-export type EmbeddingIndexEntry = {
-  vector: number[];
+export type EmbeddingIndexEntry<V = number[] | PackedVector> = {
+  vector: V;
   path: string;
 };
 
-export type EmbeddingIndexFile = {
+export type EmbeddingIndexFile<V = number[] | PackedVector> = {
   version: 1;
   provider: EmbeddingProviderType;
   model: string;
-  entries: Record<string, EmbeddingIndexEntry>;
+  entries: Record<string, EmbeddingIndexEntry<V>>;
 };
 
 export type EmbeddingIndexIdentity = Pick<EmbeddingIndexFile, "provider" | "model">;
 
 /** Outcome of reading one managed index file (legacy or shard). */
-export type ManagedIndexRead =
-  | { outcome: "ok"; file: EmbeddingIndexFile }
+export type ManagedIndexRead<V = number[] | PackedVector> =
+  | { outcome: "ok"; file: EmbeddingIndexFile<V> }
   | { outcome: "absent" }
   | { outcome: "foreign" }
   | { outcome: "unreadable"; reason: string };
@@ -219,7 +220,9 @@ export function isInvalidStringLengthError(err: unknown): boolean {
  * tagged reason, mutations fail closed, and the bytes are never overwritten
  * (issue #3148 review, round 4).
  */
-export function parseEmbeddingIndexDocument(raw: string): ManagedIndexRead {
+export function parseEmbeddingIndexDocument(raw: string, compact: boolean): ManagedIndexRead;
+export function parseEmbeddingIndexDocument(raw: string): ManagedIndexRead<number[]>;
+export function parseEmbeddingIndexDocument(raw: string, compact = false): ManagedIndexRead {
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw);
@@ -268,14 +271,14 @@ export function parseEmbeddingIndexDocument(raw: string): ManagedIndexRead {
     if (!Array.isArray(candidate.vector)) {
       return { outcome: "unreadable", reason: `entry ${id}.vector must be an array` };
     }
-    for (const component of candidate.vector) {
-      if (!Number.isFinite(component)) {
-        return {
-          outcome: "unreadable",
-          reason: `entry ${id}.vector must contain only finite numbers`,
-        };
-      }
+    const vector = checkedVector(candidate.vector, compact);
+    if (!vector) {
+      return {
+        outcome: "unreadable",
+        reason: `entry ${id}.vector must contain only finite numbers`,
+      };
     }
+    candidate.vector = vector;
   }
   return { outcome: "ok", file: parsed as EmbeddingIndexFile };
 }
@@ -285,10 +288,10 @@ export function parseEmbeddingIndexDocument(raw: string): ManagedIndexRead {
  * assignment. Shared by `persist()` and the offline-sync generation
  * transaction so a converted generation shards identically everywhere.
  */
-export function shardEntriesForIndex(
-  index: EmbeddingIndexFile,
-): Map<number, Record<string, EmbeddingIndexEntry>> {
-  const groups = new Map<number, Record<string, EmbeddingIndexEntry>>();
+export function shardEntriesForIndex<V extends EmbeddingIndexEntry["vector"]>(
+  index: EmbeddingIndexFile<V>,
+): Map<number, Record<string, EmbeddingIndexEntry<V>>> {
+  const groups = new Map<number, Record<string, EmbeddingIndexEntry<V>>>();
   for (const id of Object.keys(index.entries)) {
     const shardIndex = shardIndexOf(id, SHARD_COUNT);
     const group = groups.get(shardIndex);
@@ -570,42 +573,47 @@ export class EmbeddingIndexFileStore {
    */
   async identityStamp(): Promise<string> {
     const layout = await this.detectLayout();
-    if (layout === "sharded") {
-      const info = await lstat(this.shardDir).catch((err) => {
-        // SAFETY: only the errno code is inspected; any other rejection shape rethrows uninterpreted.
-        if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
-        throw new EmbeddingIndexStorageError(
-          `cannot stat embedding index shard directory ${this.shardDir}: ${err instanceof Error ? err.message : String(err)}`,
-        );
-      });
-      if (!info) return "rename-gap";
-      const marker = await this.readGenerationMarker();
-      // An in-flight marker must never produce a repeatable stamp: a probe
-      // that cached one (completion write failed) must revalidate on every
-      // later probe until a publication completes.
-      if (marker) {
-        if (marker === GENERATION_MARKER_IN_FLIGHT) return `gen:${randomUUID()}`;
-        return `gen:${marker}:${info.ino}:${info.mtimeMs}`;
+    if (layout === "empty") return "empty";
+    const sharded = layout === "sharded";
+    const target = sharded ? this.shardDir : this.indexPath;
+    const info = await (sharded ? lstat(target) : stat(target)).catch((err) => {
+      // SAFETY: only the errno code is inspected; any other rejection shape rethrows uninterpreted.
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
+      throw new EmbeddingIndexStorageError(
+        `cannot stat embedding index ${sharded ? "shard directory" : "file"} ${target}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    });
+    if (!info) return "rename-gap";
+    const marker = await this.readGenerationMarker();
+    // Never let an interrupted publication produce a reusable stamp.
+    if (marker === GENERATION_MARKER_IN_FLIGHT) return `gen:${randomUUID()}`;
+    const source = marker ? `gen:${marker}` : sharded ? "shard" : "legacy";
+    return `${source}:${info.ino}:${info.mtimeMs}`;
+  }
+
+  /** Under the generation lock, detect edits that leave the directory stamp unchanged. */
+  async shardMutationStamp(memoryId: string, expected?: string | null): Promise<{ all: string | null; untouched: string } | null> {
+    if ((await this.detectLayout()) !== "sharded") return null;
+    const marker = await this.readGenerationMarker();
+    const target = shardFileName(shardIndexOf(memoryId, SHARD_COUNT));
+    let all = "";
+    let untouched = "";
+    const names = await this.readShardNames();
+    if (expected !== undefined && names.includes(target) !== (expected !== null)) return null;
+    for (const name of names) {
+      const file = path.join(this.shardDir, name);
+      const info = await lstat(file, { bigint: true });
+      if (!info.isFile()) throw new EmbeddingIndexStorageError(`not a regular embedding shard: ${name}`);
+      if (name === target && expected !== undefined && expected !== null) {
+        if (info.size > resolveIndexHardReadCharLimit()) return null;
+        const actual = this.io ? await this.io.readUtf8(file) : await readFile(file, "utf8");
+        if (actual !== expected) return null;
       }
-      return `shard:${info.ino}:${info.mtimeMs}`;
+      const stamp = `${name}:${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs};`;
+      all += stamp;
+      if (name !== target) untouched += stamp;
     }
-    if (layout === "legacy") {
-      const info = await stat(this.indexPath).catch((err) => {
-        // SAFETY: only the errno code is inspected; any other rejection shape rethrows uninterpreted.
-        if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
-        throw new EmbeddingIndexStorageError(
-          `cannot stat embedding index file ${this.indexPath}: ${err instanceof Error ? err.message : String(err)}`,
-        );
-      });
-      if (!info) return "rename-gap";
-      const marker = await this.readGenerationMarker();
-      if (marker) {
-        if (marker === GENERATION_MARKER_IN_FLIGHT) return `gen:${randomUUID()}`;
-        return `gen:${marker}:${info.ino}:${info.mtimeMs}`;
-      }
-      return `legacy:${info.ino}:${info.mtimeMs}`;
-    }
-    return "empty";
+    return { all: marker && marker !== GENERATION_MARKER_IN_FLIGHT ? `${marker}:${all}` : null, untouched };
   }
 
   /** Header identity of the authoritative generation, read leniently. */
@@ -633,15 +641,16 @@ export class EmbeddingIndexFileStore {
 
   /**
    * Load every readable shard into `merged`. Returns the generation identity.
-   * Unreadable shards record durable diagnostics; `strict` additionally
-   * fails the mutation closed.
+   * Only the fallback's private cache opts into packed vectors. Ordinary
+   * file reads and offline sync keep their original number arrays.
    */
   async readShardGenerationInto(
     merged: Record<string, EmbeddingIndexEntry>,
+    compact = false,
   ): Promise<EmbeddingIndexIdentity | null> {
     let identity: EmbeddingIndexIdentity | null = null;
     for (const name of await this.readShardNames()) {
-      const read = await this.readFileAt(path.join(this.shardDir, name));
+      const read = await this.readFileAt(path.join(this.shardDir, name), compact);
       if (read.outcome !== "ok") {
         if (read.outcome === "unreadable") {
           await this.recordIndexStatus({
@@ -680,8 +689,10 @@ export class EmbeddingIndexFileStore {
     return identity;
   }
 
-  async readLegacy(): Promise<ManagedIndexRead> {
-    return this.readFileAt(this.indexPath);
+  async readLegacy(compact: boolean): Promise<ManagedIndexRead>;
+  async readLegacy(): Promise<ManagedIndexRead<number[]>>;
+  async readLegacy(compact = false): Promise<ManagedIndexRead> {
+    return this.readFileAt(this.indexPath, compact);
   }
 
   /**
@@ -725,7 +736,9 @@ export class EmbeddingIndexFileStore {
     );
   }
 
-  async readFileAt(filePath: string): Promise<ManagedIndexRead> {
+  async readFileAt(filePath: string, compact: boolean): Promise<ManagedIndexRead>;
+  async readFileAt(filePath: string): Promise<ManagedIndexRead<number[]>>;
+  async readFileAt(filePath: string, compact = false): Promise<ManagedIndexRead> {
     await this.assertGenerationFileNotSymlinked(filePath);
     const hardLimit = resolveIndexHardReadCharLimit();
     let size = 0;
@@ -757,7 +770,7 @@ export class EmbeddingIndexFileStore {
     } catch (err) {
       return { outcome: "unreadable", reason: `read failed: ${err instanceof Error ? err.message : String(err)}` };
     }
-    return parseEmbeddingIndexDocument(raw);
+    return parseEmbeddingIndexDocument(raw, compact);
   }
 
   private async readShardNames(): Promise<string[]> {
@@ -791,6 +804,7 @@ export class EmbeddingIndexFileStore {
     opts: {
       touchedIds?: readonly string[];
       memoryId?: string;
+      captureDirtyShard?: (body: string | null) => void;
       /** Reasserts mutation-lock ownership immediately before each destructive write (after serialization). */
       fence?: EmbeddingGenerationFence;
     } = {},
@@ -842,6 +856,7 @@ export class EmbeddingIndexFileStore {
           shardIndex,
           body: serializeEmbeddingShard(index, shardIndex, groups.get(shardIndex)!, limit),
         }));
+      if (targets.length === 1) opts.captureDirtyShard?.(payloads[0]?.body ?? null);
       // Serialization is done: reassert lock ownership immediately before
       // the destructive live-generation writes.
       await opts.fence?.();

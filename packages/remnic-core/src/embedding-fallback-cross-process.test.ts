@@ -23,7 +23,7 @@ import {
   registerHostEmbeddingProvider,
   type HostEmbeddingProvider,
 } from "./host-embedding-provider.js";
-import type { EmbeddingIndexStoreIo } from "./embedding-index-storage.js";
+import { shardIndexOf, type EmbeddingIndexStoreIo } from "./embedding-index-storage.js";
 
 /** Deterministic across processes: both sides embed with this exact function. */
 function vectorFor(text: string): number[] {
@@ -191,7 +191,7 @@ test("a peer's same-identity write becomes visible to warm searches, via one rev
   );
 });
 
-test("a peer's dirty-shard write into a published generation moves the stamp without a directory swap", async (t) => {
+async function seededShards(t: test.TestContext) {
   const memoryDir = await newMemoryDir();
   t.after(() => rm(memoryDir, { recursive: true, force: true }));
   t.after(() => clearHostEmbeddingProvidersForTest());
@@ -215,6 +215,126 @@ test("a peer's dirty-shard write into a published generation moves the stamp wit
   const shardDir = path.join(memoryDir, "state", "embeddings");
   const seeded = await lstat(shardDir);
   assert.equal(seeded.isDirectory(), true, "precondition: seed migrated to the published sharded generation");
+  return { memoryDir, counting, fallback, shardDir, seeded };
+}
+
+test("a late local probe cannot discard a completed publication and force the next write to reload", async (t) => {
+  const { counting, fallback } = await seededShards(t);
+  const writing = Promise.withResolvers<void>();
+  const reading = Promise.withResolvers<void>();
+  const published = Promise.withResolvers<void>();
+  const { readUtf8, writeUtf8 } = counting.io;
+  counting.io.writeUtf8 = async (...args) => {
+    counting.io.readUtf8 = async (file) => {
+      counting.io.readUtf8 = readUtf8;
+      const raw = await readUtf8(file);
+      reading.resolve();
+      await published.promise;
+      return raw;
+    };
+    writing.resolve();
+    await reading.promise;
+    await writeUtf8(...args);
+  };
+  const write = fallback.indexFile("mem-b", CHILD_TEXT, "facts/b.md");
+  await writing.promise;
+  const search = fallback.search(CHILD_TEXT, 5);
+  await write;
+  published.resolve();
+  assert.equal((await search)[0]?.id, "mem-b");
+  Object.assign(counting.io, { readUtf8, writeUtf8 });
+  const before = counting.reads();
+  await fallback.removeFromIndex("mem-b");
+  assert.ok(counting.reads() - before <= 2, "only the header and dirty shard may be read");
+  assert.ok(!(await fallback.search(CHILD_TEXT, 20)).some(hit => hit.id === "mem-b"));
+});
+
+test("a direct shard edit invalidates reuse even without a new generation marker", async (t) => {
+  const { fallback, shardDir } = await seededShards(t);
+  const shard = String(shardIndexOf("mem-a-0", 64)).padStart(4, "0");
+  const file = path.join(shardDir, `shard-${shard}.json`);
+  const raw = await readFile(file, "utf8");
+  assert.ok(raw.includes("parent-a-0.md"));
+  await writeFile(file, raw.replace("parent-a-0.md", "edited-a-0.md"));
+  await fallback.indexFile("mem-b", CHILD_TEXT, "facts/b.md");
+  const hits = await fallback.search(PARENT_TEXT, 20);
+  assert.match(hits.find(hit => hit.id === "mem-a-0")?.path ?? "", /edited-a-0\.md$/);
+});
+
+test("a concurrent edit to an untouched shard cannot be certified by the writer", async (t) => {
+  const { counting, fallback, shardDir } = await seededShards(t);
+  const other = shardIndexOf("mem-a-0", 64);
+  assert.notEqual(other, shardIndexOf("mem-b", 64));
+  const file = path.join(shardDir, `shard-${String(other).padStart(4, "0")}.json`);
+  const { writeUtf8 } = counting.io;
+  counting.io.writeUtf8 = async (...args) => {
+    const raw = await readFile(file, "utf8");
+    await writeFile(file, raw.replace("parent-a-0.md", "edited-a-0.md"));
+    await writeUtf8(...args);
+  };
+  await fallback.indexFile("mem-b", CHILD_TEXT, "facts/b.md");
+  counting.io.writeUtf8 = writeUtf8;
+  await fallback.removeFromIndex("mem-b");
+  const hits = await fallback.search(PARENT_TEXT, 20);
+  assert.match(hits.find(hit => hit.id === "mem-a-0")?.path ?? "", /edited-a-0\.md$/);
+});
+
+test("a later edit in the just-written shard cannot inherit the publication stamp", async (t) => {
+  const { counting, fallback } = await seededShards(t);
+  const { writeUtf8 } = counting.io;
+  counting.io.writeUtf8 = async (file, body, opts) => {
+    await writeUtf8(file, body, opts);
+    await writeFile(file, body.replace("facts/b.md", "facts/c.md"));
+  };
+  await fallback.indexFile("mem-b", CHILD_TEXT, "facts/b.md");
+  counting.io.writeUtf8 = writeUtf8;
+  await fallback.removeFromIndex("mem-a-0");
+  assert.equal((await fallback.search(CHILD_TEXT, 5))[0]?.path, "facts/c.md");
+});
+
+test("a failed cache check after publication does not report a committed write as failed", async (t) => {
+  const { counting, fallback } = await seededShards(t);
+  const { readUtf8, writeUtf8 } = counting.io;
+  counting.io.writeUtf8 = async (...args) => {
+    await writeUtf8(...args);
+    counting.io.readUtf8 = async () => { throw new Error("post-commit read failed"); };
+  };
+  await fallback.indexFile("mem-b", CHILD_TEXT, "facts/b.md");
+  Object.assign(counting.io, { readUtf8, writeUtf8 });
+  const before = counting.reads();
+  assert.equal((await fallback.search(CHILD_TEXT, 5))[0]?.id, "mem-b");
+  assert.ok(counting.reads() > before);
+});
+
+test("legacy writes read once and removal strictly follows the persisted provider", async (t) => {
+  const memoryDir = await newMemoryDir();
+  t.after(() => rm(memoryDir, { recursive: true, force: true }));
+  t.after(registerHostEmbeddingProvider(memoryDir, hostProvider("host-model-a")));
+  const counting = makeCountingIo();
+  const fallback = new EmbeddingFallback(parentConfig(memoryDir), counting.io);
+  await fallback.indexFile("mem-a", PARENT_TEXT, "facts/a.md");
+  const before = counting.reads();
+  await fallback.indexFile("mem-b", CHILD_TEXT, "facts/b.md");
+  assert.equal(counting.reads() - before, 1);
+  const cold = new EmbeddingFallback(parentConfig(memoryDir), counting.io);
+  await cold.indexFile("mem-b", CHILD_TEXT, "facts/b.md");
+  assert.equal(counting.reads() - before, 2, "a cold legacy mutation also reads once");
+  const file = path.join(memoryDir, "state", "embeddings.json");
+  const disk = JSON.parse(await readFile(file, "utf8"));
+  disk.provider = "openai";
+  disk.model = "text-embedding-3-small";
+  await writeFile(file, JSON.stringify(disk));
+  const { readUtf8 } = counting.io;
+  counting.io.readUtf8 = async () => { throw new Error("temporary read failure"); };
+  await assert.rejects(fallback.removeFromIndex("mem-b"), /temporary read failure/);
+  counting.io.readUtf8 = readUtf8;
+  await fallback.removeFromIndex("mem-b");
+  delete disk.entries["mem-b"];
+  assert.deepEqual(JSON.parse(await readFile(file, "utf8")), disk);
+});
+
+test("a peer's dirty-shard write into a published generation moves the stamp without a directory swap", async (t) => {
+  const { memoryDir, counting, fallback, shardDir, seeded } = await seededShards(t);
 
   const readsAfterSeed = counting.reads();
   await fallback.search(PARENT_TEXT, 5);
