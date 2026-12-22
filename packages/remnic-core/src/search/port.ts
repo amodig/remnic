@@ -54,7 +54,7 @@ export function mergeSearchQueryOptions(
  * rule 34).
  */
 export interface SearchDegradation {
-  backend: "qmd" | "remote" | "meilisearch" | "orama" | "lancedb";
+  backend: "qmd" | "local" | "remote" | "meilisearch" | "orama" | "lancedb";
   code:
     | "backend_unavailable"
     | "backend_error"
@@ -62,6 +62,7 @@ export interface SearchDegradation {
     | "daemon_loading"
     | "subprocess_error"
     | "deadline_exceeded"
+    | "candidate_limit"
     | "remote_error"
     | "vector_tier_unavailable";
   detail?: string;
@@ -105,6 +106,7 @@ export const FATAL_SEARCH_DEGRADATION_CODES: Readonly<
   daemon_loading: true,
   subprocess_error: true,
   deadline_exceeded: true,
+  candidate_limit: true,
   remote_error: true,
 });
 

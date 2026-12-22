@@ -300,12 +300,12 @@ export class RecallSearchPipelineCoordinator {
     const queryAwarePrefilter =
       options.queryAwarePrefilter ??
       (await this.deps.buildQueryAwarePrefilter(prompt, options.recallNamespaces));
-    const scopedSeedResults = queryAwarePrefilter.candidatePaths?.size
+    const seeds = queryAwarePrefilter.candidatePaths ?? queryAwarePrefilter.seedPaths;
+    const scopedSeedResults = seeds?.size
       ? await this.deps.searchScopedMemoryCandidates(
-          queryAwarePrefilter.candidatePaths,
-          prompt,
+          seeds, prompt,
           // Exclude dedicated surfaces before capping the bounded prefilter set.
-          queryAwarePrefilter.candidatePaths.size,
+          seeds.size,
           { allowArchived: options.collection !== undefined },
         )
       : [];

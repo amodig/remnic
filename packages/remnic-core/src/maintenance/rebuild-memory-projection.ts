@@ -27,7 +27,6 @@ import { removeProjectionTemp, sweepStaleProjectionTemps } from "./projection-te
 import {
   getMemoryProjectionPath,
   initializeMemoryProjectionDb,
-  isProjectedMemoryPathValid,
   type ProjectedEntityMentionRow,
   type MemoryProjectionGovernanceAppliedActionRow,
   type MemoryProjectionGovernanceReviewQueueRow,
@@ -40,7 +39,7 @@ import {
   readProjectedNativeKnowledgeChunks,
   parseTimelineRows,
 } from "../memory-projection-store.js";
-import { ensureRecallFtsProjection, readRecallFtsProjectionMeta } from "../recall-fts-projection.js";
+import { prepareCurrentInsert, ensureRecallFtsProjection, readRecallFtsProjectionMeta } from "../recall-fts-projection.js";
 import {
   normalizeProjectionPreview,
   normalizeProjectionTags,
@@ -724,29 +723,7 @@ async function writeProjectionDb(
     insertMeta.run("latestGovernanceRunId", governance?.runId ?? "");
 
     ensureRecallFtsProjection(db);
-    const indexRecall = db.prepare("INSERT INTO recall_fts(rowid, preview_text, tags_json) VALUES (?, ?, ?)");
-    const insertCurrent = db.prepare(`
-      INSERT INTO memory_current (
-        memory_id,
-        category,
-        status,
-        lifecycle_state,
-        path_rel,
-        path_valid,
-        created_at,
-        updated_at,
-        archived_at,
-        superseded_at,
-        entity_ref,
-        source,
-        confidence,
-        confidence_tier,
-        memory_kind,
-        access_count,
-        last_accessed,
-        tags_json, preview_text, private_record
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `);
+    const insertCurrent = prepareCurrentInsert(db, memoryDir);
 
     const insertTimeline = db.prepare(`
       INSERT INTO memory_timeline (
@@ -852,30 +829,7 @@ async function writeProjectionDb(
       }
     };
 
-    await insertChunked(currentRows, (row) => {
-        const tags = JSON.stringify(row.tags ?? []);
-        const { lastInsertRowid } = insertCurrent.run(
-          row.memoryId,
-          row.category,
-          row.status,
-          row.lifecycleState ?? null,
-          row.pathRel,
-          isProjectedMemoryPathValid(memoryDir, row.pathRel) ? 1 : 0,
-          row.created,
-          row.updated,
-          row.archivedAt ?? null,
-          row.supersededAt ?? null,
-          row.entityRef ?? null,
-          row.source,
-          row.confidence,
-          row.confidenceTier,
-          row.memoryKind ?? null,
-          row.accessCount ?? null,
-          row.lastAccessed ?? null, tags, row.preview ?? "",
-          row.privateRecord === true ? 1 : 0,
-        );
-        if (!row.privateRecord) indexRecall.run(lastInsertRowid, row.preview ?? "", tags);
-    });
+    await insertChunked(currentRows, insertCurrent);
 
     await insertChunked(timelineRows, (event) => {
         insertTimeline.run(

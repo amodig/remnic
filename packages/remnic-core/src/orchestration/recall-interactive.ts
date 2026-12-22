@@ -80,6 +80,7 @@ interface RecallPlan extends TemporalRecallPins {
 }
 
 interface Candidates {
+  localFailure?: SearchDegradation["code"];
   rows: QmdSearchResult[];
   source: "hot_qmd" | "qmd_cache" | "local_fts5" | "local_lexical";
 }
@@ -96,7 +97,7 @@ function projectedPaths(dir: string, terms: string[], corpusVersion: number): st
       .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='recall_fts'")
       .get();
     if (!hasFts) return [];
-    // Only a complete, current rebuild may suppress the live filesystem window.
+    // Only a complete, current projection may suppress the live filesystem window.
     if (!db.prepare("SELECT 1 FROM meta WHERE key = 'recallCorpusVersion' AND value = ?").get(String(corpusVersion))) return [];
     const search = db.prepare<[string, number], { path_rel: string }>(`
       SELECT m.path_rel FROM recall_fts f JOIN memory_current m ON m.rowid = f.rowid
@@ -121,13 +122,21 @@ async function localCandidates(
   const terms = normalizeRecallTokens(plan.retrievalQuery).slice(0, 16);
   if (!terms.length) return { rows: [], source: "local_lexical" };
   const tokens = new Set(terms);
+  let localFailure: Candidates["localFailure"];
   const readNamespace = async (namespace: string) => {
     const storage = await deps.storageRouter.storageFor(namespace);
     throwIfAborted(signal);
     const allowed = (file: string) => deps.namespaceFromPath(file) === namespace
       && (!prefilter?.candidatePaths || prefilter.candidatePaths.has(file))
       && !isGenericRecallExcludedPath(file, deps.config, "filesystem");
-    const paths = projectedPaths(storage.dir, terms, storage.getMemoryCorpusVersion()).filter(allowed);
+    const version = storage.getMemoryCorpusVersion();
+    const projected = projectedPaths(storage.dir, terms, version).filter(allowed);
+    // A broad OR page can cancel QMD before it returns the selective seeds.
+    // Rank them together, reserving half the window for unrestricted hits.
+    const seeds = Array.from(prefilter?.seedPaths ?? []).filter(allowed)
+      .slice(0, projected.length ? MAX_LOCAL_CANDIDATES / 2 : MAX_LOCAL_CANDIDATES)
+      .filter(file => isProjectedMemoryPathValid(storage.dir, path.relative(storage.dir, file)));
+    const paths = [...new Set([...seeds, ...projected])].slice(0, MAX_LOCAL_CANDIDATES);
     const admit = (memories: (MemoryFile | null)[]) => {
       throwIfAborted(signal);
       const rows: QmdSearchResult[] = [];
@@ -144,19 +153,24 @@ async function localCandidates(
     };
     if (paths.length) {
       const rows = await admit(await Promise.all(paths.map(file => storage.readMemoryByPath(file))));
-      if (rows.length) return { rows, indexed: true };
+      if (rows.length && storage.getMemoryCorpusVersion() === version) {
+        return { rows, indexed: rows.some(row => projected.includes(row.path)) };
+      }
     }
     // FTS indexes previews only; rejected hits must not hide a match deeper in a live file.
     const window = await storage.readMemoriesWindow({ maxMemories: MAX_LOCAL_CANDIDATES, abortSignal: signal });
+    if (window.truncated) localFailure ??= "candidate_limit";
     return { rows: await admit(window.memories), indexed: false };
   };
   const groups = await Promise.all(plan.recallNamespaces.map(namespace =>
     raceAbort(readNamespace(namespace), signal).catch(error => {
+      localFailure = signal.aborted ? "deadline_exceeded" : "backend_error";
       if (!signal.aborted) log.warn(`Local recall failed for ${namespace}: ${error}`);
       return { rows: [], indexed: false };
     }),
   ));
   return {
+    localFailure,
     rows: groups.flatMap(group => group.rows).sort((a, b) => b.score - a.score).slice(0, plan.qmdFetchLimit),
     source: groups.some(group => group.indexed && group.rows.length) ? "local_fts5" : "local_lexical",
   };
@@ -263,7 +277,7 @@ async function retrieve(deps: RecallInternalDeps, plan: RecallPlan, failures: Se
     // Early returns leave `fallback` un-awaited; it must never reject in
     // the background (a mid-flight `local.cancel()` turns the admission
     // throw into an unhandled rejection).
-    .catch((): Candidates => ({ rows: [], source: "local_lexical" }));
+    .catch((): Candidates => ({ rows: [], source: "local_lexical", localFailure: "backend_error" }));
   let partialAdmitted: QmdSearchResult[] = [];
   try {
     await maybeReprobeQmd(deps, options.abortSignal ?? AbortSignal.timeout(QMD_MS));
@@ -297,22 +311,24 @@ async function retrieve(deps: RecallInternalDeps, plan: RecallPlan, failures: Se
     qmd.dispose();
   }
   let current = await fallback;
+  throwIfAborted(options.abortSignal);
   // QMD failed and the parallel local read ran out of time while waiting on it:
   // read again now, inside what is left of this request's budget.
   if (!current.rows.length && failures.length && local.timedOut) {
-    throwIfAborted(options.abortSignal);
     const retry = createEnrichmentAbortHandle(options.abortSignal,
       Math.max(LOCAL_READ_MS, resolveInteractiveBudgetCeilingMs() - (Date.now() - startedMs)));
     try {
       current = await raceAbort(localCandidates(deps, plan, prefilter, retry.signal), retry.signal);
     } catch (error) {
       throwIfAborted(options.abortSignal);
+      current.localFailure = retry.timedOut ? "deadline_exceeded" : "backend_error";
       log.debug(`Interactive local recall retry failed: ${error}`);
     } finally {
       retry.dispose();
     }
   }
   if (current.rows.length) return current;
+  if (current.localFailure) failures.push({ backend: "local", code: current.localFailure });
   // Partial hot-QMD results beat a stale snapshot and beat nothing.
   if (partialAdmitted.length) return { rows: partialAdmitted, source: "hot_qmd" };
   if (cached?.source !== "stale") return current;

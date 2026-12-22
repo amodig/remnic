@@ -22,6 +22,8 @@ export interface WindowedMemoryReadOptions {
 }
 
 export interface WindowedMemoryReadResult {
+  /** The window budget left candidate paths unexamined. */
+  truncated?: boolean;
   memories: MemoryFile[];
   filePaths: string[];
 }

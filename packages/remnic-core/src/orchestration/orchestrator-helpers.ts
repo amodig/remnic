@@ -286,6 +286,8 @@ export interface RecallInvocationOptions {
 }
 
 export type QueryAwarePrefilter = {
+  /** Advisory only: never narrow full search after the candidate cap is exceeded. */
+  seedPaths?: Set<string>;
   candidatePaths: Set<string> | null;
   temporalFromDate: string | null;
   matchedTags: string[];

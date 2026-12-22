@@ -11,6 +11,7 @@ import { parseConfig } from "./config.js";
 import { rebuildMemoryProjection } from "./maintenance/rebuild-memory-projection.js";
 import { getMemoryProjectionPath } from "./memory-projection-store.js";
 import { Orchestrator } from "./orchestrator.js";
+import { indexMemoriesBatchAsync } from "./temporal-index.js";
 import { openBetterSqlite3 } from "./runtime/better-sqlite.js";
 
 async function fixture(t: test.TestContext) {
@@ -342,4 +343,81 @@ test("a slow QMD search is dropped once local memory already has an answer", asy
   const { result } = await recall("Citrine launch port", undefined, undefined, 2, 60_000);
   assert.deepEqual(result.memoryIds, [id]);
   assert.ok(heldMs < 350, `QMD was held ${heldMs} ms, close to its full budget`);
+});
+
+test("interactive FTS tracks creations and replacements but never bridges a missed corpus version", async t => {
+  const { memoryDir, orchestrator, recall } = await fixture(t);
+  const { storage } = orchestrator;
+  orchestrator.qmd.search = async () => [];
+  await rebuildMemoryProjection({ memoryDir, storage, dryRun: false });
+  const { id } = await storage.writeMemory("fact", "Heliotrope deployment", { tags: ["violet"] });
+  const created = await recall("Heliotrope");
+  assert.deepEqual(created.result.memoryIds, [id]);
+  assert.ok(created.result.sourcesUsed.includes("local_fts5"));
+  assert.equal(await storage.updateMemory(id, "Aquamarine deployment"), true);
+  const edited = await storage.getMemoryById(id);
+  assert.ok(edited);
+  await storage.writeMemoryFrontmatter(edited, { tags: ["indigo"] });
+  await storage.writeEntity("Heliotrope", "project", ["A deployment"]);
+  assert.equal(await storage.flushAccessTracking([{ memoryId: id, newCount: 1, lastAccessed: new Date().toISOString() }]), 1);
+  await Promise.all([1, 2, 3, 4].map(n => storage.writeMemory("fact", `Burstalloy ${n}`)));
+  const changed = await recall("Aquamarine indigo");
+  assert.deepEqual(changed.result.memoryIds, [id]);
+  assert.ok(changed.result.sourcesUsed.includes("local_fts5"));
+  await storage.writeMemory("preference", "Privatemarker", { tags: ["support-passport-card"] });
+  const db = openBetterSqlite3(getMemoryProjectionPath(memoryDir));
+  try {
+    assert.deepEqual(db.prepare("SELECT rowid FROM recall_fts WHERE recall_fts MATCH ?").all("Heliotrope OR violet OR Privatemarker"), []);
+    assert.equal(db.prepare("SELECT rowid FROM recall_fts WHERE recall_fts MATCH ?").all("Burstalloy").length, 4);
+    db.exec("BEGIN EXCLUSIVE");
+    await storage.writeMemory("fact", "A concurrent writer holds the database");
+  } finally {
+    db.close();
+  }
+  await storage.writeMemory("fact", "Untracked edits invalidate the snapshot");
+  assert.ok((await recall("Aquamarine")).result.sourcesUsed.includes("local_lexical"));
+});
+
+test("an empty QMD response cannot cache a local deadline, read error or incomplete window", async t => {
+  const { id, orchestrator, recall } = await fixture(t);
+  orchestrator.qmd.search = async () => [];
+  const storage = await orchestrator.getStorage(orchestrator.config.defaultNamespace);
+  const limited = await storage.readMemoriesWindow({ maxMemories: 1 });
+  assert.equal(limited.truncated, true);
+  const window = t.mock.method(storage, "readMemoriesWindow");
+  window.mock.mockImplementationOnce(() => new Promise<never>(() => {}));
+  window.mock.mockImplementationOnce(async () => { throw new Error("local unavailable"); }, 1);
+  window.mock.mockImplementationOnce(async () => ({ ...limited, memories: [] }), 2);
+  for (const code of ["deadline_exceeded", "backend_error", "candidate_limit"]) {
+    const { result, cache } = await recall("Citrine");
+    assert.equal(cache, "miss");
+    assert.equal(result.count, 0);
+    assert.equal(result.retrievalFailure?.detail, `local:${code}`);
+  }
+  const recovered = await recall("Citrine");
+  assert.equal(recovered.cache, "miss");
+  assert.deepEqual(recovered.result.memoryIds, [id]);
+  assert.equal(recovered.result.retrievalFailure, undefined);
+  assert.equal((await recall("xylophone")).result.retrievalFailure, undefined);
+  assert.equal((await recall("xylophone")).cache, "hit");
+});
+
+test("a broad FTS page cannot bury a selective tag hit while QMD stalls", async t => {
+  const { memoryDir, orchestrator, recall } = await fixture(t);
+  const { storage, config } = orchestrator;
+  config.queryAwareIndexingEnabled = true;
+  config.queryAwareIndexingMaxCandidates = 2;
+  orchestrator.qmd.search = async () => new Promise<never>(() => {});
+  for (let n = 0; n < 49; n++) {
+    await storage.writeMemory("fact", `Barcode for unrelated item ${n}`, { tags: ["barcode"] });
+  }
+  await rebuildMemoryProjection({ memoryDir, storage, dryRun: false });
+  const { id } = await storage.writeMemory("fact", "Moonatlas EAN 0000000000017", { tags: ["books/moonatlas", "barcode"] });
+  const memories = await storage.readAllMemories();
+  await indexMemoriesBatchAsync(memoryDir, memories.map(memory => ({
+    path: memory.path, tags: memory.frontmatter.tags ?? [], createdAt: memory.frontmatter.created,
+  })));
+  const { result } = await recall("What barcode for the moonatlas?");
+  assert.deepEqual(result.memoryIds, [id]);
+  assert.match(result.context, /0000000000017/);
 });
