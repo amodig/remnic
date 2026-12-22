@@ -125,6 +125,15 @@ export async function readEntryStamp(
   key: string,
   entryFromBlob: EntryFromBlobFn,
 ): Promise<{ entry: BufferEntryState; rev: number } | null> {
+  // A concurrent save must change neither the tail nor the revision we stage for CAS.
+  return db.transaction(() => readEntryInSnapshot(db, key, entryFromBlob))();
+}
+
+function readEntryInSnapshot(
+  db: BetterSqlite3Database,
+  key: string,
+  entryFromBlob: EntryFromBlobFn,
+): { entry: BufferEntryState; rev: number } | null {
   // Effective revision: session_state.rev when the row is append-shaped
   // (it bumps on every append save), else the body row's own rev.
   let body: Buffer;
