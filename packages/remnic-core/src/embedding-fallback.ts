@@ -13,7 +13,7 @@ import {
   normalizeHostEmbeddingVector,
 } from "./host-embedding-provider.js";
 import {
-  compactVector,
+  checkedVector,
   EmbeddingIndexFileStore,
   EmbeddingIndexStorageError,
   type EmbeddingIndexEntry,
@@ -507,10 +507,9 @@ export class EmbeddingFallback {
         }
         const index = await this.loadIndex(result.provider);
         const relPath = toMemoryRelativePath(this.config.memoryDir, filePath);
-        index.entries[memoryId] = {
-          vector: compactVector(result.vector),
-          path: relPath,
-        };
+        const vector = checkedVector(result.vector, true);
+        if (!vector) throw new EmbeddingIndexStorageError("Invalid embedding vector");
+        index.entries[memoryId] = { vector, path: relPath };
         await this.saveIndex(index, { touchedIds: [memoryId], memoryId });
       } catch (err) {
         await this.store.recordIndexWriteOutcome(err, memoryId);
@@ -950,9 +949,9 @@ export class EmbeddingFallback {
       // legacy embeddings.json left over by a crash between the atomic
       // publish and its recovery rename is never merged (single-generation
       // rule, issue #3146).
-      diskIdentity = await this.store.readShardGenerationInto(merged);
+      diskIdentity = await this.store.readShardGenerationInto(merged, true);
     } else if (layout === "legacy") {
-      const read = await this.store.readLegacy();
+      const read = await this.store.readLegacy(true);
       if (read.outcome === "ok") {
         diskIdentity = { provider: read.file.provider, model: read.file.model };
         Object.assign(merged, read.file.entries);

@@ -39,32 +39,34 @@ class PackedVector extends Float32Array {
   }
 }
 
-export function compactVector(vector: number[] | PackedVector): number[] | PackedVector {
-  // Avoid typed-array overhead on small vectors. Never round a provider's values.
-  if (!Array.isArray(vector) || vector.length < 128) return vector;
-  for (const value of vector) {
-    if (Math.fround(value) !== value) return vector;
+// Check precision during validation, not in a second pass over every shard.
+export function checkedVector(vector: number[], compact: boolean): number[] | PackedVector | null {
+  let packable = compact === true && vector.length >= 128;
+  for (let i = 0; i < vector.length; i++) {
+    const value = vector[i];
+    if (!Number.isFinite(value)) return null;
+    if (packable && Math.fround(value) !== value) packable = false;
   }
-  return new PackedVector(vector);
+  return packable ? new PackedVector(vector) : vector;
 }
 
-export type EmbeddingIndexEntry = {
-  vector: number[] | PackedVector;
+export type EmbeddingIndexEntry<V = number[] | PackedVector> = {
+  vector: V;
   path: string;
 };
 
-export type EmbeddingIndexFile = {
+export type EmbeddingIndexFile<V = number[] | PackedVector> = {
   version: 1;
   provider: EmbeddingProviderType;
   model: string;
-  entries: Record<string, EmbeddingIndexEntry>;
+  entries: Record<string, EmbeddingIndexEntry<V>>;
 };
 
 export type EmbeddingIndexIdentity = Pick<EmbeddingIndexFile, "provider" | "model">;
 
 /** Outcome of reading one managed index file (legacy or shard). */
-export type ManagedIndexRead =
-  | { outcome: "ok"; file: EmbeddingIndexFile }
+export type ManagedIndexRead<V = number[] | PackedVector> =
+  | { outcome: "ok"; file: EmbeddingIndexFile<V> }
   | { outcome: "absent" }
   | { outcome: "foreign" }
   | { outcome: "unreadable"; reason: string };
@@ -237,7 +239,9 @@ export function isInvalidStringLengthError(err: unknown): boolean {
  * tagged reason, mutations fail closed, and the bytes are never overwritten
  * (issue #3148 review, round 4).
  */
-export function parseEmbeddingIndexDocument(raw: string): ManagedIndexRead {
+export function parseEmbeddingIndexDocument(raw: string, compact: boolean): ManagedIndexRead;
+export function parseEmbeddingIndexDocument(raw: string): ManagedIndexRead<number[]>;
+export function parseEmbeddingIndexDocument(raw: string, compact = false): ManagedIndexRead {
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw);
@@ -286,14 +290,14 @@ export function parseEmbeddingIndexDocument(raw: string): ManagedIndexRead {
     if (!Array.isArray(candidate.vector)) {
       return { outcome: "unreadable", reason: `entry ${id}.vector must be an array` };
     }
-    for (const component of candidate.vector) {
-      if (!Number.isFinite(component)) {
-        return {
-          outcome: "unreadable",
-          reason: `entry ${id}.vector must contain only finite numbers`,
-        };
-      }
+    const vector = checkedVector(candidate.vector, compact);
+    if (!vector) {
+      return {
+        outcome: "unreadable",
+        reason: `entry ${id}.vector must contain only finite numbers`,
+      };
     }
+    candidate.vector = vector;
   }
   return { outcome: "ok", file: parsed as EmbeddingIndexFile };
 }
@@ -303,10 +307,10 @@ export function parseEmbeddingIndexDocument(raw: string): ManagedIndexRead {
  * assignment. Shared by `persist()` and the offline-sync generation
  * transaction so a converted generation shards identically everywhere.
  */
-export function shardEntriesForIndex(
-  index: EmbeddingIndexFile,
-): Map<number, Record<string, EmbeddingIndexEntry>> {
-  const groups = new Map<number, Record<string, EmbeddingIndexEntry>>();
+export function shardEntriesForIndex<V extends EmbeddingIndexEntry["vector"]>(
+  index: EmbeddingIndexFile<V>,
+): Map<number, Record<string, EmbeddingIndexEntry<V>>> {
+  const groups = new Map<number, Record<string, EmbeddingIndexEntry<V>>>();
   for (const id of Object.keys(index.entries)) {
     const shardIndex = shardIndexOf(id, SHARD_COUNT);
     const group = groups.get(shardIndex);
@@ -651,15 +655,16 @@ export class EmbeddingIndexFileStore {
 
   /**
    * Load every readable shard into `merged`. Returns the generation identity.
-   * Unreadable shards record durable diagnostics; `strict` additionally
-   * fails the mutation closed.
+   * Only the fallback's private cache opts into packed vectors. Ordinary
+   * file reads and offline sync keep their original number arrays.
    */
   async readShardGenerationInto(
     merged: Record<string, EmbeddingIndexEntry>,
+    compact = false,
   ): Promise<EmbeddingIndexIdentity | null> {
     let identity: EmbeddingIndexIdentity | null = null;
     for (const name of await this.readShardNames()) {
-      const read = await this.readFileAt(path.join(this.shardDir, name));
+      const read = await this.readFileAt(path.join(this.shardDir, name), compact);
       if (read.outcome !== "ok") {
         if (read.outcome === "unreadable") {
           await this.recordIndexStatus({
@@ -693,14 +698,15 @@ export class EmbeddingIndexFileStore {
           `refusing to continue from mixed-identity embedding index generation: ${name} is ${shardIdentity.provider}/${shardIdentity.model} but the generation identity is ${identity.provider}/${identity.model}; files preserved in place`,
         );
       }
-      for (const entry of Object.values(read.file.entries)) entry.vector = compactVector(entry.vector);
       Object.assign(merged, read.file.entries);
     }
     return identity;
   }
 
-  async readLegacy(): Promise<ManagedIndexRead> {
-    return this.readFileAt(this.indexPath);
+  async readLegacy(compact: boolean): Promise<ManagedIndexRead>;
+  async readLegacy(): Promise<ManagedIndexRead<number[]>>;
+  async readLegacy(compact = false): Promise<ManagedIndexRead> {
+    return this.readFileAt(this.indexPath, compact);
   }
 
   /**
@@ -744,7 +750,9 @@ export class EmbeddingIndexFileStore {
     );
   }
 
-  async readFileAt(filePath: string): Promise<ManagedIndexRead> {
+  async readFileAt(filePath: string, compact: boolean): Promise<ManagedIndexRead>;
+  async readFileAt(filePath: string): Promise<ManagedIndexRead<number[]>>;
+  async readFileAt(filePath: string, compact = false): Promise<ManagedIndexRead> {
     await this.assertGenerationFileNotSymlinked(filePath);
     const hardLimit = resolveIndexHardReadCharLimit();
     let size = 0;
@@ -776,7 +784,7 @@ export class EmbeddingIndexFileStore {
     } catch (err) {
       return { outcome: "unreadable", reason: `read failed: ${err instanceof Error ? err.message : String(err)}` };
     }
-    return parseEmbeddingIndexDocument(raw);
+    return parseEmbeddingIndexDocument(raw, compact);
   }
 
   private async readShardNames(): Promise<string[]> {
