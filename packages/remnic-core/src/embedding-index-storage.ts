@@ -573,42 +573,36 @@ export class EmbeddingIndexFileStore {
    */
   async identityStamp(): Promise<string> {
     const layout = await this.detectLayout();
-    if (layout === "sharded") {
-      const info = await lstat(this.shardDir).catch((err) => {
-        // SAFETY: only the errno code is inspected; any other rejection shape rethrows uninterpreted.
-        if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
-        throw new EmbeddingIndexStorageError(
-          `cannot stat embedding index shard directory ${this.shardDir}: ${err instanceof Error ? err.message : String(err)}`,
-        );
-      });
-      if (!info) return "rename-gap";
-      const marker = await this.readGenerationMarker();
-      // An in-flight marker must never produce a repeatable stamp: a probe
-      // that cached one (completion write failed) must revalidate on every
-      // later probe until a publication completes.
-      if (marker) {
-        if (marker === GENERATION_MARKER_IN_FLIGHT) return `gen:${randomUUID()}`;
-        return `gen:${marker}:${info.ino}:${info.mtimeMs}`;
-      }
-      return `shard:${info.ino}:${info.mtimeMs}`;
+    if (layout === "empty") return "empty";
+    const sharded = layout === "sharded";
+    const target = sharded ? this.shardDir : this.indexPath;
+    const info = await (sharded ? lstat(target) : stat(target)).catch((err) => {
+      // SAFETY: only the errno code is inspected; any other rejection shape rethrows uninterpreted.
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
+      throw new EmbeddingIndexStorageError(
+        `cannot stat embedding index ${sharded ? "shard directory" : "file"} ${target}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    });
+    if (!info) return "rename-gap";
+    const marker = await this.readGenerationMarker();
+    // Never let an interrupted publication produce a reusable stamp.
+    if (marker === GENERATION_MARKER_IN_FLIGHT) return `gen:${randomUUID()}`;
+    const source = marker ? `gen:${marker}` : sharded ? "shard" : "legacy";
+    return `${source}:${info.ino}:${info.mtimeMs}`;
+  }
+
+  /** Under the generation lock, detect edits that leave the directory stamp unchanged. */
+  async shardMutationStamp(): Promise<string | null> {
+    if ((await this.detectLayout()) !== "sharded") return null;
+    const marker = await this.readGenerationMarker();
+    if (!marker || marker === GENERATION_MARKER_IN_FLIGHT) return null;
+    let stamp = "";
+    for (const name of await this.readShardNames()) {
+      const info = await lstat(path.join(this.shardDir, name), { bigint: true });
+      if (!info.isFile()) return null;
+      stamp += `${name}:${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs};`;
     }
-    if (layout === "legacy") {
-      const info = await stat(this.indexPath).catch((err) => {
-        // SAFETY: only the errno code is inspected; any other rejection shape rethrows uninterpreted.
-        if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
-        throw new EmbeddingIndexStorageError(
-          `cannot stat embedding index file ${this.indexPath}: ${err instanceof Error ? err.message : String(err)}`,
-        );
-      });
-      if (!info) return "rename-gap";
-      const marker = await this.readGenerationMarker();
-      if (marker) {
-        if (marker === GENERATION_MARKER_IN_FLIGHT) return `gen:${randomUUID()}`;
-        return `gen:${marker}:${info.ino}:${info.mtimeMs}`;
-      }
-      return `legacy:${info.ino}:${info.mtimeMs}`;
-    }
-    return "empty";
+    return stamp;
   }
 
   /** Header identity of the authoritative generation, read leniently. */
