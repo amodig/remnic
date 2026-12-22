@@ -12,8 +12,8 @@ import {
   type HostEmbeddingProvider,
   normalizeHostEmbeddingVector,
 } from "./host-embedding-provider.js";
+import { checkedVector } from "./embedding-vector.js";
 import {
-  checkedVector,
   EmbeddingIndexFileStore,
   EmbeddingIndexStorageError,
   type EmbeddingIndexEntry,
