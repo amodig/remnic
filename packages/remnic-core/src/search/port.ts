@@ -279,6 +279,8 @@ export interface SearchBackend {
    */
   updateCollectionStrict?(collection: string, execution?: SearchExecutionOptions): Promise<void>;
   embed(): Promise<void>;
+  /** False keeps the priority batch pending until both update and embed succeed. */
+  embedFiles?(paths: string[]): Promise<boolean>;
   /**
    * Optional strict embed used by callers that must know vectors were actually
    * refreshed before writing success markers.

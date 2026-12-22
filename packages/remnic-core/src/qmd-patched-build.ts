@@ -45,6 +45,7 @@ export const QMD_PATCHED_RELEASES: QmdPatchReleaseMap = {
       "qmd-2.9.0-stdio-stdout.patch",
       "qmd-2.9.0-vram-padding.patch",
       "qmd-2.9.0-mcp-cancel.patch",
+      "qmd-2.9.0-question-archives.patch",
     ],
   },
 };
@@ -62,6 +63,8 @@ export interface QmdPatchMarkers {
   stdoutJsonRpc: boolean;
   /** dist/llm.js scores rerank documents on an abortable rank() cursor. */
   cancelCursor: boolean;
+  /** dist/store.js filters archived questions from embedding work and counts. */
+  questionArchives: boolean;
 }
 
 export interface QmdInstallProbe {
@@ -89,6 +92,7 @@ const MARKER_STRINGS = {
   vramPadding: { file: "dist/llm.js", needle: "QMD_VRAM_PADDING_MB" },
   stdoutJsonRpc: { file: "dist/llm.js", needle: "isJsonRpcStdoutChunk" },
   cancelCursor: { file: "dist/llm.js", needle: "qmd rerank aborted" },
+  questionArchives: { file: "dist/store.js", needle: "REMNIC_QMD_SKIP_QUESTION_ARCHIVES" },
 } satisfies Record<keyof QmdPatchMarkers, { file: string; needle: string }>;
 const DOCTOR_MARKER = { file: "dist/cli/qmd.js", needle: "QMD_VRAM_PADDING_MB" };
 
@@ -209,10 +213,12 @@ async function readMarkers(packageDir: string): Promise<QmdPatchMarkers | null> 
     return null;
   }
   const cliJs = await readFile(cliJsPath, "utf8").catch(() => "");
+  const storeJs = await readFile(path.join(packageDir, MARKER_STRINGS.questionArchives.file), "utf8").catch(() => "");
   const markers: QmdPatchMarkers = {
     vramPadding: llmJs.includes(MARKER_STRINGS.vramPadding.needle),
     stdoutJsonRpc: llmJs.includes(MARKER_STRINGS.stdoutJsonRpc.needle),
     cancelCursor: llmJs.includes(MARKER_STRINGS.cancelCursor.needle),
+    questionArchives: storeJs.includes(MARKER_STRINGS.questionArchives.needle),
   };
   // The doctor env listing is part of the vram-padding patch; require it too
   // when the CLI bundle is present so a half-applied tree never reads as patched.
@@ -265,9 +271,7 @@ export async function probeQmdInstall(options: {
   probe.packageDir = await resolveQmdPackageDir(binary, run, options.signal);
   if (probe.packageDir) {
     probe.markers = await readMarkers(probe.packageDir);
-    probe.patched = probe.markers
-      ? probe.markers.vramPadding && probe.markers.stdoutJsonRpc && probe.markers.cancelCursor
-      : null;
+    probe.patched = probe.markers ? Object.values(probe.markers).every(Boolean) : null;
   }
   return probe;
 }
@@ -640,6 +644,7 @@ export async function ensureQmdPatchedBuild(
         !Array.isArray(packed) || packed.length !== 1 || packed[0]?.name !== QMD_NPM_PACKAGE ||
         packed[0].version !== previousVersion || !Array.isArray(packed[0].files) ||
         !packed[0].files.some((f: { path: string }) => f.path === MARKER_STRINGS.vramPadding.file) ||
+        !packed[0].files.some((f: { path: string }) => f.path === MARKER_STRINGS.questionArchives.file) ||
         !packed[0].files.some((f: { path: string }) => f.path === DOCTOR_MARKER.file)
       ) {
         throw new Error("rollback tarball does not contain the previous QMD build");

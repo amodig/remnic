@@ -170,6 +170,11 @@ export async function fetchQmdStatus(
   }
 }
 
+/** Only the subprocess deadline sets this flag. Never infer a timeout from stderr. */
+export function isQmdCommandTimeout(error: Error): boolean {
+  return error.name !== "AbortError" && "timedOut" in error && error.timedOut === true;
+}
+
 /**
  * Trigger a collection-level embed run via `qmd embed -c <collection>`.
  * The QMD CLI does not support per-file embed targeting; this triggers
@@ -185,11 +190,18 @@ export async function embedQmdFiles(
   updateTimeoutMs: number,
   embedTimeoutMs: number,
   embedArgs?: string[],
-): Promise<{ ok: boolean; error?: string }> {
+): Promise<{ ok: boolean; embedded?: boolean; error?: string }> {
   try {
-    await runQmdCommand(["update", "-c", collection], updateTimeoutMs);
+    let updateError: string | undefined;
+    try {
+      await runQmdCommand(["update", "-c", collection], updateTimeoutMs);
+    } catch (error) {
+      if (!(error instanceof Error) || !isQmdCommandTimeout(error)) throw error;
+      // QMD commits in batches. Drain indexed work, but retry the unconfirmed writes.
+      updateError = error.message;
+    }
     await runQmdCommand(embedArgs ?? ["embed", "-c", collection], embedTimeoutMs);
-    return { ok: true };
+    return { ok: updateError === undefined, embedded: true, error: updateError };
   } catch (error) {
     return { ok: false, error: error instanceof Error ? error.message : String(error) };
   }

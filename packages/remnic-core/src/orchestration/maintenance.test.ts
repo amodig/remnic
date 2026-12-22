@@ -39,9 +39,9 @@ import {
 } from "../memory-projection-store.js";
 import type { PluginConfig } from "../types.js";
 import type { SearchBackend } from "../search/port.js";
-import type {
+import {
   NamespaceSearchRouter,
-  NamespaceUpdateResult,
+  type NamespaceUpdateResult,
 } from "../namespaces/search.js";
 import { NamespaceCatalog, type NamespaceRecord } from "../namespaces/catalog.js";
 import { namespaceIdentityFromToken, namespaceIdentityToken } from "../namespaces/identity.js";
@@ -535,7 +535,7 @@ test("runQmdMaintenance records QMD min-interval throttles as skipped maintenanc
   }
 });
 
-test("runQmdMaintenance still embeds when due update is throttled", async () => {
+for (const timedOut of [false, true]) test(`runQmdMaintenance still embeds when due update is ${timedOut ? "timed out" : "throttled"}`, async () => {
   const memoryDir = await mkdtemp(path.join(os.tmpdir(), "remnic-qmd-throttled-update-embed-"));
   let markMaintenanceCalls = 0;
   let updateCalls = 0;
@@ -548,6 +548,7 @@ test("runQmdMaintenance still embeds when due update is throttled", async () => 
     sharedNamespace: "shared",
     namespacePolicies: [],
     maintenanceNamespaceLockStaleMs: 100,
+    searchBackend: "qmd",
     qmdAutoEmbedEnabled: true,
     qmdEmbedMinIntervalMs: 0,
   });
@@ -560,24 +561,17 @@ test("runQmdMaintenance still embeds when due update is throttled", async () => 
       markMaintenanceCalls += 1;
     },
   } as unknown as NamespaceCatalog;
-  const router = {
-    async updateNamespacesDetailed(
-      _ns: string[],
-      _execution: unknown,
-      options: { strict?: boolean } | undefined,
-    ): Promise<NamespaceUpdateResult> {
-      updateCalls += 1;
-      assert.equal(options?.strict, true, "recurring maintenance must use strict QMD updates");
-      throw new Error("QMD update skipped by global min-interval gate");
-    },
-    async embedNamespaces(
-      ns: string[],
-      options: { strict?: boolean } | undefined,
-    ): Promise<void> {
-      assert.equal(options?.strict, true, "due embed retries must surface embed failures");
-      embedCalls.push([...ns]);
-    },
-  } as unknown as NamespaceSearchRouter;
+  const router = new NamespaceSearchRouter(config, { storageFor: async () => ({ dir: memoryDir }) });
+  router.updateNamespacesDetailed = async (_ns, _execution, options) => {
+    updateCalls += 1;
+    assert.equal(options?.strict, true, "recurring maintenance must use strict QMD updates");
+    if (timedOut) throw Object.assign(new Error("update deadline"), { timedOut });
+    throw new Error("QMD update skipped by global min-interval gate");
+  };
+  router.embedNamespaces = async (ns, options) => {
+    assert.equal(options?.strict, true, "due embed retries must surface embed failures");
+    embedCalls.push([...ns]);
+  };
 
   const scheduler = buildScheduler({ config, catalog, router });
   try {
@@ -587,10 +581,9 @@ test("runQmdMaintenance still embeds when due update is throttled", async () => 
     const statuses = await readNamespaceMaintenanceStatuses(config);
     assert.equal(updateCalls, 1, "strict global QMD maintenance should be attempted once");
     assert.deepEqual(embedCalls, [["default", "shared"]]);
-    assert.ok(
-      statuses.every((status) => status.state === "skipped" && status.reason === "throttled"),
-      "a throttled update should still be recorded as skipped after the due embed retry",
-    );
+    assert.equal(statuses.length, 2);
+    assert.ok(statuses.every(status => timedOut ? status.state === "failed"
+      : status.state === "skipped" && status.reason === "throttled"));
     assert.equal(markMaintenanceCalls, 0);
   } finally {
     await scheduler.dispose();
