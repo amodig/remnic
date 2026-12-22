@@ -13,6 +13,7 @@ import { MEMORY_ID_PATTERN } from "../recall-handles.js";
 import { shouldRecordRecallAuthorityHistory } from "../recall-navigation-config.js";
 import { countRecallTokenOverlap, normalizeRecallTokens } from "../recall-tokenization.js";
 import type { SearchDegradation, SearchQueryOptions } from "../search/port.js";
+import type { TemporalRecallPins } from "../temporal-validity.js";
 import type { QmdSearchResult, RecallPlanMode } from "../types.js";
 import { isSupportPassportPrivateMemory } from "../support-passport/card-projection.js";
 import { isGenericRecallExcludedPath } from "./generic-recall-paths.js";
@@ -28,7 +29,7 @@ const LOCAL_READ_MS = 65;
 const MAX_LOCAL_CANDIDATES = 48;
 const QMD_REPROBE_COOLDOWN_MS = 60_000;
 
-interface RecallPlan {
+interface RecallPlan extends TemporalRecallPins {
   prompt: string;
   sessionKey?: string;
   options: RecallInvocationOptions;
@@ -42,7 +43,6 @@ interface RecallPlan {
   qmdHybridFetchLimit: number;
   qmdSearchOptions?: SearchQueryOptions;
   namespacesEnabled: boolean;
-  asOfMs?: number;
   stateViewActive?: boolean;
   recallStart: number;
   traceId: string;
@@ -125,6 +125,15 @@ function scopeInteractiveRows(deps: RecallInternalDeps, plan: RecallPlan, rows: 
     && !isGenericRecallExcludedPath(row.path, deps.config, "qmd"));
 }
 
+function filterInteractiveRows(
+  deps: RecallInternalDeps, plan: RecallPlan, rows: QmdSearchResult[], abortSignal?: AbortSignal,
+) {
+  return deps.filterSearchResultsForRecall(rows, undefined, {
+    asOfMs: plan.asOfMs, asOfTsMs: plan.asOfTsMs, stateViewActive: plan.stateViewActive, abortSignal,
+    dropUnresolved: true, recallNamespaces: plan.recallNamespaces, requestingConnector: plan.options.sourceConnector,
+  });
+}
+
 async function admitInteractiveRows(
   deps: RecallInternalDeps, plan: RecallPlan, rows: QmdSearchResult[], signal: AbortSignal,
 ): Promise<QmdSearchResult[]> {
@@ -133,16 +142,16 @@ async function admitInteractiveRows(
   const admitted: QmdSearchResult[] = [];
   const batchSize = Math.max(plan.qmdFetchLimit, 8);
   for (let start = 0; start < scoped.length && admitted.length < plan.qmdFetchLimit; start += batchSize) {
-    const safe = await deps.filterSearchResultsForRecall(scoped.slice(start, start + batchSize), undefined, {
-      asOfMs: plan.asOfMs, stateViewActive: plan.stateViewActive, abortSignal: signal,
-      dropUnresolved: true, recallNamespaces: plan.recallNamespaces, requestingConnector: plan.options.sourceConnector,
-    });
+    const safe = await filterInteractiveRows(deps, plan, scoped.slice(start, start + batchSize), signal);
     for (const row of safe.results) {
       admitted.push(row);
       if (admitted.length >= plan.qmdFetchLimit) break;
     }
   }
-  return admitted;
+  // A weak source must neither cancel a sibling search nor hide a usable fallback.
+  const passesGate = !plan.caps.recallConfidenceGate
+    || admitted.some(row => row.score >= deps.config.recallConfidenceGateThreshold);
+  return passesGate ? admitted : [];
 }
 
 async function maybeReprobeQmd(deps: RecallInternalDeps, signal: AbortSignal): Promise<void> {
@@ -170,37 +179,33 @@ async function retrieve(deps: RecallInternalDeps, plan: RecallPlan, failures: Se
   if (prefilter?.candidatePaths?.size === 0) return { rows: [], source: "local_lexical" };
   // The cache stores admitted rows, so a request's admission context must be
   // part of the key — re-admission can only drop rows, never restore the ones
-  // a different asOf/stateView/connector would have kept.
+  // a different temporal pin, state view or connector would have kept.
   const key = buildQmdRecallCacheKey({
     query: retrievalQuery, namespaces: recallNamespaces, recallMode, maxResults: qmdFetchLimit,
     memoryDir: config.memoryDir, searchOptions: qmdSearchOptions,
     searchStrategy: config.qmdSearchStrategy, subprocessStrategy: config.qmdSubprocessStrategy,
     collection: "interactive",
-    asOfMs: plan.asOfMs, stateViewActive: plan.stateViewActive,
+    asOfMs: plan.asOfMs, asOfTsMs: plan.asOfTsMs, stateViewActive: plan.stateViewActive,
     requestingConnector: options.sourceConnector,
   });
   const cached = getCachedQmdRecall<QmdSearchResult[]>(key, {
     freshTtlMs: config.qmdRecallCacheTtlMs, staleTtlMs: config.qmdRecallCacheStaleTtlMs,
   });
+  if (cached?.source === "fresh") {
+    const read = createEnrichmentAbortHandle(options.abortSignal, LOCAL_READ_MS);
+    try {
+      const admitted = await admitInteractiveRows(deps, plan, cached.value, read.signal);
+      if (admitted.length) return { rows: admitted, source: "hot_qmd" };
+    } finally {
+      read.dispose();
+    }
+  }
   const local = createEnrichmentAbortHandle(options.abortSignal, LOCAL_READ_MS);
   const qmd = createEnrichmentAbortHandle(options.abortSignal,
     Math.min(QMD_MS, config.recallEnrichmentDeadlineMs || QMD_MS));
-  if (cached?.source === "fresh") {
-    try {
-      const admitted = await admitInteractiveRows(deps, plan, cached.value, local.signal);
-      return { rows: admitted, source: "hot_qmd" };
-    } finally {
-      local.dispose();
-      qmd.dispose();
-    }
-  }
-  // A full result may still fail the confidence gate downstream; only cancel
-  // the sibling search when enough admitted rows can pass it.
-  const passesGate = (admitted: QmdSearchResult[]) => !plan.caps.recallConfidenceGate
-    || admitted.some(row => row.score >= deps.config.recallConfidenceGateThreshold);
   const fallback = localCandidates(deps, plan, prefilter, local.signal).then(async current => {
     const admitted = await admitInteractiveRows(deps, plan, current.rows, local.signal);
-    if (admitted.length >= plan.recallResultLimit && passesGate(admitted)) qmd.cancel();
+    if (admitted.length >= plan.recallResultLimit) qmd.cancel();
     return { rows: admitted, source: current.source };
   }).finally(local.dispose)
     // Early returns leave `fallback` un-awaited; it must never reject in
@@ -221,7 +226,7 @@ async function retrieve(deps: RecallInternalDeps, plan: RecallPlan, failures: Se
         },
       ), qmd.signal);
       const admitted = await admitInteractiveRows(deps, plan, rows, qmd.signal);
-      if (admitted.length >= plan.recallResultLimit && passesGate(admitted)) {
+      if (admitted.length >= plan.recallResultLimit) {
         local.cancel();
         if (!failures.length) setCachedQmdRecall(key, admitted, { maxEntries: config.qmdRecallCacheMaxEntries });
         return { rows: admitted, source: "hot_qmd" };
@@ -241,7 +246,7 @@ async function retrieve(deps: RecallInternalDeps, plan: RecallPlan, failures: Se
   if (current.rows.length) return current;
   // Partial hot-QMD results beat a stale snapshot and beat nothing.
   if (partialAdmitted.length) return { rows: partialAdmitted, source: "hot_qmd" };
-  if (!cached) return current;
+  if (cached?.source !== "stale") return current;
   // `local` may already be disposed or past its deadline — stale-cache
   // admission runs on the request signal (a bounded fresh handle when the
   // caller gave none), not the spent local handle.
@@ -258,10 +263,7 @@ export async function runInteractiveRecall(deps: RecallInternalDeps, plan: Recal
   const hits = recallResultLimit > 0 ? await retrieve(deps, plan, failures) : undefined;
   throwIfAborted(options.abortSignal);
   if (hits?.rows.length) {
-    const safe = await deps.filterSearchResultsForRecall(hits.rows, undefined, {
-      asOfMs: plan.asOfMs, stateViewActive: plan.stateViewActive, abortSignal: options.abortSignal,
-      dropUnresolved: true, recallNamespaces, requestingConnector: options.sourceConnector,
-    });
+    const safe = await filterInteractiveRows(deps, plan, hits.rows, options.abortSignal);
     const trusted = await deps.applyTrustScoreToBranch(
       safe.results, recallNamespaces, caps, hits.source, safe.memoryByPath, options.abortSignal,
     );

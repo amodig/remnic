@@ -653,7 +653,7 @@ export class RecallInternalCoordinator {
       return await runInteractiveRecall(this.deps, {
         prompt, sessionKey, options, caps, retrievalQuery, recallMode, recallNamespaces, selfNamespace,
         recallResultLimit, qmdFetchLimit, qmdHybridFetchLimit, qmdSearchOptions, namespacesEnabled,
-        asOfMs, stateViewActive, recallStart, traceId, timings, policyVersion, minimumFallback,
+        asOfMs, asOfTsMs, stateViewActive, recallStart, traceId, timings, policyVersion, minimumFallback,
       });
     }
 
