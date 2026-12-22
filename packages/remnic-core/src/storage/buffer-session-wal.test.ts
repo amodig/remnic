@@ -1066,6 +1066,96 @@ test("orphaned turn rows never resurrect and are compacted by the next write", a
   }
 });
 
+for (const mode of ["load", "loadReadOnly", "claim"] as const) {
+  test(`${mode} reads the WAL body and appended turns at one revision`, async () => {
+    const { wal, stateDir, cleanup } = newWal();
+    try {
+      const before = entry([turn("base"), turn("tail")]);
+      await wal.save("pi:wal", entry([before.turns[0]!]));
+      await wal.save("pi:wal", before);
+      const after = {
+        ...entry(mode === "loadReadOnly" ? [turn("replacement")] : [...before.turns, turn("append")]),
+        extractionCount: 2,
+      };
+      // Commit on a second connection between selecting the body and reading its tail.
+      // SAFETY: putRow is save's synchronous write, needed inside the crypto hook.
+      const writer: { putRow(key: string, value: BufferEntryState): void } = wal as never;
+      let committed = false;
+      const crypto: BufferSessionWalCrypto = {
+        ...plaintextCrypto,
+        open(blob, aad) {
+          if (!committed) {
+            writer.putRow("pi:wal", after);
+            committed = true;
+          }
+          return plaintextCrypto.open(blob, aad);
+        },
+      };
+      const reader = mode === "loadReadOnly"
+        ? BufferSessionWal.openReadOnly(stateDir, io, crypto)
+        : BufferSessionWal.open(stateDir, io, crypto);
+      if (mode === "claim") {
+        assert.equal(await reader.claims.claimFromSessionFile("pi:wal", lease()), "claimed");
+        assert.deepEqual((await reader.claims.load("pi:wal"))?.entry, after, "CAS must restage the new revision");
+      } else {
+        assert.deepEqual((await reader[mode]()).entries?.["pi:wal"], before);
+        assert.deepEqual((await reader[mode]()).entries?.["pi:wal"], after);
+      }
+    } finally {
+      cleanup();
+    }
+  });
+}
+
+for (const mode of ["load", "loadReadOnly", "peekCounts"] as const) {
+  test(`${mode} finishes its WAL snapshot before awaiting a claim`, async () => {
+    const { wal, stateDir, bufferDir, cleanup } = newWal();
+    try {
+      // Reproduce a crash after a claim was written but before its stale row retired.
+      const key = "pi:claimed";
+      const drained = entry([turn("drained", key)]);
+      await wal.save(key, drained);
+      const claimFile = path.join(bufferDir, "drain", bufferSessionFileName(key));
+      await io.write(claimFile, JSON.stringify({ key, entry: drained, claimedAt: new Date().toISOString() }));
+      const before = entry([turn("base")]);
+      await wal.save("pi:wal", before);
+      if (mode === "peekCounts") {
+        // Only a pre-migration row needs a body read to count its turns.
+        const db = openBetterSqlite3(path.join(bufferDir, "sessions.sqlite"));
+        try {
+          db.prepare("DELETE FROM session_state WHERE key = ?").run("pi:wal");
+          db.prepare("UPDATE sessions SET turn_count = NULL WHERE key = ?").run("pi:wal");
+        } finally {
+          db.close();
+        }
+      }
+      const after = entry([...before.turns, turn("late")]);
+      const claimIo = {
+        ...io,
+        async read(file: string) {
+          if (file === claimFile) await wal.save("pi:wal", after);
+          return io.read(file);
+        },
+      };
+      const reader = mode === "load"
+        ? BufferSessionWal.open(stateDir, claimIo, plaintextCrypto)
+        : BufferSessionWal.openReadOnly(stateDir, claimIo, plaintextCrypto);
+      if (mode === "peekCounts") {
+        const counts = await reader.peekCounts();
+        assert.equal(counts.get("pi:wal")?.turns, 1);
+        assert.equal(counts.has("pi:claimed"), false);
+      } else {
+        const loaded = await reader[mode]();
+        assert.deepEqual(loaded.entries?.["pi:wal"], before);
+        assert.equal(loaded.entries?.["pi:claimed"], undefined);
+      }
+      assert.deepEqual((await wal.loadReadOnly()).entries?.["pi:wal"], after);
+    } finally {
+      cleanup();
+    }
+  });
+}
+
 test("a missing or corrupt appended turn reads the session as corrupt", async () => {
   const { wal, bufferDir, cleanup } = newWal();
   try {
