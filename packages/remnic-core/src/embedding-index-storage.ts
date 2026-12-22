@@ -592,17 +592,20 @@ export class EmbeddingIndexFileStore {
   }
 
   /** Under the generation lock, detect edits that leave the directory stamp unchanged. */
-  async shardMutationStamp(): Promise<string | null> {
+  async shardMutationStamp(memoryId: string): Promise<{ all: string | null; untouched: string } | null> {
     if ((await this.detectLayout()) !== "sharded") return null;
     const marker = await this.readGenerationMarker();
-    if (!marker || marker === GENERATION_MARKER_IN_FLIGHT) return null;
-    let stamp = "";
+    const target = shardFileName(shardIndexOf(memoryId, SHARD_COUNT));
+    let all = "";
+    let untouched = "";
     for (const name of await this.readShardNames()) {
       const info = await lstat(path.join(this.shardDir, name), { bigint: true });
-      if (!info.isFile()) return null;
-      stamp += `${name}:${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs};`;
+      if (!info.isFile()) throw new EmbeddingIndexStorageError(`not a regular embedding shard: ${name}`);
+      const stamp = `${name}:${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs};`;
+      all += stamp;
+      if (name !== target) untouched += stamp;
     }
-    return stamp;
+    return { all: marker && marker !== GENERATION_MARKER_IN_FLIGHT ? `${marker}:${all}` : null, untouched };
   }
 
   /** Header identity of the authoritative generation, read leniently. */

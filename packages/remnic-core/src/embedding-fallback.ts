@@ -496,7 +496,7 @@ export class EmbeddingFallback {
     });
     if (!result) return;
 
-    await this.enqueueIndexMutation(memoryId, async () => {
+    await this.enqueueIndexMutation(memoryId, async (untouched) => {
       try {
         const existing = await this.readIndexIdentityFromDisk();
         if (
@@ -514,7 +514,7 @@ export class EmbeddingFallback {
         const vector = checkedVector(result.vector, true);
         if (!vector) throw new EmbeddingIndexStorageError("Invalid embedding vector");
         index.entries[memoryId] = { vector, path: relPath };
-        await this.saveIndex(index, { touchedIds: [memoryId], memoryId });
+        await this.saveIndex(index, memoryId, untouched);
       } catch (err) {
         await this.store.recordIndexWriteOutcome(err, memoryId);
         throw err;
@@ -527,14 +527,13 @@ export class EmbeddingFallback {
     const provider = await this.resolveProvider();
     if (!provider) return;
 
-    await this.enqueueIndexMutation(memoryId, async () => {
+    await this.enqueueIndexMutation(memoryId, async (untouched) => {
       try {
         // A provider change does not create a second authoritative generation.
-        const identity = await this.readIndexIdentityFromDisk();
-        const index = await this.loadIndex(identity ? providerFromIndexIdentity(identity) : provider);
+        const index = await this.loadIndex(provider, "remove");
         if (!index.entries[memoryId]) return; // A no-op cannot clear a prior write failure.
         delete index.entries[memoryId];
-        await this.saveIndex(index, { touchedIds: [memoryId], memoryId });
+        await this.saveIndex(index, memoryId, untouched);
       } catch (err) {
         await this.store.recordIndexWriteOutcome(err, memoryId);
         throw err;
@@ -543,7 +542,7 @@ export class EmbeddingFallback {
     });
   }
 
-  private enqueueIndexMutation<T>(memoryId: string | undefined, mutation: () => Promise<T>): Promise<T> {
+  private enqueueIndexMutation<T>(memoryId: string, mutation: (untouched?: string) => Promise<T>): Promise<T> {
     const run = this.mutationQueue
       .catch(() => undefined)
       .then(() =>
@@ -551,13 +550,17 @@ export class EmbeddingFallback {
           this.lockSection = section;
           try {
             // Only reuse our own fenced publication, never a partial recovery or a peer's edits.
+            let untouched: string | undefined;
             try {
               const recovered = await this.store.recoverIfInterrupted(this.generationFence());
               const published = this.identityProbe?.publishedShards;
-              if (recovered || !this.loadedFromDisk || !published || published !== (await this.store.shardMutationStamp())) {
+              const before = await this.store.shardMutationStamp(memoryId);
+              untouched = before?.untouched;
+              if (recovered || !this.loadedFromDisk || !published || published !== before?.all) {
                 this.loaded = null;
                 this.loadedFromDisk = false;
-                this.identityProbe = null;
+                // Legacy files still revalidate their cheap identity stamp before loading vectors.
+                if (recovered || before || published) this.identityProbe = null;
               }
             } catch (err) {
               // Record the recovery failure durably BEFORE rejecting the
@@ -565,7 +568,7 @@ export class EmbeddingFallback {
               await this.store.recordIndexWriteOutcome(err).catch(() => undefined);
               throw err;
             }
-            return await mutation();
+            return await mutation(untouched);
           } finally {
             this.lockSection = null;
           }
@@ -907,8 +910,8 @@ export class EmbeddingFallback {
     });
   }
 
-  private async loadIndex(provider: ProviderConfig): Promise<EmbeddingIndexFile> {
-    if (this.loaded && this.loaded.provider === provider.type && this.loaded.model === provider.model) {
+  private async loadIndex(provider: ProviderConfig, purpose: "match" | "remove" = "match"): Promise<EmbeddingIndexFile> {
+    if (this.loaded && (purpose === "remove" || sameIndexIdentity(this.loaded, provider))) {
       return this.loaded;
     }
 
@@ -946,11 +949,11 @@ export class EmbeddingFallback {
       // (gated by canReplaceIndexIdentity at the mutation sites).
     }
 
-    if (diskIdentity && diskIdentity.provider === provider.type && diskIdentity.model === provider.model) {
+    if (diskIdentity && (purpose === "remove" || sameIndexIdentity(diskIdentity, provider))) {
       this.loaded = {
         version: 1,
-        provider: provider.type,
-        model: provider.model,
+        provider: diskIdentity.provider,
+        model: diskIdentity.model,
         entries: merged,
       };
       this.loadedFromDisk = true;
@@ -990,17 +993,20 @@ export class EmbeddingFallback {
    */
   private async saveIndex(
     index: EmbeddingIndexFile,
-    opts: { touchedIds?: readonly string[]; memoryId?: string } = {},
+    memoryId: string,
+    untouched?: string,
   ): Promise<void> {
     // Do not expose the in-place edit to readers before the publication is fenced.
     this.loaded = null;
     this.loadedFromDisk = false;
     this.identityProbe = null;
     const fence = this.generationFence();
-    await this.store.persist(index, { ...opts, fence });
+    await this.store.persist(index, { memoryId, touchedIds: [memoryId], fence });
     const stamp = await this.store.identityStamp();
-    const publishedShards = await this.store.shardMutationStamp();
+    const after = await this.store.shardMutationStamp(memoryId);
     await fence();
+    // Never certify another shard's new bytes against entries loaded before the write.
+    if (untouched !== undefined && untouched !== after?.untouched) return;
     this.loaded = index;
     this.loadedFromDisk = true;
     // Mutations above edit index.entries in place; any ANN graph cached for
@@ -1009,7 +1015,7 @@ export class EmbeddingFallback {
     this.annIndexDimsByLoadedIndex.delete(index);
     this.identityProbe = {
       stamp,
-      publishedShards,
+      publishedShards: after?.all,
       identity: { provider: index.provider, model: index.model },
     };
   }
@@ -1075,13 +1081,6 @@ function canReplaceIndexIdentity(
   replacement: Pick<ProviderConfig, "type" | "model">,
 ): boolean {
   return existing.provider === "host" && !sameIndexIdentity(existing, replacement);
-}
-
-function providerFromIndexIdentity(identity: EmbeddingIndexIdentity): ProviderConfig {
-  return {
-    type: identity.provider,
-    model: identity.model,
-  };
 }
 
 /** Any nonzero component — distinguishes a usable query vector from a zero norm. */
