@@ -604,7 +604,7 @@ export class EmbeddingIndexFileStore {
       const file = path.join(this.shardDir, name);
       const info = await lstat(file, { bigint: true });
       if (!info.isFile()) throw new EmbeddingIndexStorageError(`not a regular embedding shard: ${name}`);
-      if (name === target && typeof expected === "string") {
+      if (name === target && expected !== undefined && expected !== null) {
         if (info.size > resolveIndexHardReadCharLimit()) return null;
         const actual = this.io ? await this.io.readUtf8(file) : await readFile(file, "utf8");
         if (actual !== expected) return null;
