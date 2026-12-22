@@ -193,6 +193,20 @@ test("partial QMD rows are kept when local search finds no token overlap", async
   assert.ok(result.sourcesUsed.includes("hot_qmd"));
 });
 
+test("a superseded projection hit cannot hide a replacement written after rebuild", async (t) => {
+  const { id, memoryDir, orchestrator, recall } = await fixture(t);
+  const { storage } = orchestrator;
+  await rebuildMemoryProjection({ memoryDir, storage, dryRun: false });
+  const old = await storage.getMemoryById(id);
+  assert.ok(old);
+  const replacement = await storage.writeMemory("fact", "Citrine launch port is 9123.", { source: "conversation" });
+  await storage.writeMemoryFrontmatter(old, { status: "superseded", supersededBy: replacement.id });
+  orchestrator.qmd.isAvailable = () => false;
+  const { result } = await recall("Citrine launch port");
+  assert.deepEqual(result.memoryIds, [replacement.id]);
+  assert.ok(result.sourcesUsed.includes("local_lexical"));
+});
+
 test("HTTP recall uses the FTS5 projection and skips an exclusive converge lock without waiting", async (t) => {
   const { id, memoryDir, orchestrator, recall } = await fixture(t);
   await orchestrator.storage.writeMemory("preference", "Magnolia headset preference.", {

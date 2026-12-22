@@ -83,7 +83,7 @@ interface Candidates {
 }
 
 /** The projection supplies paths only. A busy writer or an older schema must not block recall. */
-function projectedPaths(dir: string, terms: string[]): string[] {
+function projectedPaths(dir: string, terms: string[], corpusVersion: number): string[] {
   const db = openProjectionReadonly(dir);
   if (!db) return [];
   try {
@@ -94,6 +94,8 @@ function projectedPaths(dir: string, terms: string[]): string[] {
       .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='recall_fts'")
       .get();
     if (!hasFts) return [];
+    // Only a complete, current rebuild may suppress the live filesystem window.
+    if (!db.prepare("SELECT 1 FROM meta WHERE key = 'recallCorpusVersion' AND value = ?").get(String(corpusVersion))) return [];
     const search = db.prepare<[string, number], { path_rel: string }>(`
       SELECT m.path_rel FROM recall_fts f JOIN memory_current m ON m.rowid = f.rowid
       WHERE recall_fts MATCH ? AND m.path_valid = 1 AND m.private_record = 0 LIMIT ?
@@ -123,7 +125,7 @@ async function localCandidates(
     const allowed = (file: string) => deps.namespaceFromPath(file) === namespace
       && (!prefilter?.candidatePaths || prefilter.candidatePaths.has(file))
       && !isGenericRecallExcludedPath(file, deps.config, "filesystem");
-    const paths = projectedPaths(storage.dir, terms).filter(allowed);
+    const paths = projectedPaths(storage.dir, terms, storage.getMemoryCorpusVersion()).filter(allowed);
     const memories = paths.length
       ? await Promise.all(paths.map(file => storage.readMemoryByPath(file)))
       : (await storage.readMemoriesWindow({ maxMemories: MAX_LOCAL_CANDIDATES, abortSignal: signal })).memories;
