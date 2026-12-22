@@ -310,14 +310,19 @@ test("readQmdIndexMetrics: schema drift (documents without title) degrades to wa
     try {
       // A drifted `documents` table — no `title` column — must not crash the probe.
       db.exec("CREATE TABLE documents (id INTEGER PRIMARY KEY, path TEXT, active INTEGER DEFAULT 1)");
+      db.exec("CREATE VIRTUAL TABLE documents_fts USING fts5(title)");
       db.prepare("INSERT INTO documents (path, active) VALUES ('a.md', 1)").run();
     } finally {
       db.close();
     }
     const metrics = await readQmdIndexMetrics(dbPath);
     assert.equal(metrics.exists, true);
+    assert.deepEqual(metrics.legsSkipped, ["fts_match"]);
+    assert.ok(metrics.probeMs !== null);
+    assert.equal(assessQmdIndexHealth({ ...metrics, probeMs: QMD_INDEX_PROBE_ERROR_MS }).status, "error");
     const check = await summarizeQmdIndexHealth({ indexPath: dbPath });
-    assert.ok(check.status === "ok" || check.status === "warn", "doctor must not throw on schema drift");
+    assert.equal(check.status, "warn");
+    assert.match(check.summary, /failed probe legs: fts_match/);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

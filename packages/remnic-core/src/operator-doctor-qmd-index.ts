@@ -245,6 +245,10 @@ export function assessQmdIndexHealth(metrics: QmdIndexMetrics): QmdIndexAssessme
       `sessionless probe took ${Math.round(metrics.probeMs)} ms — approaching the 1 s recall budget`,
     );
   }
+  if (metrics.legsSkipped.length > 0) {
+    if (status === "ok") status = "warn";
+    reasons.push(`failed probe legs: ${metrics.legsSkipped.join(", ")}`);
+  }
   if (metrics.freelistRatio !== null && metrics.freelistRatio >= QMD_INDEX_FREELIST_WARN_RATIO) {
     if (status === "ok") status = "warn";
     reasons.push(
@@ -307,8 +311,7 @@ export async function summarizeQmdIndexHealth(
     `QMD index ${metrics.sizeBytes !== null ? `${(metrics.sizeBytes / (1024 * 1024)).toFixed(1)} MiB` : ""}`.trimEnd() +
     (metrics.probeMs !== null ? `; sessionless probe ${Math.round(metrics.probeMs)} ms` : "; sessionless probe skipped (no queryable tables)") +
     (metrics.deadDocRatio !== null ? `; ${(metrics.deadDocRatio * 100).toFixed(0)}% inactive docs` : "") +
-    (metrics.freelistRatio !== null ? `; ${(metrics.freelistRatio * 100).toFixed(0)}% free pages` : "") +
-    (metrics.legsSkipped.length > 0 ? `; ${metrics.legsSkipped.length} probe leg(s) skipped` : "");
+    (metrics.freelistRatio !== null ? `; ${(metrics.freelistRatio * 100).toFixed(0)}% free pages` : "");
 
   if (assessment.status === "ok") {
     return { key, status: "ok", summary: `${base}.`, details: metrics };
