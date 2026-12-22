@@ -1155,8 +1155,15 @@ test("recallInternal keeps qmd safety reads deadline-bound when qmd settles duri
     probe: async () => true,
     debugStatus: () => "qmd ready",
   };
+  const qmdWait = Promise.withResolvers<void>();
+  let assemblyClockReads = 0;
+  orchestrator["recallAssemblyClockMs"] = () => {
+    // Assembly sets its deadline, then checks native knowledge, memory boxes and QMD.
+    if (++assemblyClockReads === 4) qmdWait.resolve();
+    return Date.now();
+  };
   (orchestrator as any).fetchQmdMemoryResultsWithArtifactTopUp = async () => {
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    await qmdWait.promise;
     return [
       {
         docid: memory.frontmatter.id,
