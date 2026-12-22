@@ -33,10 +33,10 @@ async function fixture(t: test.TestContext) {
   const { id } = await orchestrator.storage.writeMemory("fact", "Citrine launch port is 8312.", {
     source: "conversation", tags: ["launch"],
   });
-  await orchestrator.storage.writeMemory("fact", "Unrelated information about badgers.", { source: "import" });
+  const { id: otherId } = await orchestrator.storage.writeMemory("fact", "Unrelated information about badgers.", { source: "import" });
   const { port } = await server.start();
   const url = `http://127.0.0.1:${port}/engram/v1/recall`;
-  async function recall(query: string, tags?: string[], deadlineMs?: number, topK = 1, clientTimeoutMs = 1000) {
+  async function recall(query: string, tags?: string[], deadlineMs?: number, topK = 1, clientTimeoutMs = 1000, asOfTs?: string) {
     const start = performance.now();
     const { promise, resolve, reject } = Promise.withResolvers<IncomingMessage>();
     const req = request(url, {
@@ -44,7 +44,7 @@ async function fixture(t: test.TestContext) {
       signal: AbortSignal.timeout(clientTimeoutMs),
     }, resolve);
     req.on("error", reject);
-    req.end(JSON.stringify({ query, mode: "full", sessionKey: "interactive", deadlineMs, topK, tags }));
+    req.end(JSON.stringify({ query, mode: "full", sessionKey: "interactive", deadlineMs, topK, tags, asOfTs }));
     const response = await promise;
     assert.equal(response.statusCode, 200);
     // SAFETY: this is the typed HTTP recall route; assertions below verify its wire result.
@@ -54,7 +54,7 @@ async function fixture(t: test.TestContext) {
     return { result, elapsed, cache: response.headers["x-engram-recall-fast-path"] };
   }
   orchestrator.qmd.isAvailable = () => true;
-  return { memoryDir, id, orchestrator, recall };
+  return { memoryDir, id, otherId, orchestrator, recall };
 }
 
 test("HTTP cold recall cancels a stalled QMD, serves scoped lexical results and respects tag filters", async (t) => {
@@ -80,6 +80,70 @@ test("HTTP cold recall cancels a stalled QMD, serves scoped lexical results and 
   const filtered = await recall("Citrine launch port", ["unrelated"]);
   assert.equal(filtered.result.count, 0);
   assert.doesNotMatch(filtered.result.context, /8312/);
+});
+
+test("HTTP ingestion rewind scopes QMD admission, its cache and local fallback", async (t) => {
+  const { id, otherId, orchestrator, recall } = await fixture(t);
+  const prior = await orchestrator.storage.getMemoryById(id);
+  const later = await orchestrator.storage.getMemoryById(otherId);
+  assert.ok(prior && later);
+  const anchor = "1970-01-01T00:00:00.000Z";
+  await orchestrator.storage.writeMemoryFrontmatter(prior, { created: anchor });
+  orchestrator.qmd.search = async () => [
+    { path: later.path, docid: otherId, score: 1, snippet: later.content },
+    { path: prior.path, docid: id, score: 0.9, snippet: prior.content },
+  ];
+  const query = "deployment socket";
+  const pinned = await recall(query, undefined, undefined, 1, undefined, anchor);
+  assert.deepEqual(pinned.result.memoryIds, [id]);
+  assert.doesNotMatch(pinned.result.context, /badgers/);
+  assert.deepEqual((await recall(query)).result.memoryIds, [otherId]);
+
+  orchestrator.qmd.search = async () => [];
+  const local = await recall("badgers", undefined, undefined, 1, undefined, anchor);
+  assert.deepEqual(local.result.memoryIds, []);
+  assert.doesNotMatch(local.result.context, /badgers/);
+});
+
+test("weak local matches cannot hide qualifying partial or stale QMD hits", async (t) => {
+  const { id, orchestrator, recall } = await fixture(t);
+  orchestrator.config.recallConfidenceGateEnabled = true;
+  orchestrator.config.recallConfidenceGateThreshold = 0.75;
+  orchestrator.config.qmdRecallCacheTtlMs = 0;
+  const memory = await orchestrator.storage.getMemoryById(id);
+  assert.ok(memory);
+  const hit = { path: memory.path, docid: id, score: 1, snippet: memory.content };
+  const query = "Citrine deployment socket"; // local score: 1/3
+  orchestrator.qmd.search = async () => [hit];
+  const partial = await recall(query, undefined, undefined, 2);
+  assert.deepEqual(partial.result.memoryIds, [id]);
+  assert.ok(partial.result.sourcesUsed.includes("hot_qmd"));
+
+  assert.deepEqual((await recall(query)).result.memoryIds, [id]);
+  orchestrator.qmd.search = async () => new Promise<never>(() => {});
+  const stale = await recall(query, ["launch"]);
+  assert.deepEqual(stale.result.memoryIds, [id]);
+  assert.ok(stale.result.sourcesUsed.includes("qmd_cache"));
+});
+
+test("a below-threshold partial QMD result cannot suppress a qualifying stale snapshot", async (t) => {
+  const { id, otherId, orchestrator, recall } = await fixture(t);
+  orchestrator.config.recallConfidenceGateEnabled = true;
+  orchestrator.config.recallConfidenceGateThreshold = 0.75;
+  orchestrator.config.qmdRecallCacheTtlMs = 0;
+  const first = await orchestrator.storage.getMemoryById(id);
+  const second = await orchestrator.storage.getMemoryById(otherId);
+  assert.ok(first && second);
+  const hit = { path: first.path, docid: id, score: 1, snippet: first.content };
+  orchestrator.qmd.search = async () => [
+    hit, { path: second.path, docid: otherId, score: 0.9, snippet: second.content },
+  ];
+  const query = "deployment socket";
+  assert.equal((await recall(query, undefined, undefined, 2)).result.count, 2);
+  orchestrator.qmd.search = async () => [{ ...hit, score: 0.2 }];
+  const stale = await recall(query, ["launch"], undefined, 2);
+  assert.deepEqual(stale.result.memoryIds, [id]);
+  assert.ok(stale.result.sourcesUsed.includes("qmd_cache"));
 });
 
 test("HTTP recall can serve a cached hybrid hit with no lexical overlap when QMD stalls", async (t) => {

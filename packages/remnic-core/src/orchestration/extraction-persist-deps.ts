@@ -54,6 +54,7 @@ export interface ExtractionPersistDeps {
       entityRef?: string;
       structuredAttributes?: Record<string, string>;
       storageSnapshot?: MemoryFile[];
+      excludeMemoryId?: string;
     }
   ) => Promise<{
     supersededId: string;

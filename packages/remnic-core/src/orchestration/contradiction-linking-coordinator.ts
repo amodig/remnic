@@ -225,6 +225,7 @@ export class ContradictionLinkingCoordinator {
       structuredAttributes?: Record<string, string>;
       attributes?: Record<string, string>;
       storageSnapshot?: MemoryFile[];
+      excludeMemoryId?: string;
     },
   ): Promise<ContradictionResult | null> {
     const config = this.getConfig();
@@ -241,7 +242,7 @@ export class ContradictionLinkingCoordinator {
       for (const result of results) {
         if (result.score < config.contradictionSimilarityThreshold) continue;
         const memoryId = this.extractMemoryIdsFromResults([result])[0];
-        if (!memoryId) continue;
+        if (!memoryId || memoryId === anchor?.excludeMemoryId) continue;
         const resultNamespace = this.namespaceFromPath(result.path);
         if (resultNamespace !== namespaceScope) continue;
         const resultStorage = await this.storageForNamespace(resultNamespace);
@@ -331,7 +332,7 @@ export class ContradictionLinkingCoordinator {
       anchorSnapshot = mergeMemorySnapshots(hot, cold, resultStorage.dir);
     }
     anchorSnapshot = anchorSnapshot?.filter(
-      (memory) => !isSupportPassportPrivateMemory(memory),
+      (memory) => memory.frontmatter.id !== anchor?.excludeMemoryId && !isSupportPassportPrivateMemory(memory),
     );
     const anchorMemoryById = anchorSnapshot
       ? new Map(anchorSnapshot.map((memory) => [memory.frontmatter.id, memory]))
@@ -360,7 +361,7 @@ export class ContradictionLinkingCoordinator {
           for (const result of results) {
             if (result.score < config.contradictionSimilarityThreshold) continue;
             const memoryId = this.extractMemoryIdsFromResults([result])[0];
-            if (!memoryId) continue;
+            if (!memoryId || memoryId === anchor?.excludeMemoryId) continue;
             if (this.namespaceFromPath(result.path) !== namespaceScope) continue;
             const existingMemory =
               anchorMemoryById?.get(memoryId) ?? (await resultStorage.getMemoryById(memoryId));

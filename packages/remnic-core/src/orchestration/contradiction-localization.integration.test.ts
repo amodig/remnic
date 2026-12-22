@@ -136,6 +136,34 @@ test("persistExtraction keeps malformed fact entityRef out of anchor lookup", as
   }
 });
 
+test("a duplicate with a malformed entityRef still checks QMD and lets the next fact persist", async () => {
+  const memoryDir = await mkdtemp(path.join(os.tmpdir(), "remnic-contradiction-duplicate-ref-"));
+  try {
+    const orchestrator = new Orchestrator(baseConfig(memoryDir));
+    const storage = await orchestrator.getStorage("default");
+    const content = "Alice lives in Boston";
+    const { id: oldId } = await storage.writeMemory("fact", "Alice lives in Austin");
+    const { id: survivorId } = await storage.writeMemory("fact", content);
+    const verified: string[] = [];
+    orchestrator.qmd.isAvailable = () => true;
+    orchestrator.searchAcrossNamespaces = async ({ query }) => query === content
+      ? [survivorId, oldId].map((id) => ({ docid: id, path: `${id}.md`, snippet: "", score: 0.99 }))
+      : [];
+    orchestrator["extraction"].verifyContradiction = async (_incoming, existing) => {
+      verified.push(existing.id);
+      return { isContradiction: false, confidence: 0.9, reasoning: "compatible", whichIsNewer: "unclear" };
+    };
+
+    const batch = extractionResult({ category: "fact", content, confidence: 0.95, tags: [], entityRef: 42 });
+    batch.facts.push({ category: "fact", content: "Bob prefers tea", confidence: 0.95, tags: [] });
+    const { persistedIds } = await orchestrator.persistExtraction(batch, storage);
+    assert.deepEqual(verified, [oldId]);
+    assert.equal(persistedIds.length, 1);
+    assert.equal((await storage.getMemoryById(persistedIds[0]))?.content, "Bob prefers tea");
+  } finally {
+    await rm(memoryDir, { recursive: true, force: true });
+  }
+});
 
 test("persistExtraction treats string false anchorEnabled as disabled", async () => {
   const memoryDir = await mkdtemp(path.join(os.tmpdir(), "remnic-contradiction-anchor-false-"));
@@ -955,6 +983,43 @@ test("marginal contradiction verdicts accumulate through the CUSUM gate until su
     assert.equal(second?.supersedeAuthorized, false);
     const third = await coordinator.checkForContradiction("Alice lives in Boston", "fact", "default");
     assert.equal(third?.supersedeAuthorized, true);
+  } finally {
+    await rm(memoryDir, { recursive: true, force: true });
+  }
+});
+
+test("a newer surviving duplicate cannot reset the settled fact's entity CUSUM", async () => {
+  const memoryDir = await mkdtemp(path.join(os.tmpdir(), "remnic-contradiction-duplicate-cusum-"));
+  try {
+    const orchestrator = new Orchestrator(baseConfig(memoryDir, {
+      contradictionAutoResolve: true,
+      contradictionMinConfidence: 0.4,
+    }));
+    const storage = await orchestrator.getStorage("default");
+    const entityRef = "person:alice";
+    const { id: oldId } = await storage.writeMemory("fact", "Alice lives in Austin", { entityRef });
+    const verified: string[] = [];
+    orchestrator["extraction"].verifyContradiction = async (incoming, existing) => {
+      verified.push(existing.id);
+      return {
+        isContradiction: incoming.content !== existing.content,
+        confidence: 0.5,
+        reasoning: "compare cities",
+        whichIsNewer: "second",
+      };
+    };
+    const persist = () => orchestrator.persistExtraction(extractionResult({
+      category: "fact", content: "Alice lives in Boston", confidence: 0.95, tags: [], entityRef,
+    }), storage);
+
+    const { persistedIds: [survivorId] } = await persist();
+    assert.ok(survivorId);
+    assert.equal((await persist()).persistedIds.length, 0);
+    assert.equal((await storage.getMemoryById(oldId))?.frontmatter.status, "active");
+    assert.equal((await persist()).persistedIds.length, 0);
+    assert.deepEqual(verified, [oldId, oldId, oldId]);
+    assert.equal((await storage.getMemoryByIdIncludingArchived(oldId))?.frontmatter.supersededBy, survivorId);
+    assert.equal((await storage.getMemoryById(survivorId))?.frontmatter.supersedes, oldId);
   } finally {
     await rm(memoryDir, { recursive: true, force: true });
   }
