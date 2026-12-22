@@ -12,7 +12,7 @@ import os from "node:os";
 import path from "node:path";
 import { chmod, lstat, mkdtemp, mkdir, readFile, readdir, rename, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import { EmbeddingGenerationLockLostError } from "./embedding-generation-lock.js";
-import { EmbeddingIndexFileStore, EmbeddingIndexStorageError, type EmbeddingIndexStoreIo } from "./embedding-index-storage.js";
+import { EmbeddingIndexFileStore, EmbeddingIndexStorageError, type EmbeddingIndexEntry, type EmbeddingIndexStoreIo } from "./embedding-index-storage.js";
 
 const SHARD_FILE = JSON.stringify({
   version: 1,
@@ -29,6 +29,29 @@ function newStore(memoryDir: string): EmbeddingIndexFileStore {
     path.join(stateDir, "embedding-fallback-status.json"),
   );
 }
+
+test("shard loads compact only exact vectors and rewrites preserve the JSON array and every value", async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "embedding-precision-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const store = newStore(dir);
+  const shards = path.join(dir, "state", "embeddings");
+  await mkdir(shards, { recursive: true });
+  const file = path.join(shards, "shard-0058.json");
+  for (const last of [Math.fround(0.1), 0.1]) {
+    const vector = [...new Array<number>(1535).fill(-0.5), last];
+    const original = JSON.parse(SHARD_FILE);
+    original.entries["mem-old"].vector = vector;
+    await writeFile(file, JSON.stringify(original));
+    const entries: Record<string, EmbeddingIndexEntry> = {};
+    const identity = await store.readShardGenerationInto(entries);
+    assert.ok(identity);
+    const loaded = entries["mem-old"].vector;
+    assert.equal(loaded instanceof Float32Array, last === Math.fround(last));
+    assert.deepEqual([...loaded], vector);
+    await store.persist({ version: 1, ...identity, entries }, { touchedIds: ["mem-old"] });
+    assert.deepEqual(JSON.parse(await readFile(file, "utf8")), original);
+  }
+});
 
 test("detectLayout returns sharded on the first post-gap call and ignores a stray legacy file", async () => {
   const memoryDir = await mkdtemp(path.join(os.tmpdir(), "remnic-emb3146-gapfirst-"));

@@ -13,6 +13,7 @@ import {
   normalizeHostEmbeddingVector,
 } from "./host-embedding-provider.js";
 import {
+  compactVector,
   EmbeddingIndexFileStore,
   EmbeddingIndexStorageError,
   type EmbeddingIndexEntry,
@@ -507,7 +508,7 @@ export class EmbeddingFallback {
         const index = await this.loadIndex(result.provider);
         const relPath = toMemoryRelativePath(this.config.memoryDir, filePath);
         index.entries[memoryId] = {
-          vector: result.vector,
+          vector: compactVector(result.vector),
           path: relPath,
         };
         await this.saveIndex(index, { touchedIds: [memoryId], memoryId });
@@ -1118,7 +1119,7 @@ function hasVectorNorm(v: readonly number[]): boolean {
   return false;
 }
 
-function cosineSimilarity(a: number[], b: number[]): number {
+function cosineSimilarity(a: number[], b: EmbeddingIndexEntry["vector"]): number {
   const n = Math.min(a.length, b.length);
   if (n === 0) return 0;
   let dot = 0;

@@ -30,8 +30,26 @@ import type { EmbeddingGenerationFence } from "./embedding-generation-lock.js";
 
 export type EmbeddingProviderType = "openai" | "local" | "host";
 
+// Keep the existing JSON array format on every write, including shard migration.
+class PackedVector extends Float32Array {
+  toJSON(): number[] {
+    const values = new Array<number>(this.length);
+    for (let i = 0; i < this.length; i++) values[i] = this[i];
+    return values;
+  }
+}
+
+export function compactVector(vector: number[] | PackedVector): number[] | PackedVector {
+  // Avoid typed-array overhead on small vectors. Never round a provider's values.
+  if (!Array.isArray(vector) || vector.length < 128) return vector;
+  for (const value of vector) {
+    if (Math.fround(value) !== value) return vector;
+  }
+  return new PackedVector(vector);
+}
+
 export type EmbeddingIndexEntry = {
-  vector: number[];
+  vector: number[] | PackedVector;
   path: string;
 };
 
@@ -675,6 +693,7 @@ export class EmbeddingIndexFileStore {
           `refusing to continue from mixed-identity embedding index generation: ${name} is ${shardIdentity.provider}/${shardIdentity.model} but the generation identity is ${identity.provider}/${identity.model}; files preserved in place`,
         );
       }
+      for (const entry of Object.values(read.file.entries)) entry.vector = compactVector(entry.vector);
       Object.assign(merged, read.file.entries);
     }
     return identity;
