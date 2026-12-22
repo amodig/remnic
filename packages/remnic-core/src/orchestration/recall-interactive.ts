@@ -28,6 +28,8 @@ export const INTERACTIVE_RECALL_MS = 130;
 // every live search). Defaults stay overridable per-deploy through config below.
 export const QMD_MS_DEFAULT = 400;
 export const LOCAL_READ_MS_DEFAULT = 250;
+// Once local memory has something to say, a slow QMD search gets this long, not its full budget.
+export const QMD_HEDGE_MS_DEFAULT = 700;
 const QMD_MS = readEnvMs("REMNIC_RECALL_QMD_MS") ?? QMD_MS_DEFAULT;
 const LOCAL_READ_MS = readEnvMs("REMNIC_RECALL_LOCAL_READ_MS") ?? LOCAL_READ_MS_DEFAULT;
 
@@ -231,6 +233,7 @@ async function retrieve(deps: RecallInternalDeps, plan: RecallPlan, failures: Se
   const cached = getCachedQmdRecall<QmdSearchResult[]>(key, {
     freshTtlMs: config.qmdRecallCacheTtlMs, staleTtlMs: config.qmdRecallCacheStaleTtlMs,
   });
+  const startedMs = Date.now();
   if (cached?.source === "fresh") {
     const read = createEnrichmentAbortHandle(options.abortSignal, LOCAL_READ_MS);
     try {
@@ -243,8 +246,18 @@ async function retrieve(deps: RecallInternalDeps, plan: RecallPlan, failures: Se
   const local = createEnrichmentAbortHandle(options.abortSignal, LOCAL_READ_MS);
   const qmd = createEnrichmentAbortHandle(options.abortSignal,
     Math.min(QMD_MS, config.recallEnrichmentDeadlineMs || QMD_MS));
+  let hedge: NodeJS.Timeout | undefined;
+  let hedged = false;
+  let qmdSettled = false;
   const fallback = localCandidates(deps, plan, prefilter, local.signal).then(current => {
     if (current.rows.length >= plan.recallResultLimit) qmd.cancel();
+    else if (current.rows.length && !qmdSettled) {
+      const hedgeMs = readEnvMs("REMNIC_RECALL_QMD_HEDGE_MS") ?? QMD_HEDGE_MS_DEFAULT;
+      hedge = setTimeout(() => {
+        hedged = true;
+        qmd.cancel();
+      }, Math.max(0, hedgeMs - (Date.now() - startedMs)));
+    }
     return current;
   }).finally(local.dispose)
     // Early returns leave `fallback` un-awaited; it must never reject in
@@ -274,14 +287,31 @@ async function retrieve(deps: RecallInternalDeps, plan: RecallPlan, failures: Se
     }
   } catch (error) {
     throwIfAborted(options.abortSignal);
-    if (qmd.timedOut || !qmd.signal.aborted) {
-      failures.push({ backend: "qmd", code: qmd.timedOut ? "deadline_exceeded" : "backend_error" });
+    if (qmd.timedOut || hedged || !qmd.signal.aborted) {
+      failures.push({ backend: "qmd", code: qmd.timedOut || hedged ? "deadline_exceeded" : "backend_error" });
       log.debug(`Interactive recall used fallback: ${error}`);
     }
   } finally {
+    qmdSettled = true;
+    clearTimeout(hedge);
     qmd.dispose();
   }
-  const current = await fallback;
+  let current = await fallback;
+  // QMD failed and the parallel local read ran out of time while waiting on it:
+  // read again now, inside what is left of this request's budget.
+  if (!current.rows.length && failures.length && local.timedOut) {
+    throwIfAborted(options.abortSignal);
+    const retry = createEnrichmentAbortHandle(options.abortSignal,
+      Math.max(LOCAL_READ_MS, resolveInteractiveBudgetCeilingMs() - (Date.now() - startedMs)));
+    try {
+      current = await raceAbort(localCandidates(deps, plan, prefilter, retry.signal), retry.signal);
+    } catch (error) {
+      throwIfAborted(options.abortSignal);
+      log.debug(`Interactive local recall retry failed: ${error}`);
+    } finally {
+      retry.dispose();
+    }
+  }
   if (current.rows.length) return current;
   // Partial hot-QMD results beat a stale snapshot and beat nothing.
   if (partialAdmitted.length) return { rows: partialAdmitted, source: "hot_qmd" };

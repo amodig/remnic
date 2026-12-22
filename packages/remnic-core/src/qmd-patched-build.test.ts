@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
-import { mkdtemp, mkdir, rm, writeFile, chmod } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, rm, symlink, writeFile, chmod } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import {
+  cleanupQmdPatchWorkDir,
   defaultQmdPatchDir,
   ensureQmdPatchedBuild,
   planQmdPatch,
@@ -24,26 +25,26 @@ const CLI_JS_PATCHED = "// QMD_VRAM_PADDING_MB documented\n";
 const CLI_JS_STOCK = "// cli bundle\n";
 
 async function makeQmdPackage(options: {
-  versionOutput?: string;
+  version?: string;
   llmJs?: string;
   cliJs?: string;
   includeDist?: boolean;
-}): Promise<{ root: string; bin: string }> {
+}): Promise<{ root: string; pkg: string; bin: string }> {
   const root = await mkdtemp(path.join(os.tmpdir(), "qmd-pkg-"));
-  const pkg = path.join(root, "pkg");
+  const pkg = path.join(root, "@tobilu", "qmd");
   const binDir = path.join(pkg, "bin");
   await mkdir(binDir, { recursive: true });
   const bin = path.join(binDir, "qmd");
   await writeFile(bin, "#!/bin/sh\nexec node \"$(dirname \"$0\")/../dist/cli/qmd.js\" \"$@\"\n");
   await chmod(bin, 0o755);
-  await writeFile(path.join(pkg, "package.json"), JSON.stringify({ name: "@tobilu/qmd", version: "2.9.0" }));
+  await writeFile(path.join(pkg, "package.json"), JSON.stringify({ name: "@tobilu/qmd", version: options.version ?? "2.9.0" }));
   if (options.includeDist !== false) {
     const distDir = path.join(pkg, "dist");
     await mkdir(path.join(distDir, "cli"), { recursive: true });
     await writeFile(path.join(distDir, "llm.js"), options.llmJs ?? PATCHED_LLM_JS);
     await writeFile(path.join(distDir, "cli", "qmd.js"), options.cliJs ?? CLI_JS_PATCHED);
   }
-  return { root, bin };
+  return { root, pkg, bin };
 }
 
 function versionRunner(versionOutput: string): QmdPatchRunner {
@@ -120,10 +121,8 @@ test("probeQmdInstall treats a half-applied tree as unpatched", async () => {
 test("probeQmdInstall resolves the package dir through a wrapper script", async () => {
   // jarvis-ml layout: ~/.npm-global/bin/qmd is a shell wrapper that execs an
   // absolute .../dist/cli/qmd.js inside a managed build directory.
-  const { root, bin: pkgBin } = await makeQmdPackage({});
-  void pkgBin;
+  const { pkg: pkgDir } = await makeQmdPackage({});
   const wrapperDir = await mkdtemp(path.join(os.tmpdir(), "qmd-bin-"));
-  const pkgDir = path.join(root, "pkg");
   const jsPath = path.join(pkgDir, "dist", "cli", "qmd.js");
   const wrapper = path.join(wrapperDir, "qmd");
   await writeFile(
@@ -379,6 +378,299 @@ test("ensureQmdPatchedBuild refuses to run build steps on an aborted signal", as
   });
   assert.equal(result.ok, false);
   assert.equal(ran, false);
+});
+
+test("ensureQmdPatchedBuild dry-run reports the plan and runs nothing", async () => {
+  let ran = false;
+  const stockProbe = probeWith({
+    markers: { vramPadding: false, stdoutJsonRpc: false, cancelCursor: false },
+    patched: false,
+  });
+  const result = await ensureQmdPatchedBuild({
+    dryRun: true,
+    probe: async () => stockProbe,
+    run: async () => {
+      ran = true;
+      return { code: 0, stdout: "", stderr: "" };
+    },
+    cacheDir: await mkdtemp(path.join(os.tmpdir(), "qmd-cache-")),
+    patchDir: defaultQmdPatchDir(),
+    log: () => {},
+  });
+  assert.equal(result.ok, true);
+  assert.equal(result.action, "planned");
+  assert.match(result.message, /dry-run/);
+  assert.match(result.message, /3 patch\(es\)/);
+  assert.equal(result.workDir, undefined);
+  assert.equal(ran, false);
+});
+
+test("ensureQmdPatchedBuild dry-run still reports needs-manual and noop", async () => {
+  const dry = { dryRun: true, run: async () => ({ code: 0, stdout: "", stderr: "" }) };
+  const noop = await ensureQmdPatchedBuild({ ...dry, probe: async () => probeWith({}) });
+  assert.equal(noop.action, "noop");
+  const manual = await ensureQmdPatchedBuild({
+    ...dry,
+    probe: async () => probeWith({ version: null, versionTuple: null, patched: null }),
+  });
+  assert.equal(manual.action, "needs-manual");
+});
+
+test("ensureQmdPatchedBuild rolls back applied patches on a patch mismatch", async () => {
+  const calls: string[] = [];
+  const stockProbe = probeWith({
+    markers: { vramPadding: false, stdoutJsonRpc: false, cancelCursor: false },
+    patched: false,
+  });
+  const run: QmdPatchRunner = async (command, args) => {
+    calls.push(`${command} ${args.join(" ")}`);
+    // The second patch's --check fails: upstream drifted (mismatch).
+    if (command === "git" && args.includes("apply") && args.includes("--check")
+        && args.some((a) => a.includes("vram-padding"))) {
+      return { code: 1, stdout: "", stderr: "error: patch failed: llm.ts:120" };
+    }
+    return { code: 0, stdout: "", stderr: "" };
+  };
+  const result = await ensureQmdPatchedBuild({
+    probe: async () => stockProbe,
+    run,
+    cacheDir: await mkdtemp(path.join(os.tmpdir(), "qmd-cache-")),
+    patchDir: defaultQmdPatchDir(),
+    log: () => {},
+  });
+  assert.equal(result.ok, false);
+  assert.equal(result.action, "failed");
+  const joined = calls.join("\n");
+  // The first patch applied, so the mismatch rolls it back; nothing installs.
+  assert.match(joined, /apply -R \S*qmd-2\.9\.0-stdio-stdout\.patch/);
+  assert.doesNotMatch(joined, /npm install -g/);
+  assert.equal(result.rollback?.attempted, true);
+  assert.equal(result.rollback?.ok, true);
+  assert.match(result.message, /reverted 1 applied patch/);
+});
+
+test("ensureQmdPatchedBuild reports a first-patch mismatch with nothing to revert", async () => {
+  const stockProbe = probeWith({
+    markers: { vramPadding: false, stdoutJsonRpc: false, cancelCursor: false },
+    patched: false,
+  });
+  const run: QmdPatchRunner = async (command, args) => {
+    if (command === "git" && args.includes("apply") && args.includes("--check")) {
+      return { code: 1, stdout: "", stderr: "error: patch failed" };
+    }
+    return { code: 0, stdout: "", stderr: "" };
+  };
+  const result = await ensureQmdPatchedBuild({
+    probe: async () => stockProbe,
+    run,
+    cacheDir: await mkdtemp(path.join(os.tmpdir(), "qmd-cache-")),
+    patchDir: defaultQmdPatchDir(),
+    log: () => {},
+  });
+  assert.equal(result.ok, false);
+  assert.equal(result.rollback?.attempted, false);
+  assert.match(result.message, /installed qmd was never touched/);
+});
+
+async function upgradePatched(t: TestContext, failure?: "stock" | "missing" | "symlink" | "foreign" | "install" | "incomplete") {
+  const original = failure === "install" ? PATCHED_LLM_JS.replace("qmd rerank aborted", "") : PATCHED_LLM_JS;
+  const { root, pkg, bin } = await makeQmdPackage({ version: "2.8.3", llmJs: original });
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const binDir = path.dirname(bin);
+  const llm = path.join(pkg, "dist", "llm.js");
+  const installs: string[] = [];
+  let version = "2.8.3";
+  const run: QmdPatchRunner = async (command, args) => {
+    let stdout = "";
+    if (args[0] === "--version") stdout = "qmd " + version;
+    if (command === "npm" && args[0] === "root") stdout = failure === "foreign" ? pkg : root;
+    if (command === "npm" && args[0] === "pack") {
+      const dest = args[args.indexOf("--pack-destination") + 1]!;
+      if (args.includes(pkg)) {
+        assert.ok(args.includes("--ignore-scripts"));
+        const archive = path.join(dest, "previous.tgz");
+        if (failure === "symlink") await symlink(llm, archive);
+        else if (failure !== "missing") await writeFile(archive, await readFile(llm));
+        const files = [{ path: "dist/llm.js" }];
+        if (failure !== "incomplete") files.push({ path: "dist/cli/qmd.js" });
+        stdout = JSON.stringify([{ name: "@tobilu/qmd", version, files }]);
+      } else {
+        await writeFile(path.join(dest, "candidate.tgz"), STOCK_LLM_JS);
+      }
+    }
+    if (command === "npm" && args[0] === "install" && args[1] === "-g") {
+      const source = args[2]!;
+      installs.push(source);
+      version = installs.length === 1 ? "2.9.0" : "2.8.3";
+      await writeFile(llm, failure === "stock" || source.startsWith("@") ? STOCK_LLM_JS : await readFile(source));
+      if (failure === "install" && installs.length === 1) throw new Error("interrupted install");
+    }
+    return { code: 0, stdout, stderr: "" };
+  };
+  const result = await ensureQmdPatchedBuild({ env: { PATH: binDir }, run, cacheDir: root, log: () => {} });
+  assert.equal(result.ok, false);
+  if (failure !== "stock") assert.equal(await readFile(llm, "utf8"), original, result.message);
+  return { result, installs };
+}
+
+test("failed verification restores the previously installed patched artifact, not stock of the same version", async (t) => {
+  const { result, installs } = await upgradePatched(t);
+  assert.deepEqual(installs.map((p) => path.basename(p)), ["candidate.tgz", "previous.tgz"]);
+  assert.equal(result.rollback?.ok, true, result.message);
+  assert.equal(result.patched, true);
+});
+
+test("rollback rejects a stock result even when npm succeeded and the version matches", async (t) => {
+  const { result, installs } = await upgradePatched(t, "stock");
+  assert.equal(result.rollback?.ok, false);
+  assert.equal(result.patched, false);
+  assert.match(result.rollback?.detail ?? "", /verification failed/);
+  await cleanupQmdPatchWorkDir(result.workDir);
+  assert.equal(await readFile(installs[1]!, "utf8"), PATCHED_LLM_JS, "manual recovery copy must survive cleanup");
+});
+
+test("an interrupted install restores even a partially patched prior build", async (t) => {
+  const { result } = await upgradePatched(t, "install");
+  assert.match(result.message, /interrupted install/);
+  assert.equal(result.rollback?.ok, true);
+});
+
+for (const failure of ["foreign", "missing", "symlink", "incomplete"] as const) {
+  test("no global changes with " + failure + " rollback source", async (t) => {
+    const { result, installs } = await upgradePatched(t, failure);
+    assert.equal(installs.length, 0);
+    assert.match(result.message, /npm global|tarball/);
+  });
+}
+
+test("ensureQmdPatchedBuild restores the previous version when the post-install probe fails", async () => {
+  const calls: string[] = [];
+  const stockProbe = probeWith({
+    markers: { vramPadding: false, stdoutJsonRpc: false, cancelCursor: false },
+    patched: false,
+  });
+  const run: QmdPatchRunner = async (command, args) => {
+    calls.push(`${command} ${args.join(" ")}`);
+    if (command === "npm" && args[0] === "pack") {
+      const { writeFile: wf } = await import("node:fs/promises");
+      await wf(path.join(args[args.indexOf("--pack-destination") + 1]!, "qmd-2.9.0.tgz"), "fake");
+    }
+    return { code: 0, stdout: "", stderr: "" };
+  };
+  const result = await ensureQmdPatchedBuild({
+    probe: async () => stockProbe, // probes stay stock — the verify leg fails
+    run,
+    cacheDir: await mkdtemp(path.join(os.tmpdir(), "qmd-cache-")),
+    patchDir: defaultQmdPatchDir(),
+    log: () => {},
+  });
+  assert.equal(result.ok, false);
+  assert.equal(result.action, "failed");
+  const joined = calls.join("\n");
+  assert.match(joined, /npm install -g .*qmd-2\.9\.0\.tgz/); // the attempt
+  assert.match(joined, /npm install -g @tobilu\/qmd@2\.9\.0/); // the rollback
+  assert.equal(result.rollback?.attempted, true);
+  assert.equal(result.rollback?.ok, true);
+  assert.match(result.rollback?.detail ?? "", /restored @tobilu\/qmd@2\.9\.0/);
+});
+
+test("ensureQmdPatchedBuild reports a failed rollback honestly", async () => {
+  const stockProbe = probeWith({
+    markers: { vramPadding: false, stdoutJsonRpc: false, cancelCursor: false },
+    patched: false,
+  });
+  const run: QmdPatchRunner = async (command, args) => {
+    if (command === "npm" && args[0] === "pack") {
+      const { writeFile: wf } = await import("node:fs/promises");
+      await wf(path.join(args[args.indexOf("--pack-destination") + 1]!, "qmd-2.9.0.tgz"), "fake");
+    }
+    if (command === "npm" && args[0] === "install" && args.includes("@tobilu/qmd@2.9.0")) {
+      return { code: 1, stdout: "", stderr: "npm ERR! network" };
+    }
+    return { code: 0, stdout: "", stderr: "" };
+  };
+  const result = await ensureQmdPatchedBuild({
+    probe: async () => stockProbe,
+    run,
+    cacheDir: await mkdtemp(path.join(os.tmpdir(), "qmd-cache-")),
+    patchDir: defaultQmdPatchDir(),
+    log: () => {},
+  });
+  assert.equal(result.ok, false);
+  assert.equal(result.rollback?.attempted, true);
+  assert.equal(result.rollback?.ok, false);
+  assert.match(result.rollback?.detail ?? "", /rollback to @tobilu\/qmd@2\.9\.0 failed/);
+});
+
+test("ensureQmdPatchedBuild rolls back from the parsed version, not the version line", async () => {
+  const calls: string[] = [];
+  const before = probeWith({
+    version: "@tobilu/qmd 2.9.0",
+    versionTuple: parseQmdVersion("2.9.0"),
+    markers: { vramPadding: false, stdoutJsonRpc: false, cancelCursor: false },
+    patched: false,
+  });
+  const failed = probeWith({
+    version: "2.9.0",
+    patched: false,
+    markers: { vramPadding: false, stdoutJsonRpc: false, cancelCursor: false },
+  });
+  const restored = probeWith({ version: "2.8.3", versionTuple: parseQmdVersion("2.8.3"), patched: false });
+  let probes = 0;
+  const run: QmdPatchRunner = async (command, args) => {
+    calls.push(`${command} ${args.join(" ")}`);
+    if (command === "npm" && args[0] === "pack") {
+      const { writeFile: wf } = await import("node:fs/promises");
+      await wf(path.join(args[args.indexOf("--pack-destination") + 1]!, "qmd-2.9.0.tgz"), "fake");
+    }
+    return { code: 0, stdout: "", stderr: "" };
+  };
+  const result = await ensureQmdPatchedBuild({
+    probe: async () => {
+      probes += 1;
+      if (probes === 1) return before;
+      if (probes === 2) return failed;
+      return restored;
+    },
+    run,
+    cacheDir: await mkdtemp(path.join(os.tmpdir(), "qmd-cache-")),
+    patchDir: defaultQmdPatchDir(),
+    log: () => {},
+  });
+  const joined = calls.join("\n");
+  assert.match(joined, /npm install -g @tobilu\/qmd@2\.9\.0(?! )/);
+  assert.doesNotMatch(joined, /@tobilu\/qmd@@tobilu\/qmd/);
+  assert.equal(result.installedVersion, "2.8.3");
+  assert.equal(result.patched, false);
+  assert.equal(result.rollback?.ok, false, "the restored version differs from the original");
+  assert.match(result.message, /post-install probe failed: version=2\.9\.0/);
+});
+
+test("ensureQmdPatchedBuild records a failed patch reversal", async () => {
+  const stockProbe = probeWith({
+    markers: { vramPadding: false, stdoutJsonRpc: false, cancelCursor: false },
+    patched: false,
+  });
+  const run: QmdPatchRunner = async (command, args) => {
+    if (command === "git" && args.includes("--check") && args.some((arg) => arg.includes("vram-padding"))) {
+      return { code: 1, stdout: "", stderr: "error: patch failed: llm.ts:120" };
+    }
+    if (command === "git" && args.includes("-R")) {
+      return { code: 1, stdout: "", stderr: "error: apply -R rejected" };
+    }
+    return { code: 0, stdout: "", stderr: "" };
+  };
+  const result = await ensureQmdPatchedBuild({
+    probe: async () => stockProbe,
+    run,
+    cacheDir: await mkdtemp(path.join(os.tmpdir(), "qmd-cache-")),
+    patchDir: defaultQmdPatchDir(),
+    log: () => {},
+  });
+  assert.equal(result.rollback?.attempted, true);
+  assert.equal(result.rollback?.ok, false);
+  assert.match(result.rollback?.detail ?? "", /patch reversal failed/);
+  assert.match(result.message, /patch failed: llm\.ts:120/);
 });
 
 test("defaultQmdPatchDir ships the three 2.9.0 patch files", async () => {
