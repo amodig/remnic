@@ -592,15 +592,23 @@ export class EmbeddingIndexFileStore {
   }
 
   /** Under the generation lock, detect edits that leave the directory stamp unchanged. */
-  async shardMutationStamp(memoryId: string): Promise<{ all: string | null; untouched: string } | null> {
+  async shardMutationStamp(memoryId: string, expected?: string | null): Promise<{ all: string | null; untouched: string } | null> {
     if ((await this.detectLayout()) !== "sharded") return null;
     const marker = await this.readGenerationMarker();
     const target = shardFileName(shardIndexOf(memoryId, SHARD_COUNT));
     let all = "";
     let untouched = "";
-    for (const name of await this.readShardNames()) {
-      const info = await lstat(path.join(this.shardDir, name), { bigint: true });
+    const names = await this.readShardNames();
+    if (expected !== undefined && names.includes(target) !== (expected !== null)) return null;
+    for (const name of names) {
+      const file = path.join(this.shardDir, name);
+      const info = await lstat(file, { bigint: true });
       if (!info.isFile()) throw new EmbeddingIndexStorageError(`not a regular embedding shard: ${name}`);
+      if (name === target && typeof expected === "string") {
+        if (info.size > resolveIndexHardReadCharLimit()) return null;
+        const actual = this.io ? await this.io.readUtf8(file) : await readFile(file, "utf8");
+        if (actual !== expected) return null;
+      }
       const stamp = `${name}:${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs};`;
       all += stamp;
       if (name !== target) untouched += stamp;
@@ -796,6 +804,7 @@ export class EmbeddingIndexFileStore {
     opts: {
       touchedIds?: readonly string[];
       memoryId?: string;
+      captureDirtyShard?: (body: string | null) => void;
       /** Reasserts mutation-lock ownership immediately before each destructive write (after serialization). */
       fence?: EmbeddingGenerationFence;
     } = {},
@@ -847,6 +856,7 @@ export class EmbeddingIndexFileStore {
           shardIndex,
           body: serializeEmbeddingShard(index, shardIndex, groups.get(shardIndex)!, limit),
         }));
+      if (targets.length === 1) opts.captureDirtyShard?.(payloads[0]?.body ?? null);
       // Serialization is done: reassert lock ownership immediately before
       // the destructive live-generation writes.
       await opts.fence?.();

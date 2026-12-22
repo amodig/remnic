@@ -226,6 +226,7 @@ test("a late local probe cannot discard a completed publication and force the ne
   const { readUtf8, writeUtf8 } = counting.io;
   counting.io.writeUtf8 = async (...args) => {
     counting.io.readUtf8 = async (file) => {
+      counting.io.readUtf8 = readUtf8;
       const raw = await readUtf8(file);
       reading.resolve();
       await published.promise;
@@ -244,7 +245,7 @@ test("a late local probe cannot discard a completed publication and force the ne
   Object.assign(counting.io, { readUtf8, writeUtf8 });
   const before = counting.reads();
   await fallback.removeFromIndex("mem-b");
-  assert.ok(counting.reads() - before <= 1, "only the persist-time header check may read a shard");
+  assert.ok(counting.reads() - before <= 2, "only the header and dirty shard may be read");
   assert.ok(!(await fallback.search(CHILD_TEXT, 20)).some(hit => hit.id === "mem-b"));
 });
 
@@ -278,6 +279,33 @@ test("a concurrent edit to an untouched shard cannot be certified by the writer"
   assert.match(hits.find(hit => hit.id === "mem-a-0")?.path ?? "", /edited-a-0\.md$/);
 });
 
+test("a later edit in the just-written shard cannot inherit the publication stamp", async (t) => {
+  const { counting, fallback } = await seededShards(t);
+  const { writeUtf8 } = counting.io;
+  counting.io.writeUtf8 = async (file, body, opts) => {
+    await writeUtf8(file, body, opts);
+    await writeFile(file, body.replace("facts/b.md", "facts/c.md"));
+  };
+  await fallback.indexFile("mem-b", CHILD_TEXT, "facts/b.md");
+  counting.io.writeUtf8 = writeUtf8;
+  await fallback.removeFromIndex("mem-a-0");
+  assert.equal((await fallback.search(CHILD_TEXT, 5))[0]?.path, "facts/c.md");
+});
+
+test("a failed cache check after publication does not report a committed write as failed", async (t) => {
+  const { counting, fallback } = await seededShards(t);
+  const { readUtf8, writeUtf8 } = counting.io;
+  counting.io.writeUtf8 = async (...args) => {
+    await writeUtf8(...args);
+    counting.io.readUtf8 = async () => { throw new Error("post-commit read failed"); };
+  };
+  await fallback.indexFile("mem-b", CHILD_TEXT, "facts/b.md");
+  Object.assign(counting.io, { readUtf8, writeUtf8 });
+  const before = counting.reads();
+  assert.equal((await fallback.search(CHILD_TEXT, 5))[0]?.id, "mem-b");
+  assert.ok(counting.reads() > before);
+});
+
 test("legacy writes read once and removal strictly follows the persisted provider", async (t) => {
   const memoryDir = await newMemoryDir();
   t.after(() => rm(memoryDir, { recursive: true, force: true }));
@@ -288,6 +316,9 @@ test("legacy writes read once and removal strictly follows the persisted provide
   const before = counting.reads();
   await fallback.indexFile("mem-b", CHILD_TEXT, "facts/b.md");
   assert.equal(counting.reads() - before, 1);
+  const cold = new EmbeddingFallback(parentConfig(memoryDir), counting.io);
+  await cold.indexFile("mem-b", CHILD_TEXT, "facts/b.md");
+  assert.equal(counting.reads() - before, 2, "a cold legacy mutation also reads once");
   const file = path.join(memoryDir, "state", "embeddings.json");
   const disk = JSON.parse(await readFile(file, "utf8"));
   disk.provider = "openai";

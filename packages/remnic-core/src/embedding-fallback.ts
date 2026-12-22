@@ -498,18 +498,17 @@ export class EmbeddingFallback {
 
     await this.enqueueIndexMutation(memoryId, async (untouched) => {
       try {
-        const existing = await this.readIndexIdentityFromDisk();
-        if (
-          existing &&
-          !sameIndexIdentity(existing, result.provider) &&
-          !canReplaceIndexIdentity(existing, result.provider)
-        ) {
+        const existing = await this.loadIndex(result.provider, "mutation");
+        const matches = sameIndexIdentity(existing, result.provider);
+        if (!matches && !canReplaceIndexIdentity(existing, result.provider)) {
           log.debug(
             `embedding fallback index update skipped: ${result.provider.type}/${result.provider.model} would replace existing ${existing.provider}/${existing.model} index`,
           );
           return;
         }
-        const index = await this.loadIndex(result.provider);
+        const index: EmbeddingIndexFile = matches ? existing : {
+          version: 1, provider: result.provider.type, model: result.provider.model, entries: {},
+        };
         const relPath = toMemoryRelativePath(this.config.memoryDir, filePath);
         const vector = checkedVector(result.vector, true);
         if (!vector) throw new EmbeddingIndexStorageError("Invalid embedding vector");
@@ -530,7 +529,7 @@ export class EmbeddingFallback {
     await this.enqueueIndexMutation(memoryId, async (untouched) => {
       try {
         // A provider change does not create a second authoritative generation.
-        const index = await this.loadIndex(provider, "remove");
+        const index = await this.loadIndex(provider, "mutation");
         if (!index.entries[memoryId]) return; // A no-op cannot clear a prior write failure.
         delete index.entries[memoryId];
         await this.saveIndex(index, memoryId, untouched);
@@ -559,8 +558,7 @@ export class EmbeddingFallback {
               if (recovered || !this.loadedFromDisk || !published || published !== before?.all) {
                 this.loaded = null;
                 this.loadedFromDisk = false;
-                // Legacy files still revalidate their cheap identity stamp before loading vectors.
-                if (recovered || before || published) this.identityProbe = null;
+                this.identityProbe = null;
               }
             } catch (err) {
               // Record the recovery failure durably BEFORE rejecting the
@@ -910,8 +908,8 @@ export class EmbeddingFallback {
     });
   }
 
-  private async loadIndex(provider: ProviderConfig, purpose: "match" | "remove" = "match"): Promise<EmbeddingIndexFile> {
-    if (this.loaded && (purpose === "remove" || sameIndexIdentity(this.loaded, provider))) {
+  private async loadIndex(provider: ProviderConfig, purpose: "match" | "mutation" = "match"): Promise<EmbeddingIndexFile> {
+    if (this.loaded && (purpose === "mutation" || sameIndexIdentity(this.loaded, provider))) {
       return this.loaded;
     }
 
@@ -949,7 +947,7 @@ export class EmbeddingFallback {
       // (gated by canReplaceIndexIdentity at the mutation sites).
     }
 
-    if (diskIdentity && (purpose === "remove" || sameIndexIdentity(diskIdentity, provider))) {
+    if (diskIdentity && (purpose === "mutation" || sameIndexIdentity(diskIdentity, provider))) {
       this.loaded = {
         version: 1,
         provider: diskIdentity.provider,
@@ -1001,11 +999,18 @@ export class EmbeddingFallback {
     this.loadedFromDisk = false;
     this.identityProbe = null;
     const fence = this.generationFence();
-    await this.store.persist(index, { memoryId, touchedIds: [memoryId], fence });
-    const stamp = await this.store.identityStamp();
-    const after = await this.store.shardMutationStamp(memoryId);
+    let expected: string | null | undefined;
+    await this.store.persist(index, {
+      memoryId, touchedIds: [memoryId], fence,
+      captureDirtyShard: body => { expected = body; },
+    });
+    // A racing deletion can invalidate the cache, not undo the committed write.
+    const snapshot = await Promise.all([
+      this.store.identityStamp(), this.store.shardMutationStamp(memoryId, expected),
+    ]).catch(() => null);
     await fence();
-    // Never certify another shard's new bytes against entries loaded before the write.
+    if (!snapshot) return;
+    const [stamp, after] = snapshot;
     if (untouched !== undefined && untouched !== after?.untouched) return;
     this.loaded = index;
     this.loadedFromDisk = true;
@@ -1015,7 +1020,7 @@ export class EmbeddingFallback {
     this.annIndexDimsByLoadedIndex.delete(index);
     this.identityProbe = {
       stamp,
-      publishedShards: after?.all,
+      publishedShards: expected === undefined ? null : after?.all,
       identity: { provider: index.provider, model: index.model },
     };
   }
