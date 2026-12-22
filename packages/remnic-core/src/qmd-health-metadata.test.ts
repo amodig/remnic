@@ -95,7 +95,7 @@ async function operationalClient(
     },
   });
   const binary = `fixture-qmd-health-${++fixtureId}`;
-  const session = retainSharedDaemonSessionForTest(binary, {}, undefined, "2.8.3");
+  const session = retainSharedDaemonSessionForTest(binary, { REMNIC_QMD_SKIP_QUESTION_ARCHIVES: "1" }, undefined, "2.8.3");
   Object.assign(session, { spawn: () => { spawnCalls++; return child; } });
   const client = new QmdClient(collection, 3, {
     qmdPath: binary, daemonUrl: "stdio://fixture", qmdSupportedVersion: "2.8.3",
@@ -381,7 +381,7 @@ test("snapshot publishability expires at its absolute monotonic deadline", { tim
 
 test("snapshot publishability ends on client release even while another owner keeps the process alive", { timeout: 2_000 }, async t => {
   const fixture = await operationalClient(t);
-  const otherOwner = retainSharedDaemonSessionForTest(fixture.binary, {}, undefined, "2.8.3");
+  const otherOwner = retainSharedDaemonSessionForTest(fixture.binary, { REMNIC_QMD_SKIP_QUESTION_ARCHIVES: "1" }, undefined, "2.8.3");
   t.after(() => releaseSharedDaemonSessionForTest(otherOwner));
   const health = await fixture.client.readOperationalHealth(memoryDir);
   assert.equal(health?.isCurrent?.(), true);

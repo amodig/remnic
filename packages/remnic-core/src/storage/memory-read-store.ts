@@ -401,7 +401,7 @@ export class MemoryReadStore {
     batchSize?: number;
     updatedAfter?: Date;
     abortSignal?: AbortSignal;
-  } = {}): Promise<{ memories: MemoryFile[]; filePaths: string[] }> {
+  } = {}): Promise<{ memories: MemoryFile[]; filePaths: string[]; truncated?: boolean }> {
     const readOptions: CorpusReadOptions = { abortSignal: options.abortSignal };
     const allPaths = await this.deps.collectActiveMemoryPaths(readOptions);
     const sortedPaths = orderWindowPaths(allPaths, this.deps.correctionsDir);
@@ -422,7 +422,7 @@ export class MemoryReadStore {
         maxMemories !== undefined
         && (memories.length >= maxMemories || (maxCandidatePaths !== undefined && selectedPaths.length >= maxCandidatePaths))
       ) {
-        return { memories, filePaths: selectedPaths };
+        return { memories, filePaths: selectedPaths, truncated: true };
       }
       const batchPaths = sortedPaths.slice(i, i + normalizedBatchSize);
       const candidateBatchPaths = updatedAfterMs === undefined
@@ -443,11 +443,9 @@ export class MemoryReadStore {
             readOptions,
           );
       selectedPaths.push(...parsedCandidatePaths);
-      for (const memory of batchMemories) {
-        memories.push(memory);
-        if (maxMemories !== undefined && memories.length >= maxMemories) {
-          return { memories, filePaths: selectedPaths };
-        }
+      for (const memory of batchMemories) memories.push(memory);
+      if (parsedCandidatePaths.length < candidateBatchPaths.length) {
+        return { memories, filePaths: selectedPaths, truncated: true };
       }
     }
 

@@ -1203,15 +1203,14 @@ export async function queryByTagsAsync(memoryDir: string, tags: string[]): Promi
   }
 }
 
-function queryByTagsFromIndex(index: TagIndex, tags: string[]): Set<string> {
+function queryByTagsFromIndex(index: TagIndex, tags: string[], groups?: Iterable<string>[]): Set<string> {
   const expandedTags = expandCanonicalTags(index, tags);
   const results = new Set<string>();
   for (const canonical of expandedTags) {
     const nodeOrPaths = index.tags[canonical];
     const paths = Array.isArray(nodeOrPaths) ? nodeOrPaths : (nodeOrPaths?.paths ?? []);
-    for (const pathValue of paths) {
-      results.add(pathValue);
-    }
+    if (paths.length) groups?.push(paths.values());
+    for (const pathValue of paths) results.add(pathValue);
   }
   return results;
 }
@@ -1236,7 +1235,9 @@ export function extractTagsFromPrompt(prompt: string): string[] {
 
 export async function resolvePromptTagPrefilterAsync(
   memoryDir: string,
-  prompt: string
+  prompt: string,
+  /** Optional per-tag postings from this same snapshot, only for inferred tags. */
+  inferredGroups?: Iterable<string>[],
 ): Promise<{
   matchedTags: string[];
   expandedTags: string[];
@@ -1271,21 +1272,11 @@ export async function resolvePromptTagPrefilterAsync(
         matched.add(canonical);
       }
     }
-    if (matched.size === 0) {
-      return {
-        matchedTags: [],
-        expandedTags: [],
-        paths: null,
-      };
-    }
-
-    const expandedTags = expandCanonicalTags(tagIndex, Array.from(matched));
-    const paths = queryByTagsFromIndex(tagIndex, expandedTags);
-    return {
-      matchedTags: Array.from(matched),
-      expandedTags,
-      paths,
-    };
+    const matchedTags = Array.from(matched);
+    if (!matchedTags.length) return { matchedTags, expandedTags: [], paths: null };
+    const expandedTags = expandCanonicalTags(tagIndex, matchedTags);
+    const paths = queryByTagsFromIndex(tagIndex, expandedTags, explicitTags.length ? undefined : inferredGroups);
+    return { matchedTags, expandedTags, paths };
   } catch {
     return { matchedTags: explicitTags, expandedTags: explicitTags, paths: null };
   }

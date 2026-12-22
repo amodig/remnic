@@ -22,7 +22,7 @@ QMD provides the highest quality retrieval through hybrid BM25 + vector + LLM re
 Install QMD. `qmd --version` must print `2.9.0`. Stock
 `npm install -g @tobilu/qmd@2.9.0` prints that and is not this tree's binary.
 The install is tag `v2.9.0` (`aa247d0ee2e5dc3b83e1270714c0f06ca94e2514`) plus the
-three patches in `docs/patches/`. Steps, the index backup, and rollback are in
+four patches in `docs/patches/`. Steps, the index backup, and rollback are in
 [QMD 2.9.0](qmd-2.9.0.md). Remnic still detects the installed version at
 runtime and omits flags an older binary does not have.
 
@@ -479,7 +479,10 @@ trigger. The QMD CLI does not support per-file embed targeting, so each flush
 runs `qmd embed -c <collection>`, which embeds all pending documents. Writes
 are debounced (30 s) and batched (max 50 paths per flush) so a burst of
 extractions produces one embed call, not one per file. The trigger is
-fire-and-forget: an embed failure logs a warning and never blocks the write.
+fire-and-forget: failures never block writes. Only one priority batch per
+namespace runs at a time. If an update times out, Remnic still embeds already
+indexed documents and retries the unconfirmed batch. Archived questions stay
+keyword-searchable but are not scheduled for embedding by patched QMD.
 This keeps new hot-collection memories vector-searchable within minutes
 instead of waiting for the next full `qmd embed`.
 

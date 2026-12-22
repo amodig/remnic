@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
+import { installPrioritizedEmbedding } from "./prioritized-embed.js";
 import { QmdClient, parseQmdStatusOutput, resolveQmdCapabilities } from "./qmd.js";
 import type { QmdSearchResult } from "./types.js";
 
@@ -479,6 +480,51 @@ test("QmdClient.embedFiles() runs update then embed", async () => {
   assert.equal(allCalls.length, 2);
   assert.deepEqual(allCalls[0], ["update", "-c", "test-col"]);
   assert.deepEqual(allCalls[1], ["embed", "-c", "test-col"]);
+});
+
+test("priority embedding drains indexed work only after a real update timeout and keeps the write pending", async () => {
+  const client = new QmdClient("memory", 5, { embedTimeoutMs: 900_000 });
+  const calls: [string[], number][] = [];
+  let failure: Error = Object.assign(new Error("deadline"), { timedOut: true });
+  Object.assign(client, { runQmdCommand: async (args: string[], ms: number) => {
+    calls.push([args, ms]);
+    if (args[0] === "update") throw failure;
+  } });
+  assert.equal(await client.embedFiles(["new.md"]), false);
+  assert.deepEqual(calls, [[["update", "-c", "memory"], 300_000], [["embed", "-c", "memory"], 900_000]]);
+  for (failure of [new Error("timed out"), Object.assign(new Error("shutdown"), { name: "AbortError", timedOut: true })]) {
+    calls.length = 0;
+    assert.equal(await client.embedFiles(["new.md"]), false);
+    assert.equal(calls.length, 1);
+  }
+});
+
+test("priority writes during a long update wait for its embed and retry only their own namespace", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const calls: string[][] = [];
+  const first = Promise.withResolvers<boolean>();
+  const handle = installPrioritizedEmbedding(ns => ({
+    async embedFiles(paths: string[]) {
+      calls.push([ns, ...paths]);
+      return calls.length === 1 ? first.promise : true;
+    },
+  }), () => {});
+  t.after(() => handle.dispose());
+  const flush = async () => {
+    t.mock.timers.tick(30_000);
+    await new Promise<void>(resolve => setImmediate(resolve));
+  };
+  handle.enqueue("a", "one");
+  await flush();
+  handle.enqueue("b", "one");
+  handle.enqueue("c", "two");
+  await flush();
+  assert.deepEqual(calls, [["one", "a"], ["two", "c"]]);
+  first.resolve(false);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  await flush();
+  await flush();
+  assert.deepEqual(calls.slice(2), [["one", "a", "b"]]);
 });
 
 test("QmdClient.embedFiles() returns false for empty paths", async () => {

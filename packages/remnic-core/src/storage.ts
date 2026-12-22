@@ -255,7 +255,7 @@ export {
 import {
   type ProjectedMemoryBrowseOptions,
   type ProjectedMemoryBrowsePage,
-  markProjectedMemoryPathInvalid,
+  getMemoryProjectionPath, markProjectedMemoryPathInvalid,
   readProjectedMemoryState,
   readProjectedMemoryBrowse,
   readProjectedGovernanceRecord,
@@ -263,6 +263,7 @@ import {
   updateProjectedMemoryPath,
 } from "./memory-projection-store.js";
 import { inferMemoryStatus, isArchivedMemoryPath, toMemoryPathRel } from "./memory-lifecycle-ledger-utils.js";
+import { patchRecallFts } from "./recall-fts-projection.js";
 import { normalizeProjectionPreview, normalizeProjectionTags } from "./memory-projection-format.js";
 import { isSupportPassportPrivateMemory } from "./support-passport/card-projection.js";
 import { parseFlexibleIsoTimestamp } from "./utils/iso-timestamp.js";
@@ -2398,12 +2399,13 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     }
   }
 
-  protected bumpMemoryStatusVersion(): void {
+  protected bumpMemoryStatusVersion(ftsUnchanged = false): void {
     this.bumpSharedVersion("memory-status", StorageManager.memoryStatusVersionByDir);
     // Corpus sentinel too: peer processes rescan the hot-memories cache
     // after status/lifecycle/bulk mutations (#1902); invalidateAllForDir
     // below drops the hot layer locally.
-    this.bumpSharedVersion("memory-corpus", StorageManager.memoryCorpusVersionByDir);
+    const version = this.bumpSharedVersion("memory-corpus", StorageManager.memoryCorpusVersionByDir);
+    if (ftsUnchanged) void patchRecallFts(this.baseDir, version);
     // Invalidation chokepoint (#1535): several status/entity mutations
     // (supersede, archiveMemories, writeEntity, commitment cleanup) never
     // call invalidateAllMemoriesCache; the TTL-based QMD caches need this
@@ -4588,19 +4590,20 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     let patchedOk = warm;
     let parsedWrite: MemoryFile | undefined;
     // Also re-parse when only the derived rule view is warm: it is patched in place below (#15477).
-    if ((warm || ruleCacheEntryWarm(this.baseDir, prevVersion, keyId, this.hotCacheTtlMs())) && opts.addedPath !== undefined && !this.isColdOrArchiveTierPath(opts.addedPath)) {
+    const project = exclusive && produced === prevVersion + 1 && !keyId && existsSync(getMemoryProjectionPath(this.baseDir));
+    if ((project || warm || ruleCacheEntryWarm(this.baseDir, prevVersion, keyId, this.hotCacheTtlMs())) && opts.addedPath !== undefined && !this.isColdOrArchiveTierPath(opts.addedPath)) {
       // Re-read + parse the ONE just-written file so the cached object is exactly
       // what a fresh disk scan would yield (serialize→parse normalizes fields);
       // one page-cache-hot read, NOT the O(corpus) scan the cache exists to avoid.
       // Best-effort: this runs AFTER the write + bump persisted, so a throw (e.g.
       // a locked secure store) leaves the entry version-invalidated for the next
       // read to rescan rather than rejecting an already-durable write (#1902).
-      let parsed: MemoryFile | undefined;
-      try {
-        [parsed] = await this.readParsedMemoriesFromPaths([opts.addedPath], 1);
-      } catch {
-        parsed = undefined;
-      }
+      const reading = this.readParsedMemoriesFromPaths([opts.addedPath], 1).catch(() => []);
+      if (project) await patchRecallFts(this.baseDir, produced, async () => {
+        const [memory] = await reading;
+        return memory && !this.hotCacheKeyId() ? this.toProjectedCurrentState(memory, "active") : undefined;
+      });
+      const [parsed] = await reading;
       if (parsed) {
         parsedWrite = parsed;
         if (warm) updateCacheOnWrite(this.baseDir, parsed, keyId);
@@ -5421,7 +5424,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     );
     if (beforeStatus !== afterStatus) {
       // Status change bumps memory-status; a corpus bump does not cover it (#1902).
-      this.bumpMemoryStatusVersion();
+      this.bumpMemoryStatusVersion(true);
     }
     return true;
   }
@@ -6627,6 +6630,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
       // prevVersion and the QMD recall bundle keeps pre-flush accessCount-based
       // boost ordering until an unrelated mutation invalidates them.
       invalidateDerivedAndGlobalForDir(this.baseDir);
+      if (exclusive && !entityRefMoved) await patchRecallFts(this.baseDir, produced);
       log.debug(`flushed access tracking for ${updated} memories`);
     }
     return updated;

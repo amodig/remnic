@@ -116,6 +116,33 @@ export async function fetchActiveArtifactsForNamespace(
   return bestFiltered;
 }
 
+function selectiveTagSeeds(groups: Iterable<string>[], eligible: Set<string>, cap: number): Set<string> | undefined {
+  // Count only authorized candidates after temporal combination. Never split
+  // equally selective tags by prompt or index order to fill the remaining slots.
+  const tiers = new Map<number, Set<string>>();
+  for (const group of groups) {
+    const scoped = new Set<string>();
+    for (const file of group) {
+      if (eligible.has(file)) scoped.add(file);
+      if (scoped.size > cap) break;
+    }
+    if (!scoped.size || scoped.size > cap) continue;
+    const tier = tiers.get(scoped.size) ?? new Set<string>();
+    for (const file of scoped) {
+      if (tier.size > cap) break;
+      tier.add(file);
+    }
+    tiers.set(scoped.size, tier);
+  }
+  let seeds = new Set<string>();
+  for (const [, paths] of [...tiers].sort(([a], [b]) => a - b)) {
+    const next = new Set([...seeds, ...paths]);
+    if (next.size > cap) break;
+    seeds = next;
+  }
+  return seeds.size ? seeds : undefined;
+}
+
 export async function buildQueryAwarePrefilter(
   deps: Pick<PrefilterAndArtifactDeps, "config" | "scopeQueryAwarePaths">,
   prompt: string,
@@ -139,6 +166,7 @@ export async function buildQueryAwarePrefilter(
   // (issue #1911, Codex Medium) so a concurrent async index mutation can't be
   // observed half-applied (new temporal row, tag membership not yet written),
   // which would drop the current memory from the tag prefilter.
+  const inferredGroups: Iterable<string>[] = [];
   const [rawTemporal, tagSignals] = await readIndexSnapshotAsync(
     deps.config.memoryDir,
     () =>
@@ -146,7 +174,7 @@ export async function buildQueryAwarePrefilter(
         temporalFromDate
           ? queryByDateRangeAsync(deps.config.memoryDir, temporalFromDate)
           : Promise.resolve<Set<string> | null>(null),
-        resolvePromptTagPrefilterAsync(deps.config.memoryDir, prompt).catch(
+        resolvePromptTagPrefilterAsync(deps.config.memoryDir, prompt, inferredGroups).catch(
           () => ({
             matchedTags: extractTagsFromPrompt(prompt),
             expandedTags: extractTagsFromPrompt(prompt),
@@ -178,6 +206,7 @@ export async function buildQueryAwarePrefilter(
   const maxCandidates = deps.config.queryAwareIndexingMaxCandidates;
 
   let candidatePaths: Set<string> | null = null;
+  let seedPaths: Set<string> | undefined;
   let combination: QueryAwarePrefilter["combination"] = "none";
   let filteredToFullSearch = ignoredInferredTagMiss && temporalCandidates === null;
 
@@ -214,11 +243,14 @@ export async function buildQueryAwarePrefilter(
     maxCandidates > 0 &&
     candidatePaths.size > maxCandidates
   ) {
+    if (tagCandidates && tagCandidates.size > maxCandidates && inferredGroups.length > 1) {
+      seedPaths = selectiveTagSeeds(inferredGroups, candidatePaths, maxCandidates);
+    }
     filteredToFullSearch = true;
     candidatePaths = null;
   }
 
-  return {
+  const prefilter: QueryAwarePrefilter = {
     candidatePaths,
     temporalFromDate,
     matchedTags: tagSignals.matchedTags,
@@ -226,6 +258,8 @@ export async function buildQueryAwarePrefilter(
     combination,
     filteredToFullSearch,
   };
+  if (seedPaths) prefilter.seedPaths = seedPaths;
+  return prefilter;
 }
 
 export async function searchEmbeddingFallback(
@@ -267,7 +301,7 @@ export async function searchQueryAwareFallback(
   const cappedLimit = Math.max(0, limit);
   if (cappedLimit === 0 || queryAwarePrefilter?.candidatePaths?.size === 0) return [];
 
-  const candidatePaths = queryAwarePrefilter?.candidatePaths;
+  const candidatePaths = queryAwarePrefilter?.candidatePaths ?? queryAwarePrefilter?.seedPaths;
   const scopedSeedResults = (
     candidatePaths?.size
       ? await deps.searchScopedMemoryCandidates(

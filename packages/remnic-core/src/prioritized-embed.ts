@@ -11,6 +11,8 @@
  * Extracted from orchestrator.ts to keep that file under the structural ratchet.
  */
 
+import type { SearchBackend } from "./search/port.js";
+
 const EMBED_FLUSH_MS = 30_000;
 const EMBED_BATCH_MAX = 50;
 
@@ -19,12 +21,10 @@ export interface PrioritizedEmbeddingHandle {
   dispose: () => void;
 }
 
-interface EmbedBackend {
-  embedFiles?: (paths: string[]) => Promise<unknown>;
-}
+type EmbedBackend = Pick<SearchBackend, "embedFiles"> | null;
 
 export function installPrioritizedEmbedding(
-  getBackendForNamespace: (namespace: string) => unknown | Promise<unknown>,
+  getBackendForNamespace: (namespace: string) => EmbedBackend | Promise<EmbedBackend>,
   logDebug: (msg: string) => void,
 ): PrioritizedEmbeddingHandle {
   const pendingByNamespace = new Map<string, string[]>();
@@ -39,55 +39,24 @@ export function installPrioritizedEmbedding(
     embedFlushTimer.unref?.();
   };
 
+  // One update + embed per namespace. A second flush queued behind a slow
+  // update would otherwise run another update before the first embed.
+  const inFlight = new Set<string>();
   const flushNamespace = async (namespace: string, paths: string[]): Promise<void> => {
-    let backend: EmbedBackend | null | undefined;
+    if (inFlight.has(namespace)) return;
+    inFlight.add(namespace);
     try {
-      backend = (await Promise.resolve(getBackendForNamespace(namespace))) as
-        | EmbedBackend
-        | null
-        | undefined;
+      const backend = await getBackendForNamespace(namespace);
+      if (disposed || !backend?.embedFiles) return;
+      const batch = paths.slice(0, EMBED_BATCH_MAX);
+      if (await backend.embedFiles(batch)) paths.splice(0, batch.length);
     } catch {
-      if (paths.length > 0) scheduleFlush();
-      return;
+      // Failed lookup or command: leave this batch ahead of newer writes.
+    } finally {
+      inFlight.delete(namespace);
+      if (!paths.length) pendingByNamespace.delete(namespace);
+      else scheduleFlush();
     }
-    if (!backend || typeof backend.embedFiles !== "function") {
-      if (paths.length > 0) scheduleFlush();
-      return;
-    }
-    const batch = paths.splice(0, EMBED_BATCH_MAX);
-    if (paths.length === 0 && pendingByNamespace.get(namespace) === paths) {
-      pendingByNamespace.delete(namespace);
-    }
-    if (batch.length === 0) return;
-    backend.embedFiles(batch).then((ok) => {
-      if (ok === false) {
-        requeue(namespace, paths, batch);
-        return;
-      }
-      // Collection-level embed drains the entire backlog. If new writes
-      // were appended to the tail while the embed was in flight, reschedule
-      // so they get picked up; otherwise clear the queue.
-      if (pendingByNamespace.get(namespace) === paths) {
-        if (paths.length > 0) {
-          scheduleFlush();
-        } else {
-          pendingByNamespace.delete(namespace);
-        }
-      }
-    }).catch(() => {
-      requeue(namespace, paths, batch);
-    });
-  };
-
-  const requeue = (namespace: string, paths: string[], batch: string[]): void => {
-    const live = pendingByNamespace.get(namespace);
-    if (live && live !== paths) {
-      live.unshift(...batch);
-    } else {
-      paths.unshift(...batch);
-      if (!disposed) pendingByNamespace.set(namespace, paths);
-    }
-    scheduleFlush();
   };
 
   const flushEmbedBatch = (): void => {

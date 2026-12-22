@@ -58,6 +58,7 @@ import {
   terminateScheduledProjectionRebuilds,
 } from "./projection-rebuild-schedule.js";
 import { drainPendingLifecycleAppendsForPath } from "./lifecycle-pending-fallback-drain.js";
+import { isQmdCommandTimeout } from "../qmd-status.js";
 import { QmdMaintenanceCompletion } from "./qmd-maintenance-completion.js";
 import { STATE_FILE_MAX_DECRYPT_BYTES } from "../storage/secure-line-reader.js";
 import { createCompoundingWeeklyCron, type CompoundingWeeklySchedulerHandle } from "../compounding/weekly-scheduler.js";
@@ -593,7 +594,8 @@ export class MaintenanceScheduler {
             } catch (error) {
               if (
                 embedNamespaces.length > 0 &&
-                qmdMaintenanceSkipReasonForError(error) === "throttled"
+                (qmdMaintenanceSkipReasonForError(error) === "throttled" ||
+                  (this.deps.config.searchBackend === "qmd" && error instanceof Error && isQmdCommandTimeout(error)))
               ) {
                 await this.deps.namespaceSearchRouter.embedNamespaces(embedNamespaces, {
                   strict: true,

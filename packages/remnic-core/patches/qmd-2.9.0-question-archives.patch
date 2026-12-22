@@ -1,0 +1,53 @@
+diff --git a/src/store.ts b/src/store.ts
+index 8d20307..8c1012b 100644
+--- a/src/store.ts
++++ b/src/store.ts
+@@ -2617,2 +2617,9 @@ function withLazyContentVectorMigration<T>(db: Database, operation: () => T): T
+
++// Filter paths before grouping hashes: an active copy still needs a vector.
++function questionArchiveFilter(): string {
++  return process.env.REMNIC_QMD_SKIP_QUESTION_ARCHIVES === "1"
++    ? `AND d.path NOT GLOB 'questions/archive/*' AND d.path NOT GLOB 'namespaces/*/questions/archive/*'`
++    : ``;
++}
++
+ function getPendingEmbeddingDocs(db: Database, collection?: string, model: string = DEFAULT_EMBED_MODEL): PendingEmbeddingDoc[] {
+@@ -2632,2 +2639,3 @@ function getPendingEmbeddingDocs(db: Database, collection?: string, model: strin
+       WHERE d.active = 1
++        ${questionArchiveFilter()}
+         AND (v.hash IS NULL OR v.chunk_count < v.expected_chunks)
+@@ -3437,2 +3445,3 @@ export function getHashesNeedingEmbedding(db: Database, collection?: string, mod
+       WHERE d.active = 1
++        ${questionArchiveFilter()}
+         AND (v.hash IS NULL OR v.chunk_count < v.expected_chunks)
+diff --git a/test/store.test.ts b/test/store.test.ts
+index 6f9f27e..89b759b 100644
+--- a/test/store.test.ts
++++ b/test/store.test.ts
+@@ -5602,2 +5602,26 @@ describe("Embedding batching", () => {
+
++  test("Remnic skips only archived questions in both embedding work and status", async () => {
++    const store = await createTestStore();
++    const { db } = store;
++    store.llm = createFakeEmbedLlm() as any;
++    setDefaultLlamaCpp(createFakeTokenizer() as any);
++    try {
++      await insertTestDocument(db, "docs", { displayPath: "questions/archive/old.md", body: "Retired" });
++      await insertTestDocument(db, "docs", { displayPath: "namespaces/team/questions/archive/a.md", body: "Expired" });
++      await insertTestDocument(db, "docs", { displayPath: "questions/archive/b.md", body: "Shared" });
++      await insertTestDocument(db, "docs", { displayPath: "facts/b.md", body: "Shared" });
++      await insertTestDocument(db, "docs", { displayPath: "questions/open.md", body: "Open" });
++      vi.stubEnv("REMNIC_QMD_SKIP_QUESTION_ARCHIVES", "1");
++      expect(store.getHashesNeedingEmbedding()).toBe(2);
++      expect((await generateEmbeddings(store, { collection: "docs" })).docsProcessed).toBe(2);
++      expect(store.getHashesNeedingEmbedding()).toBe(0);
++      vi.stubEnv("REMNIC_QMD_SKIP_QUESTION_ARCHIVES", undefined);
++      expect(store.getHashesNeedingEmbedding()).toBe(2);
++    } finally {
++      vi.unstubAllEnvs();
++      setDefaultLlamaCpp(null);
++      await cleanupTestDb(store);
++    }
++  });
++
+   test("generateEmbeddings tokenizes with the store-local LLM", async () => {

@@ -954,6 +954,7 @@ export class QmdClient
 
   private buildRuntimeEnv(opts?: QmdClientOptions): QmdRuntimeEnv {
     const env: QmdRuntimeEnv = {};
+    env.REMNIC_QMD_SKIP_QUESTION_ARCHIVES = "1";
     if (opts?.qmdForceCpu === true) {
       env.QMD_FORCE_CPU = "1";
     }
@@ -2713,7 +2714,7 @@ export class QmdClient
       this.embedTimeoutMs,
       this.buildEmbedArgs(this.collection)
     );
-    if (result.ok) clearQmdResultCaches();
+    if (result.embedded) clearQmdResultCaches();
     return result.ok;
   }
 

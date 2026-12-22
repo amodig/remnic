@@ -881,3 +881,43 @@ test("recent-scan fallback preserves artifact isolation when query-aware indexin
   assert.match(context, /Persistent memory about the infra outage/i);
   assert.doesNotMatch(context, /Quoted artifact about the infra outage/i);
 });
+
+test("oversized inferred tags retain selective scoped seeds without narrowing full search", async t => {
+  const orchestrator = await makeOrchestrator("engram-query-aware-overflow-", {
+    queryAwareIndexingMaxCandidates: 1, namespacesEnabled: true,
+  });
+  const { storage, config } = orchestrator;
+  t.after(async () => {
+    await orchestrator.destroy();
+    await fs.promises.rm(config.memoryDir, { recursive: true, force: true, maxRetries: 3 });
+  });
+  const { id } = await storage.writeMemory("fact", "Moonatlas EAN 0000000000017", { tags: ["ean"] });
+  const { id: other } = await storage.writeMemory("fact", "Another relevant release");
+  const target = await storage.getMemoryById(id);
+  const backend = await storage.getMemoryById(other);
+  assert.ok(target && backend);
+  const entries = [
+    { path: target.path, tags: ["ean", "books/moonatlas"] },
+    { path: path.join(config.memoryDir, "namespaces", "other", "facts", "outside.md"), tags: ["ean"] },
+    { path: path.join(config.memoryDir, "archive", "hidden.md"), tags: ["ean"] },
+    { path: path.join(config.memoryDir, "facts", "a.md"), tags: ["barcode", "common"] },
+    { path: path.join(config.memoryDir, "facts", "b.md"), tags: ["barcode"] },
+  ];
+  await indexMemoriesBatch(config.memoryDir, entries.map(row => ({ ...row, createdAt: target.frontmatter.created })));
+  const namespaces = [config.defaultNamespace];
+  const prefilter = (prompt: string) => orchestrator["buildQueryAwarePrefilter"](prompt, namespaces);
+  const selection = await prefilter("What barcode and EAN?");
+  assert.equal(selection.candidatePaths, null);
+  assert.equal(selection.filteredToFullSearch, true);
+  assert.deepEqual(selection.seedPaths, new Set([target.path]));
+  assert.equal((await prefilter("#barcode and #ean")).seedPaths, undefined);
+  assert.equal((await prefilter("barcode")).seedPaths, undefined);
+  assert.equal((await prefilter("common barcode ean")).seedPaths, undefined);
+  assert.deepEqual((await prefilter("moonatlas barcode")).seedPaths, new Set([target.path]));
+  orchestrator.qmd.search = async () => [{ path: backend.path, docid: other, score: 1, snippet: backend.content }];
+  const hits = await orchestrator["fetchQmdMemoryResultsWithArtifactTopUp"]("What barcode and EAN?", 4, 4, {
+    namespacesEnabled: true, recallNamespaces: namespaces, resolveNamespace: () => config.defaultNamespace,
+    queryAwarePrefilter: selection, collection: "test",
+  });
+  assert.deepEqual(new Set(hits.map(hit => hit.path)), new Set([target.path, backend.path]));
+});
