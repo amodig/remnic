@@ -1,5 +1,6 @@
 import type { RecallPlanMode } from "./types.js";
 import type { SearchQueryOptions } from "./search/port.js";
+import type { TemporalRecallPins } from "./temporal-validity.js";
 
 type QmdRecallCacheEntry = {
   value: unknown;
@@ -14,7 +15,7 @@ export interface QmdRecallCacheHit<T> {
   ageMs: number;
 }
 
-export interface QmdRecallCacheKeyOptions {
+export interface QmdRecallCacheKeyOptions extends TemporalRecallPins {
   query: string;
   namespaces: string[];
   recallMode: RecallPlanMode;
@@ -27,6 +28,10 @@ export interface QmdRecallCacheKeyOptions {
   // phase is served within the TTL (gotcha #37). Issue #1335 (codex review #1422).
   searchStrategy?: string;
   subprocessStrategy?: string;
+  // Admission context — a cache that stores POST-admission rows must key on
+  // the inputs that decided admission; re-admission on a hit only drops rows.
+  stateViewActive?: boolean;
+  requestingConnector?: string;
 }
 
 const qmdRecallCache = new Map<string, QmdRecallCacheEntry>();
@@ -68,6 +73,10 @@ export function buildQmdRecallCacheKey(
     searchOptions: normalizeSearchOptions(options.searchOptions),
     searchStrategy: options.searchStrategy ?? "",
     subprocessStrategy: options.subprocessStrategy ?? "",
+    asOfMs: options.asOfMs ?? 0,
+    asOfTsMs: options.asOfTsMs,
+    stateViewActive: options.stateViewActive ?? false,
+    requestingConnector: options.requestingConnector ?? "",
   });
 }
 

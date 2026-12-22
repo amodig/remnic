@@ -40,6 +40,7 @@ import {
   readProjectedNativeKnowledgeChunks,
   parseTimelineRows,
 } from "../memory-projection-store.js";
+import { ensureRecallFtsProjection, readRecallFtsProjectionMeta } from "../recall-fts-projection.js";
 import {
   normalizeProjectionPreview,
   normalizeProjectionTags,
@@ -487,6 +488,7 @@ async function loadAuthoritativeProjectionSnapshot(options: {
   signal?: AbortSignal;
 }): Promise<{
   allMemories: MemoryFile[];
+  corpusVersion: number;
   currentRows: MemoryProjectionCurrentState[];
   timelineRows: MemoryLifecycleEvent[];
   scopedCurrentRows: MemoryProjectionCurrentState[];
@@ -516,13 +518,10 @@ async function loadAuthoritativeProjectionSnapshot(options: {
   skippedBlankIdTimelineEvents: SkippedBlankIdTimelineEvent[];
 }> {
   const storage = assertInjectedStorageRooted("rebuildMemoryProjection", options.memoryDir, options.storage) ?? new StorageManager(options.memoryDir);
-  // Force a fresh disk read — projection verify/rebuild must see the true
-  // on-disk state, not a potentially stale in-process cache.
+  // Read from disk and pin the version before scanning so concurrent writes invalidate FTS.
   storage.invalidateAllMemoriesCacheForDir({ indexedText: false });
-  const corpusRead = {
-    retainRaw: options.retainRaw === true,
-    abortSignal: options.signal,
-  };
+  const corpusVersion = storage.getMemoryCorpusVersion();
+  const corpusRead = { retainRaw: options.retainRaw === true, abortSignal: options.signal };
   const hot = await storage.readAllMemories(corpusRead);
   await throwIfProjectionRebuildAborted(options.signal);
   const cold = await storage.readAllColdMemories(corpusRead);
@@ -593,6 +592,7 @@ async function loadAuthoritativeProjectionSnapshot(options: {
 
   return {
     allMemories,
+    corpusVersion,
     currentRows,
     timelineRows: events,
     scopedCurrentRows: currentRows.filter((row) => scopedMemoryIds.has(row.memoryId)),
@@ -707,7 +707,7 @@ async function writeProjectionDb(
   governance: Awaited<ReturnType<typeof loadLatestGovernanceProjection>>,
   usedLifecycleLedger: boolean,
   sourceLifecycleLedgerEventCount: number,
-  complete: boolean,
+  completeCorpusVersion: number | null,
 ): Promise<void> {
   const db = openBetterSqlite3(dbPath);
   const memoryDir = path.dirname(path.dirname(dbPath));
@@ -718,10 +718,13 @@ async function writeProjectionDb(
     insertMeta.run("schemaVersion", String(MEMORY_PROJECTION_SCHEMA_VERSION));
     insertMeta.run("rebuiltAt", nowIso);
     insertMeta.run("usedLifecycleLedger", usedLifecycleLedger ? "true" : "false");
-    insertMeta.run("complete", complete ? "true" : "false");
+    insertMeta.run("complete", completeCorpusVersion !== null ? "true" : "false");
+    if (completeCorpusVersion !== null) insertMeta.run("recallCorpusVersion", String(completeCorpusVersion));
     writeProjectionMetaHighWater(insertMeta, sourceLifecycleLedgerEventCount, timelineRows);
     insertMeta.run("latestGovernanceRunId", governance?.runId ?? "");
 
+    ensureRecallFtsProjection(db);
+    const indexRecall = db.prepare("INSERT INTO recall_fts(rowid, preview_text, tags_json) VALUES (?, ?, ?)");
     const insertCurrent = db.prepare(`
       INSERT INTO memory_current (
         memory_id,
@@ -850,7 +853,8 @@ async function writeProjectionDb(
     };
 
     await insertChunked(currentRows, (row) => {
-        insertCurrent.run(
+        const tags = JSON.stringify(row.tags ?? []);
+        const { lastInsertRowid } = insertCurrent.run(
           row.memoryId,
           row.category,
           row.status,
@@ -867,9 +871,10 @@ async function writeProjectionDb(
           row.confidenceTier,
           row.memoryKind ?? null,
           row.accessCount ?? null,
-          row.lastAccessed ?? null, JSON.stringify(row.tags ?? []), row.preview ?? "",
+          row.lastAccessed ?? null, tags, row.preview ?? "",
           row.privateRecord === true ? 1 : 0,
         );
+        if (!row.privateRecord) indexRecall.run(lastInsertRowid, row.preview ?? "", tags);
     });
 
     await insertChunked(timelineRows, (event) => {
@@ -1103,7 +1108,7 @@ export async function rebuildMemoryProjection(
         nextGovernance,
         snapshot.usedLifecycleLedger,
         snapshot.sourceLifecycleLedgerEventCount,
-        !hasScopedProjectionFilter(snapshot.scope),
+        hasScopedProjectionFilter(snapshot.scope) ? null : snapshot.corpusVersion,
       );
     } catch (err) {
       // A mid-write failure must not leave the staging db + SQLite sidecars.
@@ -1271,6 +1276,7 @@ export async function verifyMemoryProjection(
     projectionExists,
     ok:
       projectionExists &&
+      (!projectionExists || readRecallFtsProjectionMeta(options.memoryDir)) &&
       missingCurrentMemoryIds.length === 0 &&
       extraCurrentMemoryIds.length === 0 &&
       mismatchedCurrentMemoryIds.length === 0 &&
