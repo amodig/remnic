@@ -62,8 +62,9 @@ function seedQmdIndex(
     const insertContent = db.prepare("INSERT INTO content (hash, doc) VALUES (?, ?)");
     for (let i = 0; i < documents; i += 1) {
       const hash = `hash${i}`;
-      insertDoc.run("notes", `notes/doc${i}.md`, hash, `document ${i} title`, i < inactive ? 0 : 1);
-      insertFts.run(i + 1, `notes/doc${i}.md`, `document ${i} title`, `body of document ${i}`);
+      const title = i === inactive ? "NOT supported" : `document ${i} title`;
+      insertDoc.run("notes", `notes/doc${i}.md`, hash, title, i < inactive ? 0 : 1);
+      insertFts.run(i + 1, `notes/doc${i}.md`, title, `body of document ${i}`);
       insertVec.run(hash, 0, Buffer.alloc(16, i));
       insertContent.run(hash, `body of document ${i}`);
     }
@@ -172,7 +173,8 @@ test("readQmdIndexMetrics: reads a healthy qmd-shaped index read-only", async ()
     assert.equal(metrics.documentsInactive, 1);
     assert.equal(metrics.deadDocRatio, 0.2);
     assert.ok(metrics.probeMs !== null && metrics.probeMs >= 0);
-    assert.ok(Object.keys(metrics.probeLegs).length > 0);
+    assert.ok(metrics.probeLegs.fts_match >= 0, "FTS operators in titles must be literal terms");
+    assert.deepEqual(metrics.legsSkipped, []);
     assert.ok((metrics.pageCount ?? 0) > 0);
     assert.equal(metrics.freelistRatio, 0);
   } finally {

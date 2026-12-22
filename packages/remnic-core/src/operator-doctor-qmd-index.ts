@@ -186,7 +186,7 @@ export async function readQmdIndexMetrics(
             .get() as { title?: string } | undefined;
           const token = tokenRow?.title?.match(/[A-Za-z0-9_]{3,}/)?.[0];
           if (token) {
-            legs.push(["fts_match", "SELECT rowid FROM documents_fts WHERE documents_fts MATCH ? LIMIT ?", [token, QMD_INDEX_PROBE_ROW_LIMIT]]);
+            legs.push(["fts_match", "SELECT rowid FROM documents_fts WHERE documents_fts MATCH ? LIMIT ?", [`"${token}"`, QMD_INDEX_PROBE_ROW_LIMIT]]);
           }
         } catch {
           metrics.legsSkipped.push("fts_match");
