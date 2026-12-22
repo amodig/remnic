@@ -10,9 +10,10 @@ accept `--dry-run`, which probes the install and prints the full plan —
 pinned commit, patch set, `npm pack`, `npm install -g`, marker
 verification — without mutating anything. A failed patch application
 reverts the already-applied patches in the scratch checkout (`git apply
--R`), and a failed post-install marker verification rolls the install
-back to the previous release (`npm install -g @tobilu/qmd@<version>`);
-the result carries a structured `rollback` receipt. Doctor's
+-R`). If post-install verification fails, rollback uses a snapshot of the
+previous patched package or the previous registry version for a stock
+install. The `rollback` receipt reports whether the prior version and patch
+markers were restored. Doctor's
 `qmd_patched_build` remediation points at the upgrade command.
 
 Stability: stable

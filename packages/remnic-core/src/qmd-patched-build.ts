@@ -1,7 +1,8 @@
-import { mkdir, mkdtemp, readFile, readdir, realpath, rm, stat } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, stat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { isDeepStrictEqual } from "node:util";
 import { log } from "./logger.js";
 import { launchProcess } from "./runtime/child-process.js";
 import type { QmdVersionTuple } from "./qmd.js";
@@ -244,6 +245,7 @@ export async function probeQmdInstall(options: {
 
   try {
     const result = await run(binary, ["--version"], { timeoutMs: 20_000, signal: options.signal });
+    if (result.code !== 0) return probe;
     const combined = `${result.stdout}\n${result.stderr}`;
     probe.version = parseQmdVersionOutput(result.stdout, result.stderr);
     probe.versionTuple = probe.version ? parseQmdVersion(probe.version) : null;
@@ -308,7 +310,7 @@ export function planQmdPatch(
       reason: `installed QMD ${qmdVersionToString(probe.versionTuple)} is newer than supported ${supportedVersion} and no patch set ships for it`,
     };
   }
-  if (probe.patched === null) {
+  if (probe.patched === null || !probe.markers || !probe.packageDir) {
     return {
       action: "needs-manual",
       reason: `cannot verify patch markers for ${probe.binaryPath ?? probe.qmdPath}; the package layout is unresolved — follow docs/qmd-2.9.0.md`,
@@ -379,43 +381,16 @@ class QmdPatchApplyError extends Error {
   }
 }
 
-/**
- * Restore the previous stock install after the patched build verifies badly:
- * `npm install -g @tobilu/qmd@<version>` puts the last known-good release
- * back. Best-effort — the returned receipt records what happened.
- */
-async function rollbackQmdInstall(
-  before: QmdInstallProbe,
-  run: QmdPatchRunner,
-  env: NodeJS.ProcessEnv,
-  say: (message: string) => void,
-  signal?: AbortSignal,
-): Promise<QmdPatchRollback> {
-  if (!before.versionTuple) {
-    return {
-      attempted: false,
-      ok: null,
-      detail: "no previous version recorded; nothing to roll back to",
-    };
+async function packedTarball(dir: string): Promise<string> {
+  if (!(await lstat(dir)).isDirectory()) throw new Error("unsafe tarball directory: " + dir);
+  const packs = (await readdir(dir)).filter((f) => f.endsWith(".tgz"));
+  if (packs.length !== 1) {
+    throw new Error(`expected exactly one tarball in ${dir}, found ${packs.length}`);
   }
-  const spec = `${QMD_NPM_PACKAGE}@${qmdVersionToString(before.versionTuple)}`;
-  say(`qmd-patch: rollback: npm install -g ${spec}`);
-  let result: Awaited<ReturnType<QmdPatchRunner>>;
-  try {
-    result = await run("npm", ["install", "-g", spec], {
-      env,
-      timeoutMs: STEP_TIMEOUT_MS,
-      signal,
-    });
-  } catch (error) {
-    result = { code: -1, stdout: "", stderr: error instanceof Error ? error.message : String(error) };
-  }
-  if (result.code !== 0) {
-    const tail = `${result.stdout}\n${result.stderr}`.trim().split("\n").slice(-6).join("\n");
-    return { attempted: true, ok: false, detail: `rollback to ${spec} failed:\n${tail}` };
-  }
-  const note = before.patched === true ? " (stock build — the previous patched markers are gone)" : "";
-  return { attempted: true, ok: true, detail: `restored ${spec}${note}` };
+  const archive = path.join(dir, packs[0]!);
+  const info = await lstat(archive);
+  if (!info.isFile() || !info.size) throw new Error("invalid QMD tarball: " + archive);
+  return archive;
 }
 
 async function defaultRunner(
@@ -493,7 +468,7 @@ async function runStep(
   command: string,
   args: string[],
   options: { cwd?: string; env?: NodeJS.ProcessEnv; timeoutMs: number; signal?: AbortSignal },
-): Promise<void> {
+): Promise<string> {
   if (options.signal?.aborted) throw new Error(`qmd patch ${label} aborted`);
   say(`qmd-patch: ${label}: ${command} ${args.join(" ")}`);
   const result = await run(command, args, options);
@@ -501,6 +476,7 @@ async function runStep(
     const tail = `${result.stdout}\n${result.stderr}`.trim().split("\n").slice(-12).join("\n");
     throw new Error(`${label} failed (exit ${result.code}):\n${tail}`);
   }
+  return result.stdout;
 }
 
 /**
@@ -555,6 +531,8 @@ export async function ensureQmdPatchedBuild(
     patchPaths.push(p);
   }
 
+  // Even a partially patched build cannot be recovered from the registry.
+  const snapshot = before.patched || Object.values(before.markers!).some(Boolean);
   if (options.dryRun === true) {
     const names = patchPaths.map((p) => path.basename(p)).join(", ");
     return {
@@ -564,14 +542,14 @@ export async function ensureQmdPatchedBuild(
       patched: before.patched,
       message:
         `dry-run: ${plan.reason}; would fetch ${plan.release.commit.slice(0, 8)}, ` +
-        `apply ${patchPaths.length} patch(es) (${names}), npm pack, npm install -g, ` +
+        `apply ${patchPaths.length} patch(es) (${names}), npm pack, ${snapshot ? "save the installed package, " : ""}npm install -g, ` +
         `then re-probe the patch markers to verify the install`,
     };
   }
 
   const cacheDir = options.cacheDir ?? path.join(os.homedir(), ".cache", "remnic", "qmd-patched");
   await mkdir(cacheDir, { recursive: true });
-  const workDir = await mkdtemp(path.join(cacheDir, `build-${plan.release.commit.slice(0, 8)}-`));
+  const workDir = await mkdtemp(path.resolve(cacheDir, `build-${plan.release.commit.slice(0, 8)}-`));
   const startedAt = Date.now();
   const step = (label: string, command: string, args: string[], stepOptions: { cwd?: string; timeoutMs?: number } = {}) =>
     runStep(run, say, label, command, args, {
@@ -581,6 +559,9 @@ export async function ensureQmdPatchedBuild(
       signal: options.signal,
     });
 
+  const previousVersion = qmdVersionToString(before.versionTuple!);
+  const previousSpec = `${QMD_NPM_PACKAGE}@${previousVersion}`;
+  let restoreFrom: string | undefined;
   try {
     const srcDir = path.join(workDir, "src");
     const packDir = path.join(workDir, "pack");
@@ -635,11 +616,39 @@ export async function ensureQmdPatchedBuild(
     await step("npm install", "npm", ["install"], { cwd: srcDir, timeoutMs });
     await step("npm build", "npm", ["run", "build"], { cwd: srcDir, timeoutMs: STEP_TIMEOUT_MS });
     await step("npm pack", "npm", ["pack", "--pack-destination", packDir], { cwd: srcDir, timeoutMs: STEP_TIMEOUT_MS });
-    const packs = (await readdir(packDir)).filter((f) => f.endsWith(".tgz"));
-    if (packs.length !== 1) {
-      throw new Error(`expected exactly one tarball in ${packDir}, found ${packs.length}`);
+    const candidate = await packedTarball(packDir);
+    let source = previousSpec;
+    if (snapshot) {
+      const pkg = before.packageDir!;
+      const root = (await step("npm global root", "npm", ["root", "-g"])).trim();
+      if (
+        !path.isAbsolute(root) || !path.isAbsolute(pkg) || !(await lstat(pkg)).isDirectory() ||
+        (await realpath(pkg)) !== path.join(await realpath(root), QMD_NPM_PACKAGE) ||
+        !(await lstat(path.join(pkg, "package.json"))).isFile()
+      ) {
+        throw new Error("cannot restore a patched QMD outside the npm global install; upgrade it manually");
+      }
+      if (!isDeepStrictEqual(await readMarkers(pkg), before.markers)) {
+        throw new Error("QMD patch markers changed during the build; refusing to replace the install");
+      }
+      const backup = path.join(workDir, "previous");
+      await mkdir(backup);
+      const packed: unknown = JSON.parse(await step("save previous QMD", "npm", [
+        "pack", "--ignore-scripts", "--json", "--pack-destination", backup, pkg,
+      ], { cwd: workDir }));
+      if (
+        !Array.isArray(packed) || packed.length !== 1 || packed[0]?.name !== QMD_NPM_PACKAGE ||
+        packed[0].version !== previousVersion || !Array.isArray(packed[0].files) ||
+        !packed[0].files.some((f: { path: string }) => f.path === MARKER_STRINGS.vramPadding.file) ||
+        !packed[0].files.some((f: { path: string }) => f.path === DOCTOR_MARKER.file)
+      ) {
+        throw new Error("rollback tarball does not contain the previous QMD build");
+      }
+      source = await packedTarball(backup);
     }
-    await step("npm install -g", "npm", ["install", "-g", path.join(packDir, packs[0]!)], { timeoutMs });
+    options.signal?.throwIfAborted();
+    restoreFrom = source;
+    await step("npm install -g", "npm", ["install", "-g", candidate], { timeoutMs });
 
     const installOk = (probe: QmdInstallProbe): boolean =>
       probe.patched === true &&
@@ -653,18 +662,7 @@ export async function ensureQmdPatchedBuild(
       if (installOk(pathProbe)) after = pathProbe;
     }
     if (!installOk(after)) {
-      const rollback = await rollbackQmdInstall(before, run, env, say, options.signal);
-      const observed = await probeFn({ qmdPath: options.qmdPath, env, run, signal: options.signal });
-      return {
-        ok: false,
-        action: "failed",
-        installedVersion: observed.version,
-        patched: observed.patched,
-        message:
-          `post-install probe failed: version=${after.version ?? "unknown"} patched=${after.patched}; ${rollback.detail}`,
-        rollback,
-        workDir,
-      };
+      throw new Error(`post-install probe failed: version=${after.version ?? "unknown"} patched=${after.patched}`);
     }
     say(
       `qmd-patch: installed patched QMD ${after.version} in ${((Date.now() - startedAt) / 1000).toFixed(1)}s`,
@@ -678,16 +676,40 @@ export async function ensureQmdPatchedBuild(
       workDir,
     };
   } catch (err) {
-    const rollback = err instanceof QmdPatchApplyError ? err.rollback : undefined;
+    let rollback = err instanceof QmdPatchApplyError ? err.rollback : undefined;
+    let observed: QmdInstallProbe | null = before;
+    if (restoreFrom) {
+      observed = null;
+      try {
+        if (snapshot && await packedTarball(path.dirname(restoreFrom)) !== restoreFrom) {
+          throw new Error("rollback tarball changed during install");
+        }
+        // A cancelled or timed-out install may already have replaced the package.
+        await runStep(run, say, "rollback", "npm", ["install", "-g", restoreFrom], { env, timeoutMs: STEP_TIMEOUT_MS });
+        observed = await probeFn({ qmdPath: options.qmdPath, env, run });
+        if (
+          compareQmdVersions(observed.versionTuple, before.versionTuple) !== 0 ||
+          observed.packageDir !== before.packageDir || observed.patched !== before.patched ||
+          !isDeepStrictEqual(observed.markers, before.markers)
+        ) {
+          throw new Error(`verification failed: version=${observed.version ?? "unknown"} patched=${observed.patched}`);
+        }
+        rollback = { attempted: true, ok: true, detail: `restored ${previousSpec}` };
+      } catch (failure) {
+        const detail = `rollback to ${previousSpec} failed: ${failure instanceof Error ? failure.message : String(failure)}`;
+        rollback = { attempted: true, ok: false, detail: snapshot ? `${detail}; rollback source: ${restoreFrom}` : detail };
+      }
+    }
     const message = err instanceof Error ? err.message : String(err);
     return {
       ok: false,
       action: "failed",
-      installedVersion: before.version,
-      patched: before.patched,
+      installedVersion: observed?.version ?? null,
+      patched: observed?.patched ?? null,
       message: rollback ? `${message}; ${rollback.detail}` : message,
       rollback,
-      workDir,
+      // Callers clean workDir unconditionally. Keep the only recovery copy on rollback failure.
+      workDir: snapshot && restoreFrom && !rollback?.ok ? undefined : workDir,
     };
   }
 }
