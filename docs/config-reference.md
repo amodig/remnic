@@ -439,7 +439,7 @@ QMD, hot facts, or default recall. See [External wiki search](external-wikis.md)
 | `recallDirectAnswerAmbiguityMargin` | `0.15` | If the second-best candidate scores within this ratio of the top, direct-answer defers to the hybrid tier. |
 | `recallDirectAnswerEligibleTaxonomyBuckets` | `["decisions","principles","conventions","runbooks","entities"]` | Taxonomy category IDs eligible for direct-answer routing. Set to `[]` to disable the gate without unsetting `enabled`. |
 | `recallStateViews` | `true` | State-aware recall views (issue #1952; enabled by default). On change-intent queries ("when did", "used to", "switched", "changed" and conjugations), recall admits a superseded memory when its successor is also in the candidate set, labels rows `current`/`historical`/`transition`, and renders historical rows with a `[superseded <date> by <id>]` prefix. A superseded row never renders without its successor. Set `false` to disable in OpenClaw config (the core parser also accepts `0` and `"false"`); non-change queries and the disabled flag keep output byte-identical. The MCP `recall` tool also accepts a per-call `stateView` boolean that ORs with this flag. #2859 pair semantics: pairs reconcile before the user cap/MMR (orphan removal never underfills; a predecessor admitted with its successor counts as ONE evidence packet toward the cap), reverse chains derive from the successor `supersedes` back-pointer, chain identities are namespace-qualified (identical ids across namespaces never cross-anchor), and asOf labels use the temporal validity boundary (`invalidAt`, `supersededAt` only as legacy fallback), not the write-time stamp. |
-| `recallStandingBlock` | `false` | Opt in to the prefix-cache-stable standing memory block (issue #2971/#3089): a byte-stable index over pinned/high-value memories injected before per-turn recall so the LLM prefix cache can stay warm. The builder refuses clock/date/counter content at build time. Exact `false`/`0`/`"false"` disable. Default false keeps recall output byte-identical. Namespaced, historical (`asOf`), and zero-budget recalls omit the block. |
+| `recallStandingBlock` | `false` | Opt in to the prefix-cache-stable standing memory block (issue #2971/#3089, Workbook #238): a byte-stable index over pinned/high-value memories injected before per-turn recall so the LLM prefix cache can stay warm. The builder refuses clock/date/counter content at build time. The rendered block freezes per session for at most 24h — dynamic per-turn recall appends strictly after it, so mid-session memory writes cannot invalidate the warm KV prefix; freshness still reaches the model through the volatile tail. A frozen hit also skips the per-turn corpus scan. Exact `false`/`0`/`"false"` disable. Default false keeps recall output byte-identical. Namespaced, historical (`asOf`), and zero-budget recalls omit the block. |
 | `standingBlockFreshDays` | `14` | Days a memory stays in the standing block's full-text fresh band (counted from its last content change) before it compresses to a short recognition hook. |
 | `standingBlockMaxChars` | `2048` | Hard character budget for the standing memory block. Pinned lines that cannot fit refuse the build rather than truncate. |
 | `directorySidecarsEnabled` | `false` | Opt in to per-directory `overview.md` sidecars on memory writes and neighborhood-abstract drill-down during recall (issue #3088). Exact `false`/`0`/`"false"` disable. Default false keeps write and recall output byte-identical. |
@@ -1711,7 +1711,7 @@ retain the guarantee.
 | Setting | Default | Description |
 |---------|---------|-------------|
 | `emitLegacyTools` | conditional (see below) | Advertise legacy `engram_*`/`engram.*` MCP tool aliases alongside canonical `remnic_*` names. On a fresh install the schema default is `false`, so only `remnic_*` is advertised; the value is sticky-`true` when legacy connector entries already exist on disk (so upgrades keep working). Set explicitly to override, or use `REMNIC_EMIT_LEGACY_TOOLS`. Tools stay callable under both names regardless. (issue #1427) |
-| `mcpToolProfile` | `"full"` | MCP `tools/list` surface profile (Workbook #204). `"full"` advertises every registered tool; `"core"` advertises only the core verbs (`recall`, `memory_store`, `memory_search`, `observe`, `entity_get`, `memory_timeline`, `memory_feedback`, `work_board`, `briefing`, `status`) plus `tools_discover`, which returns the hidden admin/rare tools with their input schemas for progressive discovery. Profile-hidden tools stay callable by name. Also settable via `--profile` on `engram access mcp-serve`. |
+| `mcpToolProfile` | `"core"` | MCP `tools/list` surface profile (Workbook #204 / #245). `"core"` advertises 17 high-frequency tools: `recall`, `memory_store`, `memory_search`, `memory_get`, `memory_expand`, `memory_find`, `memory_ls`, `observe`, `entity_get`, `memory_timeline`, `memory_feedback`, `work_board`, `work_project`, `work_task`, `briefing`, `status`, and `tools_discover`. The discovery tool returns hidden tools with their input schemas. Profile-hidden tools stay callable by name. Set `REMNIC_MCP_TOOL_PROFILE=full` (legacy fallback: `ENGRAM_MCP_TOOL_PROFILE=full`) or pass `--profile full` to `engram access mcp-serve` for every registered tool. Explicit config overrides the environment; the CLI flag overrides both. |
 | `citationsEnabled` | `false` | Emit oai-mem-citation blocks in recall responses |
 | `citationsAutoDetect` | `true` | Auto-detect Codex citation context |
 
@@ -2269,6 +2269,10 @@ value matches the shipped default.
 | `contradictionLocalization.searchCandidates` | `5` | Maximum QMD search candidates. `0` disables text search |
 | `contradictionLocalization.maxCandidates` | `8` | Maximum merged candidates sent to the verifier |
 | `contradictionAutoResolve` | `true` | `true` |
+| `contradictionCusum.enabled` | `true` | Enable the per-entity supersede CUSUM gate; `false` restores immediate auto-resolve |
+| `contradictionCusum.baselineAlpha` | `0.5` | EMA weight for the in-control contradiction baseline, in `(0, 1]` |
+| `contradictionCusum.slack` | `0.3` | CUSUM slack k: per-verdict signal absorbed before the alarm statistic accumulates |
+| `contradictionCusum.alarm` | `0.6` | CUSUM alarm threshold h: accumulated excess above which auto-resolve may proceed |
 | `memoryLinkingEnabled` | `false` | `false` |
 | `threadingEnabled` | `false` | `false` |
 | `threadingGapMinutes` | `30` | `30` |
@@ -2606,7 +2610,7 @@ value matches the shipped default.
 | `versioningMaxPerPage` | `50` | `50` |
 | `versioningSidecarDir` | `".versions"` | `".versions"` |
 | `emitLegacyTools` | `false` (fresh install; sticky-`true` when legacy entries exist) | `false` for `remnic_*`-only clients; leave sticky-`true` on upgraded installs |
-| `mcpToolProfile` | `"full"` | `"full"` for the complete surface; `"core"` for the ~10-verb minimal surface + `tools_discover` |
+| `mcpToolProfile` | `"core"` | `"core"` for 17 high-frequency tools + progressive discovery; `"full"` for the complete surface |
 | `citationsEnabled` | `false` | `false` |
 | `citationsAutoDetect` | `true` | `true` |
 | `taxonomyEnabled` | `false` | `false` |

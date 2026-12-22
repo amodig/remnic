@@ -35,6 +35,7 @@ import type { RenderedRecallMemories } from "./recall-rendered-memories.js";
 import type { RecallContextComposition } from "./recall-context-composition.js";
 import { type TagMatchMode, applyTagFilter, normalizeTags, parseTagMatch } from "./recall-tag-filter.js";
 import { type RecallXraySnapshot, estimateRecallTokens } from "./recall-xray.js";
+import { applyCounterfactualAttribution, assertRecallXrayAttributionRequest } from "./access-recall-xray-attribution.js";
 import { lastRecallTimingsFor } from "./recall-timings.js";
 import { SecureStoreLockedError } from "./secure-store/index.js";
 import { StorageManager } from "./index.js";
@@ -523,19 +524,14 @@ export class AccessRecallSurface {
     const namespaced = resolveNamespaceCapabilities(this.deps.orchestrator.config).namespaces;
     for (const [index, entry] of pending.entries()) {
       const result = this.deps.serializeMemorySummary(entry.memory, entry.baseDir, disclosure, attributed[index]);
-      if (namespaced) result.namespace = entry.namespace;
-      // Match by frontmatter ID or by resolved path: the snapshot's included
-      // ID may be the filename stem while the summary carries the frontmatter
-      // ID, and the snapshot path may be relative or collection-prefixed
-      // while the summary carries the resolved candidate. Normalize both
-      // before comparing so the same hydrated file still matches.
+      const source = entry.memory.frontmatter.source?.trim();
+      result.source = source && source !== "unknown" ? source
+        : nodePath.relative(entry.baseDir, entry.memory.path).replace(/\\/g, "/") || result.id;
+      const scope = this.deps.resolveNamespace(entry.namespace);
+      if (!result.source || !scope) continue;
+      result.scope = scope;
+      if (namespaced) result.namespace = result.scope;
       if (entry.included !== undefined) {
-        // Match by frontmatter ID or by resolved hydration path: the
-        // snapshot's included ID may be the filename stem while the summary
-        // carries the frontmatter ID. Strip any collection prefix first
-        // (qmd://collection/... or bare collection/...), then mirror
-        // readResultPath's probing (facts/<date>/ fallbacks included) so
-        // the same hydrated file still matches.
         const normResult = nodePath.posix.normalize(result.path.replace(/\\/g, "/"));
         const matchesId = entry.included.id === result.id;
         const strippedParts = qmdCollectionPathParts(entry.included.path);
@@ -830,7 +826,9 @@ export class AccessRecallSurface {
       mode,
       onContextComposition: (composition, rows) => { contextComposition = composition; renderedMemories = rows; },
       onSnapshot: (value) => { snapshot = value; },
-      onRecallPlanResolved: createRecallCorpusVersionCapture(this.deps.orchestrator, request.abortSignal, (versions) => { storageCorpusVersionsAtRecallStart = mergeRecallCorpusVersions(storageCorpusVersionsAtRecallStart, versions); }, true, { deadlineMs: request.deadlineMs }),
+      onRecallPlanResolved: createRecallCorpusVersionCapture(this.deps.orchestrator, request.abortSignal, versions => {
+        storageCorpusVersionsAtRecallStart = mergeRecallCorpusVersions(storageCorpusVersionsAtRecallStart, versions);
+      }, true, { deadlineMs: request.deadlineMs, timeoutMs: request.interactiveRecall ? 10 : undefined }),
       ...(authenticatedPrincipal ? { principalOverride: authenticatedPrincipal } : {}),
       ...(request.sourceConnector ? { sourceConnector: request.sourceConnector } : {}),
       ...(request.stateView !== undefined ? { stateView: request.stateView } : {}),
@@ -852,6 +850,7 @@ export class AccessRecallSurface {
     if (resolveRecallAuxiliaryCapabilities(this.deps.orchestrator.config).explicitMinimum)
       recallOptions.ensureMinimumRetrieval = true;
     if (request.deadlineMs !== undefined) recallOptions.deadlineMs = request.deadlineMs;
+    if (request.interactiveRecall) recallOptions.interactiveRecall = true;
     if (request.traceId !== undefined) recallOptions.traceId = request.traceId;
     const startedAt = Date.now();
     // #1906 atomic budget admission: the peek loop above and this record are
@@ -960,6 +959,10 @@ export class AccessRecallSurface {
      * regular X-ray API/CLI/MCP surfaces keep their existing payload shape.
      */
     includeRecall?: boolean;
+    /** Opt-in counterfactual attribution diagnostic (issue #15827): `"counterfactual-logprob"` runs n+1 leave-one-out scorer passes after capture and attaches each result's support-score drop + share. Diagnostic only, never on the hot recall path. */
+    attribution?: "counterfactual-logprob";
+    /** Optional candidate answer the counterfactual scorer grades; absent → attributed against the query. Requires `attribution`. */
+    attributionAnswer?: string;
     /** Cancel the capture before it starts and propagate cancellation to recall. */
     abortSignal?: AbortSignal;
   }): Promise<{
@@ -987,6 +990,8 @@ export class AccessRecallSurface {
         `recallXray: disclosure must be one of: chunk, section, raw (got: ${String(request.disclosure)})`,
       );
     }
+    // Same fail-fast contract for the attribution diagnostic (issue #15827).
+    assertRecallXrayAttributionRequest(request);
 
     const namespacesEnabled = resolveNamespaceCapabilities(this.deps.orchestrator.config).namespaces;
     const requestedNamespace = request.namespace?.trim() ? this.deps.resolveNamespace(request.namespace) : undefined;
@@ -1331,6 +1336,13 @@ export class AccessRecallSurface {
           };
         }
       }
+    }
+
+    // Opt-in counterfactual attribution diagnostic (issue #15827): the
+    // leave-one-out flow — resolution, reads, abort checks, scoring,
+    // decoration — lives in the sibling module; runs post-capture only.
+    if (request.attribution === "counterfactual-logprob" && xrayResponse.snapshot) {
+      await applyCounterfactualAttribution({ snapshot: xrayResponse.snapshot, request, query, resolveNamespace: (ns) => this.deps.resolveNamespace(ns), defaultNamespace: this.deps.orchestrator.config.defaultNamespace, getStorage: (ns) => this.deps.orchestrator.getStorage(ns) });
     }
 
     if (
