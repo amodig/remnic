@@ -14,7 +14,7 @@ import { shouldRecordRecallAuthorityHistory } from "../recall-navigation-config.
 import { countRecallTokenOverlap, normalizeRecallTokens } from "../recall-tokenization.js";
 import type { SearchDegradation, SearchQueryOptions } from "../search/port.js";
 import type { TemporalRecallPins } from "../temporal-validity.js";
-import type { QmdSearchResult, RecallPlanMode } from "../types.js";
+import type { MemoryFile, QmdSearchResult, RecallPlanMode } from "../types.js";
 import { isSupportPassportPrivateMemory } from "../support-passport/card-projection.js";
 import { isGenericRecallExcludedPath } from "./generic-recall-paths.js";
 import type { QueryAwarePrefilter, RecallInvocationOptions } from "./orchestrator-helpers.js";
@@ -126,21 +126,27 @@ async function localCandidates(
       && (!prefilter?.candidatePaths || prefilter.candidatePaths.has(file))
       && !isGenericRecallExcludedPath(file, deps.config, "filesystem");
     const paths = projectedPaths(storage.dir, terms, storage.getMemoryCorpusVersion()).filter(allowed);
-    const memories = paths.length
-      ? await Promise.all(paths.map(file => storage.readMemoryByPath(file)))
-      : (await storage.readMemoriesWindow({ maxMemories: MAX_LOCAL_CANDIDATES, abortSignal: signal })).memories;
-    throwIfAborted(signal);
-    const rows: QmdSearchResult[] = [];
-    for (const memory of memories) {
-      if (!memory || !allowed(memory.path) || isSupportPassportPrivateMemory(memory)) continue;
-      const { content, frontmatter } = memory;
-      const hits = countRecallTokenOverlap(tokens, `${content.slice(0, 4096)} ${frontmatter.tags?.join(" ") ?? ""}`);
-      if (hits) rows.push({
-        namespace, path: memory.path, docid: frontmatter.id, origin: frontmatter.origin,
-        snippet: content.slice(0, 400).replace(/\n/g, " "), score: hits / tokens.size,
-      });
+    const admit = (memories: (MemoryFile | null)[]) => {
+      throwIfAborted(signal);
+      const rows: QmdSearchResult[] = [];
+      for (const memory of memories) {
+        if (!memory || !allowed(memory.path) || isSupportPassportPrivateMemory(memory)) continue;
+        const { content, frontmatter } = memory;
+        const hits = countRecallTokenOverlap(tokens, `${content.slice(0, 4096)} ${frontmatter.tags?.join(" ") ?? ""}`);
+        if (hits) rows.push({
+          namespace, path: memory.path, docid: frontmatter.id, origin: frontmatter.origin,
+          snippet: content.slice(0, 400).replace(/\n/g, " "), score: hits / tokens.size,
+        });
+      }
+      return admitInteractiveRows(deps, plan, rows.sort((a, b) => b.score - a.score), signal);
+    };
+    if (paths.length) {
+      const rows = await admit(await Promise.all(paths.map(file => storage.readMemoryByPath(file))));
+      if (rows.length) return { rows, indexed: true };
     }
-    return { rows, indexed: paths.length > 0 };
+    // FTS indexes previews only; rejected hits must not hide a match deeper in a live file.
+    const window = await storage.readMemoriesWindow({ maxMemories: MAX_LOCAL_CANDIDATES, abortSignal: signal });
+    return { rows: await admit(window.memories), indexed: false };
   };
   const groups = await Promise.all(plan.recallNamespaces.map(namespace =>
     raceAbort(readNamespace(namespace), signal).catch(error => {
@@ -149,7 +155,7 @@ async function localCandidates(
     }),
   ));
   return {
-    rows: groups.flatMap(group => group.rows).sort((a, b) => b.score - a.score),
+    rows: groups.flatMap(group => group.rows).sort((a, b) => b.score - a.score).slice(0, plan.qmdFetchLimit),
     source: groups.some(group => group.indexed && group.rows.length) ? "local_fts5" : "local_lexical",
   };
 }
@@ -237,10 +243,9 @@ async function retrieve(deps: RecallInternalDeps, plan: RecallPlan, failures: Se
   const local = createEnrichmentAbortHandle(options.abortSignal, LOCAL_READ_MS);
   const qmd = createEnrichmentAbortHandle(options.abortSignal,
     Math.min(QMD_MS, config.recallEnrichmentDeadlineMs || QMD_MS));
-  const fallback = localCandidates(deps, plan, prefilter, local.signal).then(async current => {
-    const admitted = await admitInteractiveRows(deps, plan, current.rows, local.signal);
-    if (admitted.length >= plan.recallResultLimit) qmd.cancel();
-    return { rows: admitted, source: current.source };
+  const fallback = localCandidates(deps, plan, prefilter, local.signal).then(current => {
+    if (current.rows.length >= plan.recallResultLimit) qmd.cancel();
+    return current;
   }).finally(local.dispose)
     // Early returns leave `fallback` un-awaited; it must never reject in
     // the background (a mid-flight `local.cancel()` turns the admission
