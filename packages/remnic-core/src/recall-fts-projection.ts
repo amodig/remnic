@@ -6,6 +6,7 @@ import { serializeMutations } from "./utils/serialize-mutations.js";
 import type { MemoryProjectionCurrentState } from "./types.js";
 import type { BetterSqlite3Database } from "./runtime/better-sqlite.js";
 import { openBetterSqlite3 } from "./runtime/better-sqlite.js";
+import { recordRecallChange } from "./maintenance/recall-fts-replay.js";
 
 export const RECALL_FTS_META_KEY = "recallFts";
 export const RECALL_FTS_META_VALUE = "fts5-v1";
@@ -95,6 +96,7 @@ export async function patchRecallFts(
 ): Promise<void> {
   const file = getMemoryProjectionPath(dir);
   try {
+    if (!read) recordRecallChange(dir, version);
     if (!fs.existsSync(file)) return;
     const sentinel = fs.lstatSync(path.join(dir, "state", MEMORY_CORPUS_VERSION_SENTINEL));
     if (!sentinel.isFile() || sentinel.size !== version) return;
@@ -102,14 +104,16 @@ export async function patchRecallFts(
     await serializeMutations(file, async () => {
       const row = await read?.();
       if (read && !row) return;
-      applyRecallPatch(file, dir, version, row);
+      applyRecallPatch(file, dir, version - 1, version, row ? [row] : []);
     });
   } catch {
     // The file write is durable. Busy, missing or legacy projections stay version-rejected.
   }
 }
 
-function applyRecallPatch(file: string, dir: string, version: number, row?: MemoryProjectionCurrentState): void {
+export function applyRecallPatch(
+  file: string, dir: string, previous: number, version: number, rows: MemoryProjectionCurrentState[],
+): void {
   const stat = fs.lstatSync(file, { throwIfNoEntry: false });
   if (!stat?.isFile() || stat.nlink !== 1 || fs.realpathSync(file) !== path.resolve(file)) return;
   const writer = openBetterSqlite3(file, { fileMustExist: true, timeout: 0 });
@@ -117,14 +121,19 @@ function applyRecallPatch(file: string, dir: string, version: number, row?: Memo
     writer.transaction(() => {
       if (!writer.prepare("SELECT 1 FROM meta WHERE key = 'complete' AND value = 'true'").get()) return;
       const advanced = writer.prepare("UPDATE meta SET value = ? WHERE key = 'recallCorpusVersion' AND value = ?")
-        .run(String(version), String(version - 1));
-      if (!advanced.changes || !row) return;
+        .run(String(version), String(previous));
+      if (!advanced.changes || !rows.length) return;
+      const insert = prepareCurrentInsert(writer, dir);
       // External-content FTS5 needs the exact old tokens before the row is replaced.
-      writer.prepare(`INSERT INTO recall_fts(recall_fts, rowid, preview_text, tags_json)
+      const unindex = writer.prepare(`INSERT INTO recall_fts(recall_fts, rowid, preview_text, tags_json)
         SELECT 'delete', rowid, preview_text, tags_json FROM memory_current
-        WHERE path_rel = ? AND private_record = 0`).run(row.pathRel);
-      writer.prepare("DELETE FROM memory_current WHERE path_rel = ?").run(row.pathRel);
-      prepareCurrentInsert(writer, dir)(row);
+        WHERE path_rel = ? AND private_record = 0`);
+      const remove = writer.prepare("DELETE FROM memory_current WHERE path_rel = ?");
+      for (const row of rows) {
+        unindex.run(row.pathRel);
+        remove.run(row.pathRel);
+        insert(row);
+      }
     })();
   } finally {
     writer.close();

@@ -39,7 +39,8 @@ import {
   readProjectedNativeKnowledgeChunks,
   parseTimelineRows,
 } from "../memory-projection-store.js";
-import { prepareCurrentInsert, ensureRecallFtsProjection, readRecallFtsProjectionMeta } from "../recall-fts-projection.js";
+import { applyRecallPatch, prepareCurrentInsert, ensureRecallFtsProjection, readRecallFtsProjectionMeta } from "../recall-fts-projection.js";
+import { beginRecallReplay } from "./recall-fts-replay.js";
 import {
   normalizeProjectionPreview,
   normalizeProjectionTags,
@@ -980,6 +981,20 @@ function mergeScopedEntityMentionRows(
 export async function rebuildMemoryProjection(
   options: RebuildMemoryProjectionOptions,
 ): Promise<RebuildMemoryProjectionResult> {
+  const storage = assertInjectedStorageRooted("rebuildMemoryProjection", options.memoryDir, options.storage) ?? new StorageManager(options.memoryDir);
+  const replay = options.dryRun === false && !hasScopedProjectionFilter(normalizeProjectionScope(options))
+    ? await beginRecallReplay(options.memoryDir) : undefined;
+  try {
+    return await rebuildProjection({ ...options, storage }, replay);
+  } finally {
+    replay?.close();
+  }
+}
+
+async function rebuildProjection(
+  options: RebuildMemoryProjectionOptions & { storage: StorageManager },
+  replay: Awaited<ReturnType<typeof beginRecallReplay>> | undefined,
+): Promise<RebuildMemoryProjectionResult> {
   const dryRun = options.dryRun !== false;
   const now = options.now ?? new Date();
   const outputPath = getMemoryProjectionPath(options.memoryDir);
@@ -1077,7 +1092,16 @@ export async function rebuildMemoryProjection(
         tempPath,
         outputPath,
         backupPath,
-        () => throwIfProjectionRebuildAborted(options.signal),
+        async () => {
+          if (replay) {
+            const delta = await replay.changes(options.storage, snapshot.corpusVersion, options.signal);
+            if (delta) {
+              const rows = delta.memories.map(memory => toCurrentStateRow(options.memoryDir, memory));
+              applyRecallPatch(tempPath, options.memoryDir, snapshot.corpusVersion, delta.version, rows);
+            }
+          }
+          await throwIfProjectionRebuildAborted(options.signal);
+        },
       );
     } catch (err) {
       if (options.signal?.aborted) await removeProjectionTemp(tempPath);

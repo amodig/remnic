@@ -264,6 +264,7 @@ import {
 } from "./memory-projection-store.js";
 import { inferMemoryStatus, isArchivedMemoryPath, toMemoryPathRel } from "./memory-lifecycle-ledger-utils.js";
 import { patchRecallFts } from "./recall-fts-projection.js";
+import { recordRecallChange } from "./maintenance/recall-fts-replay.js";
 import { normalizeProjectionPreview, normalizeProjectionTags } from "./memory-projection-format.js";
 import { isSupportPassportPrivateMemory } from "./support-passport/card-projection.js";
 import { parseFlexibleIsoTimestamp } from "./utils/iso-timestamp.js";
@@ -2404,8 +2405,8 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     // Corpus sentinel too: peer processes rescan the hot-memories cache
     // after status/lifecycle/bulk mutations (#1902); invalidateAllForDir
     // below drops the hot layer locally.
-    const version = this.bumpSharedVersion("memory-corpus", StorageManager.memoryCorpusVersionByDir);
-    if (ftsUnchanged) void patchRecallFts(this.baseDir, version);
+    const { produced, exclusive } = this.bumpMemoryCorpusVersionExclusive({ indexedText: false });
+    if (ftsUnchanged && exclusive) void patchRecallFts(this.baseDir, produced);
     // Invalidation chokepoint (#1535): several status/entity mutations
     // (supersede, archiveMemories, writeEntity, commitment cleanup) never
     // call invalidateAllMemoriesCache; the TTL-based QMD caches need this
@@ -2452,7 +2453,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
    * patchHotMemoriesCache refuse to re-key its locally patched corpus at a
    * version already reflecting a peer's still-unread concurrent append.
    */
-  private bumpMemoryCorpusVersionExclusive(opts?: { indexedText?: boolean; changedPath?: string }): { produced: number; exclusive: boolean } {
+  private bumpMemoryCorpusVersionExclusive(opts?: { indexedText?: boolean; changedPath?: string }) {
     const filePath = this.versionFilePath("memory-corpus");
     try {
       mkdirSync(this.stateDir, { recursive: true });
@@ -2472,7 +2473,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
       const next = (StorageManager.memoryCorpusVersionByDir.get(this.baseDir) ?? 0) + 1;
       StorageManager.memoryCorpusVersionByDir.set(this.baseDir, next);
       if (opts?.indexedText !== false && !entityMentionEpoch.suppressed()) entityMentionEpoch.bump(this.baseDir, opts?.changedPath);
-      return { produced: next, exclusive: true };
+      return { produced: next, exclusive: false };
     }
   }
 
@@ -4591,6 +4592,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     let parsedWrite: MemoryFile | undefined;
     // Also re-parse when only the derived rule view is warm: it is patched in place below (#15477).
     const project = exclusive && produced === prevVersion + 1 && !keyId && existsSync(getMemoryProjectionPath(this.baseDir));
+    if (exclusive && !keyId && opts.addedPath && !this.isColdOrArchiveTierPath(opts.addedPath)) recordRecallChange(this.baseDir, produced, opts.addedPath);
     if ((project || warm || ruleCacheEntryWarm(this.baseDir, prevVersion, keyId, this.hotCacheTtlMs())) && opts.addedPath !== undefined && !this.isColdOrArchiveTierPath(opts.addedPath)) {
       // Re-read + parse the ONE just-written file so the cached object is exactly
       // what a fresh disk scan would yield (serialize→parse normalizes fields);
