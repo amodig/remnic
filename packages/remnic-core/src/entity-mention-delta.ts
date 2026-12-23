@@ -1,12 +1,13 @@
 import { createHash } from "node:crypto";
 import path from "node:path";
 import { z } from "zod";
-import { changedMentionPaths, mentionField, mentionPathHash } from "./entity-mention-epoch.js";
+import { changedMentionPaths, mentionField } from "./entity-mention-epoch.js";
+import { scanMentionStamps } from "./corpus-scan-worker-host.js";
 import { isAbortError } from "./abort-error.js";
 import { SecureStoreLockedError, SecureStoreDecryptError } from "./secure-store/secure-fs.js";
 import { checkEntityRecallAbort } from "./entity-recall-cancellation.js";
 import { mapInBatches } from "./map-in-batches.js";
-import { resolveSafeStoragePath, storageFileStamp } from "./storage-paths.js";
+import { resolveSafeStoragePath } from "./storage-paths.js";
 import { entitySourceIds, scanEntitiesDir } from "./storage/entity-listing.js";
 import { isErrnoCode } from "./utils/errno.js";
 import type { EntityMentionIndex, EntityMentionIndexEntry } from "./entity-mention-index-state.js";
@@ -16,9 +17,21 @@ import type { EntityFile, MemoryFile } from "./types.js";
 // No additional plaintext snippets, unlinked entity names or memory paths on disk.
 const hash = (value: string) => createHash("sha256").update(value).digest("hex");
 const pairs = z.array(z.tuple([z.string(), z.string()]));
-const inputsSchema = z.object({ files: pairs, links: pairs, stamps: pairs });
+const inputsSchema = z.object({
+  files: pairs, links: pairs, stamps: pairs,
+  slots: z.array(z.number().int().nonnegative().nullable()).optional(),
+});
 type MentionSources = { files: Map<string, string>; active: Map<string, string>; stamps: Map<string, string> };
-export type MentionInputs = Omit<MentionSources, "active"> & { links: Map<string, string> };
+export type MentionInputs = Omit<MentionSources, "active"> & {
+  links: Map<string, string>;
+  slots: Map<string, number>;
+};
+
+type CachedContributor = {
+  path: string;
+  frontmatter: { entityRef: string; origin?: string };
+  snippet: string;
+};
 
 const inputsFile = (dir: string) => resolveSafeStoragePath(dir, "state", "entity-mention-index.json.inputs");
 
@@ -26,7 +39,10 @@ const inputsFile = (dir: string) => resolveSafeStoragePath(dir, "state", "entity
 // can only cost a rebuild: the small scope sidecar binds the exact input bytes.
 export async function writeMentionInputs(storage: StorageManager, inputs: MentionInputs): Promise<string | undefined> {
   try {
-    const json = JSON.stringify({ files: [...inputs.files], links: [...inputs.links], stamps: [...inputs.stamps] });
+    // Positions parallel the hashed links; never duplicate text or origins in the sidecar.
+    const links = [...inputs.links];
+    const slots = links.map(([key]) => inputs.slots.get(key) ?? null);
+    const json = JSON.stringify({ files: [...inputs.files], links, slots, stamps: [...inputs.stamps] });
     await storage.writeStorageSecureFile(await inputsFile(storage.dir), json, true);
     return hash(json);
   } catch {
@@ -38,8 +54,13 @@ async function readInputs(storage: StorageManager, digest: string): Promise<Ment
   try {
     const json = await storage.readStorageSecureFile(await inputsFile(storage.dir));
     if (hash(json) !== digest) return null;
-    const { files, links, stamps } = inputsSchema.parse(JSON.parse(json));
-    return { files: new Map(files), links: new Map(links), stamps: new Map(stamps) };
+    const { files, links, stamps, slots } = inputsSchema.parse(JSON.parse(json));
+    const positions = new Map<string, number>();
+    if (slots) {
+      if (slots.length !== links.length) return null;
+      slots.forEach((slot, i) => { if (slot !== null) positions.set(links[i][0], slot); });
+    }
+    return { files: new Map(files), links: new Map(links), stamps: new Map(stamps), slots: positions };
   } catch {
     return null;
   }
@@ -54,13 +75,12 @@ export async function mentionSources(storage: StorageManager, abortSignal?: Abor
     const paths = await storage.collectActiveMemoryPaths({ propagateReadErrors: true, abortSignal });
     const active = new Map<string, string>();
     const stamps = new Map<string, string>();
-    const tokens = await mapInBatches(paths, async file => {
-      checkEntityRecallAbort(abortSignal);
-      return { file, key: mentionPathHash(storage.dir, file), token: await storageFileStamp(file) };
-    });
-    for (const { file, key, token } of tokens) {
+    const tokens = await scanMentionStamps(storage.dir, paths, abortSignal);
+    checkEntityRecallAbort(abortSignal);
+    if (tokens.length !== paths.length) return null;
+    for (const [i, { key, token }] of tokens.entries()) {
       if (!token) return null;
-      active.set(key, file);
+      active.set(key, paths[i]);
       stamps.set(key, token);
     }
     return { files, active, stamps };
@@ -84,7 +104,7 @@ async function mentionFiles(storage: StorageManager, abortSignal?: AbortSignal):
   return files;
 }
 
-export function linkMemory(links: Map<string, string>, key: string, memory: MemoryFile): void {
+export function linkMemory(links: Map<string, string>, key: string, memory: MemoryFile | CachedContributor): void {
   const ref = mentionField(memory.frontmatter.entityRef);
   if (ref !== undefined) links.set(key, hash(ref));
 }
@@ -103,7 +123,7 @@ export async function replayMentionChanges(
   const inputs = await readInputs(storage, digest);
   if (!inputs) return null;
   checkEntityRecallAbort(signal);
-  const { links } = inputs;
+  const { links, slots } = inputs;
   const { files, active, stamps } = sources;
   for (const [key, token] of stamps) if (inputs.stamps.get(key) !== token) changed.add(key);
   for (const key of inputs.stamps.keys()) if (!active.has(key)) changed.add(key);
@@ -152,8 +172,8 @@ export async function replayMentionChanges(
   }
   for (const entity of edited) dirty.add(hash(storage.normalizeEntityName(entity.name, entity.type)));
 
-  const memories: MemoryFile[] = [];
-  const result = { entities, edited, memories, links };
+  const memories: (MemoryFile | CachedContributor)[] = [];
+  const result = { entities, edited, memories, links, slots };
   if (!changed.size && ![...links.values()].some(ref => dirty.has(ref))) return result;
   const loaded = new Map<string, MemoryFile>();
   const updates = await mapInBatches([...changed], async key => {
@@ -166,6 +186,7 @@ export async function replayMentionChanges(
     const before = links.get(key);
     if (before) dirty.add(before);
     links.delete(key);
+    slots.delete(key);
     if (memory === undefined) continue;
     if (!memory) return null;
     loaded.set(key, memory);
@@ -178,10 +199,22 @@ export async function replayMentionChanges(
   for (const [id, entry] of entities) {
     if (dirty.has(hash(id))) entities.set(id, { ...entry, memorySnippets: [], memorySnippetOrigins: undefined });
   }
+  const priorByRef = new Map(previous.entities.map(entry => [hash(entry.canonicalId), entry]));
   const contributors = [...active].filter(([key]) => dirty.has(links.get(key) ?? ""));
   const selected = await mapInBatches(contributors, async ([key, file]) => {
     checkEntityRecallAbort(signal);
-    return loaded.get(key) ?? storage.readMemoryByPath(file);
+    const updated = loaded.get(key);
+    if (updated) return updated;
+    const slot = slots.get(key);
+    slots.delete(key); // Reassign in current scan order, including after a deletion.
+    const prior = priorByRef.get(links.get(key) ?? "");
+    if (prior && slot !== undefined && prior.memorySnippets[slot] !== undefined) {
+      return {
+        path: file, snippet: prior.memorySnippets[slot],
+        frontmatter: { entityRef: prior.canonicalId, origin: prior.memorySnippetOrigins?.[slot] ?? undefined },
+      };
+    }
+    return storage.readMemoryByPath(file);
   });
   for (const memory of selected) {
     if (!memory) return null;

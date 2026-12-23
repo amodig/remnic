@@ -318,11 +318,6 @@ import {
   getCachedQmdRecall,
   setCachedQmdRecall,
 } from "./qmd-recall-cache.js";
-import {
-  buildEntityRecallSection,
-  entityRecentTranscriptLookbackHours,
-  readRecentEntityTranscriptEntries,
-} from "./entity-retrieval.js";
 import { buildExplicitCueRecallSection } from "./explicit-cue-recall.js";
 import {
   buildTargetedFactRecallSection,
@@ -2049,6 +2044,10 @@ export class Orchestrator {
     return this.orchestratorInitCoordinator.deferredInitialize(
       signal,
     );
+  }
+
+  scheduleEntityIndexWarmup(): void {
+    this.orchestratorInitCoordinator.scheduleEntityIndexWarmup();
   }
 
   async startupSearchSync(signal?: AbortSignal): Promise<boolean> {

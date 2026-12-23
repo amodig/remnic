@@ -2,7 +2,7 @@
  * Corpus-scan worker: parity, cancellation, failure and shutdown contracts.
  *
  * The corpus maintenance scans (recall-corpus path walk, entity-entry
- * fingerprint, watermark freshness stat) run in a worker thread so a
+ * fingerprint, mention stamps, watermark freshness stat) run in a worker thread so a
  * corpus-sized scan cannot monopolize the daemon's main event loop. These
  * tests pin the properties that make the offload safe:
  *
@@ -18,18 +18,22 @@
  */
 
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { hash } from "node:crypto";
+import { once } from "node:events";
+import { lstat, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { performance } from "node:perf_hooks";
+import { Worker } from "node:worker_threads";
 
 import {
   collectContainedMarkdownPaths,
   fingerprintEntityEntries,
   statMtimes,
 } from "../packages/remnic-core/src/corpus-scan.js";
-import { corpusScanWorker } from "../packages/remnic-core/src/corpus-scan-worker-host.js";
+import { corpusScanWorker, scanMentionStamps } from "../packages/remnic-core/src/corpus-scan-worker-host.js";
+import { storageFileStamp } from "../packages/remnic-core/src/storage-paths.js";
 import { makeSyntheticCorpus } from "./synthetic-corpus.js";
 
 async function makeCorpus(): Promise<{ baseDir: string; outsideDir: string; cleanup: () => Promise<void> }> {
@@ -112,6 +116,60 @@ test("worker stat sweep matches an inline stat and reports vanished files as nul
   } finally {
     await corpus.cleanup();
   }
+});
+
+for (const mode of ["worker", "inline fallback"]) {
+  test(`mention stamps: ${mode} matches direct hashes and lstats in input order`, async (t) => {
+    if (mode === "inline fallback") {
+      // Simulate a missing worker without renaming the shared generated entry.
+      Object.assign(corpusScanWorker, { workerUnavailable: true });
+      t.after(() => { Object.assign(corpusScanWorker, { workerUnavailable: false }); });
+    }
+    const { baseDir, outsideDir, cleanup } = await makeCorpus();
+    t.after(cleanup);
+    const parent = path.join(baseDir, "facts");
+    const present = path.join(parent, "2026-01-28", "nested", "deep.md");
+    const missing = path.join(parent, "absent.md");
+    const link = path.join(parent, "link.md");
+    const outside = path.join(outsideDir, "leaked.md");
+    await symlink(outside, link);
+    const files = [present, missing, link, parent, path.join(present, "not-a-directory"), present];
+    const direct = await Promise.all(files.map(async (file) => ({
+      key: hash("sha256", path.relative(baseDir, file)),
+      token: await storageFileStamp(file),
+    })));
+    const st = await lstat(present, { bigint: true });
+    assert.equal(direct[0].token, `${st.dev}:${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}`);
+    assert.ok(direct.slice(1, -1).every(({ token }) => token === undefined));
+
+    const before = corpusScanWorker.stats().byKind["mention-stamps"] ?? 0;
+    const paths = Array.from({ length: 4_097 }, (_, i) => files[i % files.length]);
+    assert.deepEqual(await scanMentionStamps(baseDir, paths), paths.map((_, i) => direct[i % files.length]));
+    const jobs = (corpusScanWorker.stats().byKind["mention-stamps"] ?? 0) - before;
+    if (mode === "worker") assert.ok(jobs > 1, "bound worker message sizes");
+    else assert.equal(jobs, 0);
+    await assert.rejects(scanMentionStamps(baseDir, [outside]), /escapes root/);
+    await assert.rejects(scanMentionStamps(baseDir, [path.join(parent, "escape", "leaked.md")]), /symlink/);
+
+    const controller = new AbortController();
+    const pending = scanMentionStamps(baseDir, paths, controller.signal);
+    setImmediate(() => controller.abort());
+    await assert.rejects(pending, { name: "AbortError" });
+    await assert.rejects(scanMentionStamps(baseDir, [], controller.signal), { name: "AbortError" });
+    assert.deepEqual(await scanMentionStamps(baseDir, []), []);
+  });
+}
+
+test("the generated worker processes cancellation before finishing a mention stamp job", async (t) => {
+  const worker = new Worker(new URL("../packages/remnic-core/src/corpus-scan-worker.entry.mjs", import.meta.url));
+  t.after(async () => { await worker.terminate(); });
+  const reply = once(worker, "message");
+  const paths = Array<string>(4_096).fill(import.meta.filename);
+  worker.postMessage({ id: 1, payload: { kind: "mention-stamps", dir: import.meta.dirname, paths } });
+  worker.postMessage({ id: 1, cancel: true });
+  const [message] = await reply;
+  assert.equal(message.ok, false);
+  assert.equal(message.error.name, "AbortError");
 });
 
 test("a strict scan error keeps its errno code across the worker boundary", async () => {

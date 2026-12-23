@@ -26,32 +26,36 @@
 import { existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { Worker } from "node:worker_threads";
-import { abortError } from "./abort-error.js";
+import { abortError, throwIfAborted } from "./abort-error.js";
 import { log } from "./logger.js";
 import {
   collectContainedMarkdownPaths,
+  collectMentionStamps,
   fingerprintEntityEntries,
+  type MentionStamp,
   statMtimes,
 } from "./corpus-scan.js";
 
 /** The scans the worker can run. */
-export type CorpusScanJobKind = "walk" | "entity-entries-fingerprint" | "stat-mtimes";
+export type CorpusScanJobKind = CorpusScanPayload["kind"];
 
 /** Job payloads, one per kind. */
 export type CorpusScanPayload =
   | { kind: "walk"; baseDir: string; startDirs: string[]; propagateReadErrors: boolean }
   | { kind: "entity-entries-fingerprint"; entitiesDir: string }
+  | { kind: "mention-stamps"; dir: string; paths: string[] }
   | { kind: "stat-mtimes"; paths: string[] };
 
 /** Result shape per job kind. */
 export interface CorpusScanResults {
   walk: string[];
   "entity-entries-fingerprint": string;
+  "mention-stamps": MentionStamp[];
   "stat-mtimes": Array<number | null>;
 }
 
 /** Every result shape the worker can return, in one union. */
-export type CorpusScanResult = string[] | string | Array<number | null>;
+export type CorpusScanResult = CorpusScanResults[CorpusScanJobKind];
 
 /** A worker-side failure, flattened for the thread boundary. */
 export interface CorpusScanErrorPayload {
@@ -123,6 +127,8 @@ async function runInline(payload: CorpusScanPayload, checkCancelled?: () => void
       });
     case "entity-entries-fingerprint":
       return await fingerprintEntityEntries(payload.entitiesDir);
+    case "mention-stamps":
+      return await collectMentionStamps(payload.dir, payload.paths, checkCancelled);
     case "stat-mtimes":
       return await statMtimes(payload.paths);
   }
@@ -312,3 +318,21 @@ export class CorpusScanWorkerHost {
 
 /** Process-wide corpus-scan worker. */
 export const corpusScanWorker = new CorpusScanWorkerHost();
+
+/** Bound structured-clone work on both sides of the port, preserving path order. */
+export async function scanMentionStamps(
+  dir: string,
+  paths: string[],
+  signal?: AbortSignal,
+): Promise<Array<{ key: string; token: string | undefined }>> {
+  throwIfAborted(signal, "corpus read aborted");
+  const stamps: MentionStamp[] = [];
+  const chunkSize = 1_024;
+  for (let start = 0; start < paths.length; start += chunkSize) {
+    const chunk = paths.slice(start, start + chunkSize);
+    const result = await corpusScanWorker.request({ kind: "mention-stamps", dir, paths: chunk }, signal);
+    throwIfAborted(signal, "corpus read aborted");
+    stamps.push(...result);
+  }
+  return stamps;
+}

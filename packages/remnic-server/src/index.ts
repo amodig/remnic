@@ -920,7 +920,9 @@ export async function startServer(options?: ServerRuntimeOptions): Promise<Serve
     degradedAfterAttempts: parsedServerConfig.readinessDegradedAfterAttempts,
     skipWarmup: () => orchestrator.qmd.debugStatus() === "backend=noop",
     openGate: () => {
+      if (readiness.ready) return; // Degraded readiness can open again on recovery.
       readiness.ready = true;
+      orchestrator.scheduleEntityIndexWarmup();
     },
     shutdownSignal: readinessAbort.signal,
   });

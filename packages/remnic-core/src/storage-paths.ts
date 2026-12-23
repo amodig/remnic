@@ -1,10 +1,16 @@
 import { createHash } from "node:crypto";
+import type { BigIntStats } from "node:fs";
 import { lstat, realpath } from "node:fs/promises";
 import path from "node:path";
 
+export function formatStorageFileStamp(st: BigIntStats | undefined): string | undefined {
+  if (st?.isFile()) return `${st.dev}:${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}`;
+}
+
+/** Unreadable, missing and non-regular entries cannot certify a cached input. */
 export async function storageFileStamp(file: string): Promise<string | undefined> {
   const st = await lstat(file, { bigint: true }).catch(() => undefined);
-  if (st?.isFile()) return `${st.dev}:${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}`;
+  return formatStorageFileStamp(st);
 }
 
 export function encodeStoragePathSegment(value: string, fallback = "unknown"): string {

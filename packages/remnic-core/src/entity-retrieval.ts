@@ -8,7 +8,7 @@ import path from "node:path";
 import type { NativeKnowledgeChunk } from "./native-knowledge.js";
 import { compareEntityTimestamps, normalizeEntityName, type StorageManager } from "./storage.js";
 import { normalizeEntityText, resolveRequestedEntitySectionKeys } from "./entity-schema.js";
-import type { EntityStructuredSection, MemoryFile, PluginConfig, TranscriptEntry } from "./types.js";
+import type { EntityStructuredSection, PluginConfig, TranscriptEntry } from "./types.js";
 import { truncateGraphemeSafe } from "./whitespace.js";
 import { prepareAliasQuery, scoreAliasMatch, tokenize } from "./entity-alias-score.js";
 import {
@@ -473,28 +473,41 @@ async function buildEntityMentionIndex(
     ? applyCarriedMemorySnippets(entities.values(), carrySnippets)
     : false;
   const links = delta?.links ?? new Map<string, string>();
+  const slots = delta?.slots ?? new Map<string, number>();
+  type Source = { slot: number; key?: string };
+  const firstSource = new Map<EntityMentionIndexEntry, Map<string, Source>>();
   if (!carrySnippets) {
     for (const memory of memories) {
       scanned += 1;
       await yieldEntityRecallScanEvery(scanned, abortSignal);
-      if (sources && storage && !delta) {
-        const key = mentionPathHash(storage.dir, memory.path);
+      const key = sources && storage ? mentionPathHash(storage.dir, memory.path) : undefined;
+      if (sources && key && !delta) {
         sources.active.delete(key);
         linkMemory(links, key, memory);
       }
       const entry = typeof memory.frontmatter.entityRef === "string" ? entities.get(memory.frontmatter.entityRef) : undefined;
       if (!entry) continue;
-      const snippet = await readMemorySnippet(memory);
-      const duplicate = entry.memorySnippets.indexOf(snippet);
-      if (duplicate !== -1) {
+      const snippet = "snippet" in memory ? memory.snippet : compactLine(memory.content, 180);
+      let seen = firstSource.get(entry);
+      if (!seen) {
+        seen = new Map<string, Source>();
+        firstSource.set(entry, seen);
+      }
+      const duplicate = seen.get(snippet);
+      if (duplicate) {
+        // A merged snippet cannot prove either contributor's origin after a deletion.
+        if (duplicate.key) slots.delete(duplicate.key);
         // Conflicting provenance is unknown, regardless of contributor order.
-        if (entry.memorySnippetOrigins && entry.memorySnippetOrigins[duplicate] !== memory.frontmatter.origin) {
-          entry.memorySnippetOrigins[duplicate] = undefined;
+        if (entry.memorySnippetOrigins && entry.memorySnippetOrigins[duplicate.slot] !== memory.frontmatter.origin) {
+          entry.memorySnippetOrigins[duplicate.slot] = undefined;
         }
         continue;
       }
+      const slot = entry.memorySnippets.length;
+      seen.set(snippet, { slot, key });
+      if (key) slots.set(key, slot);
       entry.memorySnippets.push(snippet);
-      entry.memorySnippetOrigins = [...(entry.memorySnippetOrigins ?? []), memory.frontmatter.origin];
+      (entry.memorySnippetOrigins ??= []).push(memory.frontmatter.origin);
     }
   }
   // Each remaining phase is another synchronous pass over the whole index
@@ -549,7 +562,7 @@ async function buildEntityMentionIndex(
       for (const id of files.keys()) if (!entities.has(id)) files.delete(id);
     }
     const inputs = !carrySnippets && sources && files
-      ? { files, links, stamps: sources.stamps } : undefined;
+      ? { files, links, slots, stamps: sources.stamps } : undefined;
     await writeEntityIndexState(
       storage,
       index,
@@ -732,12 +745,6 @@ function resolveRecentTurnCandidates(
     }
   }
   return [...candidates.values()].sort((left, right) => right.score - left.score);
-}
-
-async function readMemorySnippet(memory: MemoryFile): Promise<string> {
-  // compactLine normalizes (bounded pre-slice, COS-825); a pre-normalized
-  // full-content pass here is redundant work on every entity-linked memory.
-  return compactLine(memory.content, 180);
 }
 
 async function buildHintSnippets(
@@ -981,6 +988,44 @@ function formatEntityHintSection(
   return result.trim().length > 0 ? result.trimEnd() : null;
 }
 
+function resolveRecallIndex(
+  indexStorages: StorageManager[], nativeChunks: NativeKnowledgeChunk[], storage: StorageManager | undefined,
+  scopeKey: string, currentScopeKey: () => string,
+  persistedIndex: Awaited<ReturnType<typeof readCurrentPersistedEntityIndex>>,
+  abortSignal?: AbortSignal, startup = false,
+): Promise<EntityMentionIndex> {
+  return resolveEntityMentionIndex<EntityMentionIndex>({
+    scopeKey,
+    currentIdentity: () => entityMentionIdentity(indexStorages),
+    abortSignal, startup,
+    loadServablePersisted: () => persistedIndex,
+    buildFull: (signal) => buildEntityMentionIndex(
+      indexStorages, nativeChunks, storage, scopeKey, currentScopeKey, signal,
+    ),
+    rebuildEntities: (previous, signal) => buildEntityMentionIndex(
+      indexStorages, nativeChunks, storage, scopeKey, currentScopeKey, signal, carriedMemorySnippets(previous),
+    ),
+  });
+}
+
+/** Warm only a previously used default scope, through the same resolver as recall. */
+export async function warmDefaultEntityIndex(
+  config: PluginConfig, storage: StorageManager, signal: AbortSignal,
+): Promise<void> {
+  if (storage.hotCacheKeyId() || !entityMentionPersistedIndexReadable(storage.dir)) return;
+  const previous = await readEntityIndexState(storage, signal);
+  if (!previous) return;
+  const namespaces = [config.defaultNamespace];
+  const native = await readNativeChunks(config, namespaces, signal);
+  const revision = nativeEntityIndexRevision(native);
+  const currentScopeKey = () => entityMentionScopeKey(namespaces, [storage], revision);
+  const scope = currentScopeKey();
+  if (!await readPersistedMentionMeta(storage.dir, previous, scope)) return;
+  const persisted = await readCurrentPersistedEntityIndex(storage, scope, signal);
+  if (scope !== currentScopeKey() || storage.hotCacheKeyId()) return;
+  await resolveRecallIndex([storage], native, storage, scope, currentScopeKey, persisted, signal, true);
+}
+
 export async function buildEntityRecallSection(options: BuildEntityRecallSectionOptions): Promise<string | null> {
   // Checkpoints sit at the real I/O boundaries below (persisted-index read,
   // native-chunk read, storage resolution, index build).  The per-candidate
@@ -1038,18 +1083,7 @@ export async function buildEntityRecallSection(options: BuildEntityRecallSection
       return entityRecallSectionAbsent(options.abortSignal);
     }
   }
-  const index = await resolveEntityMentionIndex({
-    scopeKey,
-    currentIdentity: () => entityMentionIdentity(indexStorages),
-    abortSignal: options.abortSignal,
-    loadServablePersisted: () => persistedIndex,
-    buildFull: (signal) => buildEntityMentionIndex(
-      indexStorages, nativeChunks, storage, scopeKey, currentScopeKey, signal,
-    ),
-    rebuildEntities: (previous, signal) => buildEntityMentionIndex(
-      indexStorages, nativeChunks, storage, scopeKey, currentScopeKey, signal, carriedMemorySnippets(previous),
-    ),
-  });
+  const index = await resolveRecallIndex(indexStorages, nativeChunks, storage, scopeKey, currentScopeKey, persistedIndex, options.abortSignal);
   // Candidate resolution is another synchronous pass over every entity and alias,
   // reached even on a cache hit that did no I/O at all — so yield here too, or a
   // cached corpus could still hold the loop past the section budget (issue #2291).

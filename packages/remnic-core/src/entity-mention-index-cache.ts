@@ -61,6 +61,12 @@ type Slot = {
   scopeKey: string;
   index: unknown;
   identity: EntityMentionIdentity;
+  initial?: {
+    scan: Promise<unknown>;
+    controller: AbortController;
+    waiters: number;
+    startupSignal?: AbortSignal;
+  };
   token: number;
   rebuild: Promise<void> | null;
   entityJob: Promise<void> | null;
@@ -404,19 +410,19 @@ function wantsSnippetReconcile(index: unknown): boolean {
   );
 }
 
-function armRebuild(slot: Slot): void {
+function armRebuild(slot: Slot, signal?: AbortSignal): void {
   // A recall that arrives while a scan is already running must not grant
   // another follow-up. The chain stops after the one already armed.
   if (!slot.rebuild) slot.followUps = 1;
-  startRebuild(slot);
+  startRebuild(slot, signal);
 }
 
-function startRebuild(slot: Slot): void {
+function startRebuild(slot: Slot, signal?: AbortSignal): void {
   // A recall that arrives during a scan is not a write. The follow-up is
   // armed only when the scan's end identity differs from the identity it
   // started with. Setting `again` here made every concurrent recall pay a
   // second full corpus scan after a stable rebuild.
-  if (slot.rebuild) return;
+  if (slot.rebuild || signal?.aborted) return;
   const token = slot.token;
   const captured = captureDirGenerations(slot.scopeKey);
   noteRebuild(slot.scopeKey);
@@ -424,9 +430,9 @@ function startRebuild(slot: Slot): void {
   slot.again = false;
   const handle: { pending: Promise<void> | null } = { pending: null };
   handle.pending = slot
-    .buildFull(undefined)
+    .buildFull(signal)
     .then((index) => {
-      if (slot.token !== token || !generationsCurrent(captured)) return;
+      if (signal?.aborted || slot.token !== token || !generationsCurrent(captured)) return;
       publishDirGenerations(captured);
       const ended = slot.currentIdentity();
       slot.index = index;
@@ -440,6 +446,7 @@ function startRebuild(slot: Slot): void {
       slot.again = true;
     })
     .catch((err: unknown) => {
+      if (signal?.aborted) return;
       const message = err instanceof Error ? err.message : String(err);
       log.warn(`entity mention index rebuild failed: ${message}`);
     })
@@ -451,7 +458,7 @@ function startRebuild(slot: Slot): void {
       if (!slot.again || slot.followUps <= 0) return;
       slot.again = false;
       slot.followUps -= 1;
-      startRebuild(slot);
+      startRebuild(slot, signal);
     });
   slot.rebuild = handle.pending;
 }
@@ -485,7 +492,7 @@ export function entityMentionFullRebuildsStarted(scopeKey: string): number {
 }
 
 export function entityMentionIndexScopeKeys(): string[] {
-  return [...slots.keys()];
+  return [...slots.values()].filter((slot) => !slot.initial).map((slot) => slot.scopeKey);
 }
 
 export function dropEntityMentionIndexCache(scopeKey?: string): void {
@@ -530,9 +537,9 @@ export async function settleEntityMentionIndex(scopeKey?: string): Promise<void>
         startRebuild(slot);
       }
     }
-    const pending = [...slots.values()].filter((slot) => matches(slot) && slot.rebuild).map((slot) => slot.rebuild!);
+    const pending = [...slots.values()].filter(matches).map((slot) => slot.initial?.scan ?? slot.rebuild).filter(Boolean);
     if (pending.length === 0) return;
-    await Promise.all(pending);
+    await Promise.allSettled(pending);
   }
 }
 
@@ -551,7 +558,7 @@ export function peekWarmEntityMentionIndex<T>(
   currentIdentity: () => EntityMentionIdentity,
 ): T | undefined {
   const existing = slots.get(scopeKey);
-  if (!existing) return undefined;
+  if (!existing || existing.initial) return undefined;
   if (!sameIdentity(existing.identity, currentIdentity())) return undefined;
   // SAFETY: the slot stores whatever index T this scope's resolver built;
   // sameIdentity above established the slot belongs to this scope's caller.
@@ -575,51 +582,23 @@ export async function resolveEntityMentionIndex<T>(options: {
    */
   loadServablePersisted?: () => { index: T; identity: EntityMentionIdentity } | null;
   abortSignal?: AbortSignal;
+  startup?: boolean;
 }): Promise<T> {
+  throwIfMentionAborted(options.abortSignal);
   const live = options.currentIdentity();
-  const existing = slots.get(options.scopeKey);
+  let existing = slots.get(options.scopeKey);
   if (!existing) {
     evictSameFamily(options.scopeKey);
     evictOldest(options.scopeKey);
     // Generations captured before the persisted read: a clear or family
     // eviction landing mid-read must not let the serve re-publish the files
     // it just invalidated, same rule as the buildFull path below.
-    const serveCaptured = captureDirGenerations(options.scopeKey);
-    const persisted = options.loadServablePersisted?.() ?? null;
-    if (
-      persisted &&
-      sameIdentity(persisted.identity, options.currentIdentity()) &&
-      generationsCurrent(serveCaptured)
-    ) {
-      publishDirGenerations(serveCaptured);
-      slots.set(options.scopeKey, {
-        scopeKey: options.scopeKey,
-        index: persisted.index,
-        identity: persisted.identity,
-        token: 0,
-        rebuild: null,
-        entityJob: null,
-        again: false,
-        followUps: 0,
-        currentIdentity: options.currentIdentity,
-        buildFull: options.buildFull,
-      });
-      return persisted.index;
-    }
-    noteRebuild(options.scopeKey);
     const captured = captureDirGenerations(options.scopeKey);
-    const started = options.currentIdentity();
-    const index = await options.buildFull(options.abortSignal);
-    // A clear or family eviction during this first scan must not publish it.
-    if (!generationsCurrent(captured)) return index;
-    publishDirGenerations(captured);
-    const ended = options.currentIdentity();
-    evictSameFamily(options.scopeKey);
-    evictOldest(options.scopeKey);
+    const persisted = options.loadServablePersisted?.() ?? null;
     const slot: Slot = {
       scopeKey: options.scopeKey,
-      index,
-      identity: sameIdentity(started, ended) ? ended : started,
+      index: undefined,
+      identity: live,
       token: 0,
       rebuild: null,
       entityJob: null,
@@ -628,9 +607,56 @@ export async function resolveEntityMentionIndex<T>(options: {
       currentIdentity: options.currentIdentity,
       buildFull: options.buildFull,
     };
-    slots.set(options.scopeKey, slot);
-    if (!sameIdentity(started, ended)) armRebuild(slot);
-    return index;
+    if (persisted && sameIdentity(persisted.identity, options.currentIdentity()) && generationsCurrent(captured)) {
+      publishDirGenerations(captured);
+      slot.index = persisted.index;
+      slot.identity = persisted.identity;
+      slots.set(options.scopeKey, slot);
+      return persisted.index;
+    }
+    noteRebuild(options.scopeKey);
+    const controller = new AbortController();
+    // Reserve the scope before starting I/O: a request and startup can arrive in either order.
+    const scan = Promise.resolve().then(() => options.buildFull(controller.signal)).then((index) => {
+      if (slots.get(slot.scopeKey) !== slot || !generationsCurrent(captured)) return index;
+      publishDirGenerations(captured);
+      slot.index = index;
+      const startupSignal = slot.initial?.startupSignal;
+      slot.initial = undefined;
+      if (!sameIdentity(live, options.currentIdentity())) armRebuild(slot, startupSignal);
+      return index;
+    }).finally(() => {
+      if (slot.initial && slots.get(slot.scopeKey) === slot) slots.delete(slot.scopeKey);
+    });
+    slot.initial = { scan, controller, waiters: 0 };
+    slots.set(slot.scopeKey, slot);
+    existing = slot;
+  }
+  const initial = existing.initial;
+  if (initial) {
+    if (options.startup) initial.startupSignal = options.abortSignal;
+    initial.waiters += 1;
+    const joinedAfterWrite = !options.startup && !sameIdentity(existing.identity, live);
+    try {
+      const index = await raceAbort(initial.scan, options.abortSignal, "entity recall aborted");
+      // The first scan may predate this waiter. Join its reconciliation before serving.
+      if (joinedAfterWrite) {
+        if (existing.rebuild) await raceAbort(existing.rebuild, options.abortSignal, "entity recall aborted");
+        return resolveEntityMentionIndex(options);
+      }
+      // SAFETY: all waiters for this scope share its builder's result type.
+      return index as T;
+    } finally {
+      // Only the last departing waiter may cancel a shared cold scan.
+      if (--initial.waiters === 0 && options.abortSignal?.aborted) {
+        if (existing.initial === initial && slots.get(existing.scopeKey) === existing) slots.delete(existing.scopeKey);
+        initial.controller.abort();
+      }
+    }
+  }
+  if (options.startup) {
+    // SAFETY: this exact scope already has a published index from the same resolver.
+    return existing.index as T;
   }
   existing.currentIdentity = options.currentIdentity;
   existing.buildFull = options.buildFull;
@@ -686,8 +712,8 @@ export async function resolveEntityMentionIndex<T>(options: {
   }
   if (existing.identity.mentionEpoch !== live.mentionEpoch) {
     armRebuild(existing);
-    return existing.index as T;
   }
+  // SAFETY: only this scope's builder or its validated persisted result populates the slot.
   return existing.index as T;
 }
 
