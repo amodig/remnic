@@ -118,8 +118,8 @@ const REPLACEMENT_PREFERENCE_CLAUSE_PATTERN =
 function replacementPreferenceClause(content: string): string | null {
   const match = REPLACEMENT_PREFERENCE_CLAUSE_PATTERN.exec(content);
   if (!match) return null;
-  const clause = content.slice(match.index + match[0].length).trim();
-  return clause.replace(/[.!?]+$/, "").trim().length > 0 ? clause : null;
+  // The lookahead already requires a preference verb at the start of the clause.
+  return content.slice(match.index + match[0].length).trim();
 }
 
 /**
