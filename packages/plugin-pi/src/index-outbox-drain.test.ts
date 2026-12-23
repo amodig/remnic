@@ -67,6 +67,31 @@ const queuedEntry = {
   messageHashes: ["hash-queued-earlier"],
 };
 
+test("shutdown joins durable removal but leaves an unanswered replay intact at its deadline", async () => {
+  const file = tmpOutboxPath();
+  const outbox = new ObserveOutbox(file);
+  const config = drainTestConfig(file);
+  const client = new RemnicClient(config);
+  await outbox.enqueue({ ...queuedEntry, replayNonce: "original" });
+  const before = fs.readFileSync(file, "utf8");
+  const sent = Promise.withResolvers<void>();
+  const ack = Promise.withResolvers<void>();
+  client.observe = async () => {
+    sent.resolve();
+    await ack.promise;
+    return { ok: true };
+  };
+  const drain = startObserveOutboxDrain({ notify: () => {} }, client, config, outbox, new Set());
+  await sent.promise;
+  await settleObserveOutboxDrain(outbox, 1);
+  assert.equal(fs.readFileSync(file, "utf8"), before, "the same retry key survives timeout");
+  const joined = settleObserveOutboxDrain(outbox);
+  ack.resolve();
+  await joined;
+  assert.equal(await new ObserveOutbox(file).size(), 0, "restart sees the acknowledgment");
+  await drain;
+});
+
 test("a live observe returns without waiting for a refused queued replay", async (t) => {
   const outboxPath = tmpOutboxPath();
   const config = drainTestConfig(outboxPath);

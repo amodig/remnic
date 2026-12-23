@@ -21,6 +21,7 @@ import remnicPiExtension, {
 import type { PiApi } from "./index.js";
 import type { RemnicPiConfig } from "./config.js";
 import { DEFAULT_CONFIG } from "./config.js";
+import { ObserveOutbox } from "./outbox.js";
 
 type TestPiEventHandler = Parameters<PiApi["on"]>[1];
 type TestPiCommandHandler = Parameters<PiApi["registerCommand"]>[1]["handler"];
@@ -1693,6 +1694,52 @@ test("session_shutdown preserves Pi branch entry identity before observing", asy
   assert.equal(rawContent.timestamp, 1710000000000);
 });
 
+test("503 and disconnect recovery preserve distinct turns across branch enrichment and restart", async (t) => {
+  const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "pi-replay-")), "queue.jsonl");
+  const config = {
+    ...baseConfig(), authToken: "test-token", observeOutboxPath: file, observeMaxRetries: 0,
+    statusEnabled: false, mcpToolsEnabled: false, recallEnabled: false,
+  };
+  const originalFetch = globalThis.fetch;
+  t.after(() => { globalThis.fetch = originalFetch; });
+  const requests: string[] = [];
+  let online = false;
+  globalThis.fetch = async (input, init) => {
+    if (String(input).endsWith("/engram/v1/observe")) {
+      requests.push(String(init?.body));
+      if (!online && requests.length === 3) throw new TypeError("fetch failed");
+      if (!online) return Response.json({ error: "capacity" }, { status: 503 });
+    }
+    return Response.json({ ok: true, namespace: "default" });
+  };
+  const turns = [1, 2, 3].map(timestamp => ({ timestamp, role: "assistant", content: "same text" }));
+  const ctx = { cwd: path.dirname(file), sessionManager: {
+    getSessionId: () => "writer",
+    getBranch: () => turns.map((message, id) => ({ id: `entry-${id}`, message: { ...message } })),
+  } };
+  const writer = makePiHarness();
+  await createRemnicPiExtension({ config })(writer.pi);
+  for (const message of turns.slice(0, 2)) await writer.emit("turn_end", { message }, ctx);
+  await writer.emit("session_shutdown", {}, ctx);
+  assert.equal(requests.length, 3);
+  assert.equal(new Set(requests).size, 3);
+  assert.equal(await new ObserveOutbox(file).size(), 3);
+  // Only the unseen tail should have needed a shutdown request.
+  assert.deepEqual(requests.map(body => JSON.parse(body).messages.map(
+    (message: { rawContent: { timestamp: number } }) => message.rawContent.timestamp,
+  )), [[1], [2], [3]]);
+
+  online = true;
+  for (const remaining of [2, 1, 0, 0]) {
+    const reader = makePiHarness();
+    await createRemnicPiExtension({ config })(reader.pi);
+    await reader.emit("session_start", {}, { sessionManager: { getSessionId: () => "reader" } });
+    await flushBackgroundChains();
+    assert.equal(await new ObserveOutbox(file).size(), remaining);
+  }
+  assert.deepEqual(requests.slice(3), requests.slice(0, 3), "same payload and idempotency key exactly once");
+});
+
 test("session_shutdown skips branch messages already observed at turn_end", async (t) => {
   const originalFetch = globalThis.fetch;
   const observeBodies: Array<Record<string, any>> = [];
@@ -2994,6 +3041,60 @@ test("mixed-shape catalogs dedupe onto one Pi-safe registration per tool", async
     ["remnic_recall"],
   );
 });
+
+test("OMP denies fresh and resumed children before any hook, command or outbox access", async (t) => {
+  const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "pi-isolation-")), "queue.jsonl");
+  const config = { ...baseConfig(), authToken: "test-token", observeOutboxPath: file };
+  const originalFetch = globalThis.fetch;
+  t.after(() => { globalThis.fetch = originalFetch; });
+  const calls: string[] = [];
+  globalThis.fetch = async (input, init) => {
+    calls.push(`${input} ${init?.body ?? ""}`);
+    return Response.json({ ok: true, context: "main-only", namespace: "default" });
+  };
+  const { pi, emit, runCommand } = makePiHarness();
+  const native = "mcp__remnic_recall";
+  let active = ["read", native];
+  pi.arktype = {};
+  pi.getActiveTools = () => active;
+  pi.setActiveTools = async names => { active = names; };
+  pi.registerTool = () => assert.fail("native MCP already owns the catalog");
+  await createRemnicPiExtension({ config })(pi);
+  assert.equal(calls.length, 0, "no discovery before identity is available");
+  const message = { role: "user", content: "synthetic" };
+  const sessionManager = { getSessionId: () => "shared", getBranch: () => [{ message }] };
+  const main = { cwd: path.dirname(file), sessionManager, agent: { kind: "main", name: "main" } };
+  await emit("session_start", {}, main);
+  const turn = { prompt: "test", systemPrompt: "" };
+  assert.deepEqual(await emit("before_agent_start", turn, main), { systemPrompt: "\n\nmain-only" });
+  await flushBackgroundChains();
+  assert.deepEqual(active, ["read", native]);
+  assert.equal(calls.some(call => call.includes("tools/list")), false);
+  calls.length = 0;
+  await new ObserveOutbox(file).enqueue({
+    sessionKey: "pi:other", cwd: "/tmp", messages: [{ role: "user", content: "pending" }], messageHashes: ["pending"],
+  });
+  const pending = fs.readFileSync(file, "utf8");
+  const reviewer = { kind: "sub", name: "pr-reviewer" };
+  const agents = [reviewer, reviewer, { kind: "sub", name: "task" }, { kind: "unknown" }, undefined];
+  for (const [i, agent] of agents.entries()) {
+    const child = { ...main, agent };
+    active = ["read", native, "remnic_memory_store"];
+    await emit("session_start", { reason: i === 1 ? "resume" : "startup" }, child);
+    assert.deepEqual(active, ["read"]);
+    assert.equal(await emit("before_agent_start", turn, child), undefined);
+    await emit("message_end", { message }, child);
+    await emit("turn_end", { message }, child);
+    await emit("session_before_compact", { preparation: {} }, child);
+    await runCommand("remnic-remember", "child", child);
+    assert.ok(await emit("tool_call", { toolName: native }, child));
+    await emit("session_shutdown", {}, child);
+  }
+  await flushBackgroundChains();
+  assert.deepEqual(calls, []);
+  assert.equal(fs.readFileSync(file, "utf8"), pending);
+});
+
 function baseConfig(): RemnicPiConfig {
   return {
     remnicDaemonUrl: "http://127.0.0.1:4318",
@@ -3201,18 +3302,20 @@ test("circuit breaker prevents context recall after a startup health probe timeo
 
 test("session_shutdown replays the branch even when the daemon breaker is tripped (#1626, review codex)", async (t) => {
   const originalFetch = globalThis.fetch;
-  const observeBodies: Array<Record<string, any>> = [];
+  const observeBodies: string[] = [];
+  let originalBody: string | undefined;
   let call = 0;
   globalThis.fetch = async (input, init) => {
     call += 1;
     if (String(input).endsWith("/engram/v1/observe")) {
+      originalBody ??= String(init?.body);
       // Fail the ENTIRE turn_end retry chain (1 initial + observeMaxRetries=2
       // retries = 3 calls) so the breaker actually trips; the next observe
       // (shutdown) then succeeds, proving shutdown bypasses the breaker.
       if (call <= 3) {
         throw new Error("The socket connection was closed unexpectedly.");
       }
-      observeBodies.push(JSON.parse(String(init?.body ?? "{}")));
+      observeBodies.push(String(init?.body));
     }
     return new Response(JSON.stringify({ ok: true }), { status: 200 });
   };
@@ -3247,11 +3350,9 @@ test("session_shutdown replays the branch even when the daemon breaker is trippe
   await emit("turn_end", { message }, ctx);
   assert.equal(observeBodies.length, 0, "turn_end observe failed and recorded nothing");
 
-  // shutdown runs while the breaker is in cooldown; forceAttempt must still
-  // replay the branch (the last chance to observe before teardown), and the
-  // successful contact then drains what turn_end queued.
+  // The queued request already covers the whole branch, including its retry identity.
   await emit("session_shutdown", {}, ctx);
-  assert.equal(observeBodies.length, 2, "shutdown bypassed the breaker, observed the branch, and drained the queue");
+  assert.deepEqual(observeBodies, [originalBody], "shutdown bypassed the breaker and replayed the original request once");
 });
 
 test("session_shutdown observe uses the general request budget, not the per-turn budget (review cursor)", async (t) => {

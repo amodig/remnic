@@ -1,6 +1,6 @@
 import type { RemnicClient, ObserveMessage, ObserveOptions } from "./client.js";
 import type { RemnicPiConfig } from "./config.js";
-import { hashObservedMessage, toObserveMessage } from "./messages.js";
+import { hashObservedMessage, observedMessageDedupeKey, toObserveMessage } from "./messages.js";
 import {
   classifyObserveFailure,
   ObserveOutboxLockBusyError,
@@ -28,8 +28,8 @@ export const MAX_OBSERVED_HASHES = 2000;
 /** Longest a session-start or shutdown replay attempt may take. */
 const STARTUP_DRAIN_ATTEMPT_MS = 3000;
 
-/** Longest the session_start hook waits for its replay before moving on. */
-const STARTUP_DRAIN_BUDGET_MS = 3000;
+/** Time allowed for a lifecycle hook to join outstanding replay work. */
+const DRAIN_BUDGET_MS = 3000;
 
 export function rememberObservedHash(observedHashes: Set<string>, hash: string): void {
   if (observedHashes.has(hash)) return;
@@ -102,7 +102,7 @@ export function skipLiveObservedReplayMessages(
 }
 
 export function liveReplayKey(message: ObserveMessage, sessionKey: string): string {
-  return hashObservedMessage(message, sessionKey, "live-replay");
+  return observedMessageDedupeKey(message, sessionKey) ?? hashObservedMessage(message, sessionKey, "live-replay");
 }
 
 export type CollectUnobservedBranchOptions = {
@@ -110,6 +110,8 @@ export type CollectUnobservedBranchOptions = {
   enrich: (entry: any) => any;
   liveObservedReplayKeys: Map<string, number>;
   liveObservedRawMessages?: WeakMap<object, RawObservation>;
+  pendingHashes?: () => Promise<Set<string>>;
+  observedHashes?: Set<string>;
   syncBudgetMs?: number;
 };
 
@@ -127,7 +129,7 @@ export type CollectUnobservedBranchOptions = {
  */
 export async function collectUnobservedBranchMessages(
   sessionKey: string,
-  branch: readonly any[],
+  branch: readonly { id?: unknown; message?: unknown }[],
   options: CollectUnobservedBranchOptions,
 ): Promise<unknown[]> {
   const { enrich, liveObservedRawMessages } = options;
@@ -135,13 +137,17 @@ export async function collectUnobservedBranchMessages(
   // can record a credit during the budget yields below, and that credit must
   // not suppress an earlier same-content entry the scan already retained.
   const liveObservedReplayKeys = new Map(options.liveObservedReplayKeys);
+  // A queued batch may finish draining during this read. Include its delivered
+  // hashes too, spending each identity only once even if both snapshots contain it.
+  const known = await options.pendingHashes?.() ?? new Set<string>();
+  for (const hash of options.observedHashes ?? []) known.add(hash);
   const syncBudgetMs = options.syncBudgetMs ?? OBSERVE_SYNC_BUDGET_MS;
   const unobserved: unknown[] = [];
   let sliceStart = Date.now();
   // Pass 1 — identity-cursor hits. A live delivery spends its own linked
   // replay-key credit here, before pass 2's replay-key fallback can take it
   // for a same-content entry that was never delivered (#3855 review).
-  const replayCandidates: unknown[] = [];
+  const replayCandidates: { message?: unknown }[] = [];
   for (const entry of branch) {
     // Budget check on EVERY iteration: skip paths (identity hits, enrich drops,
     // replay dedupe) dominate a large branch just like the parse path, so they
@@ -157,7 +163,10 @@ export async function collectUnobservedBranchMessages(
       // one observation suppresses exactly one branch entry. Without this the
       // identity skip leaves the credit for a same-content lookalike, which is
       // then wrongly skipped and lost (review).
-      if (observation.replayKey) consumeLiveObservedReplayKey(liveObservedReplayKeys, observation.replayKey);
+      if (observation.replayKey) {
+        known.delete(observation.replayKey);
+        consumeLiveObservedReplayKey(liveObservedReplayKeys, observation.replayKey);
+      }
       continue;
     }
     replayCandidates.push(entry);
@@ -170,9 +179,14 @@ export async function collectUnobservedBranchMessages(
     }
     const enriched = enrich(entry);
     if (enriched === null || enriched === undefined) continue;
-    if (liveObservedReplayKeys.size > 0) {
-      const message = toObserveMessage(enriched);
-      if (message && consumeLiveObservedReplayKey(liveObservedReplayKeys, liveReplayKey(message, sessionKey))) continue;
+    if (liveObservedReplayKeys.size || known.size) {
+      // Match the live identity before branch enrichment adds a higher-priority entryId.
+      const message = toObserveMessage(entry?.message);
+      if (message) {
+        const key = liveReplayKey(message, sessionKey);
+        const credited = consumeLiveObservedReplayKey(liveObservedReplayKeys, key);
+        if (known.delete(key) || credited) continue;
+      }
     }
     unobserved.push(enriched);
   }
@@ -244,8 +258,9 @@ export async function drainObserveOutbox(
         if (hash !== null) rememberObservedHash(target.observedHashes, hash);
       }
       if (target.liveObservedReplayKeys) {
-        for (const message of entry.messages) {
-          rememberLiveObservedReplayKey(target.liveObservedReplayKeys, liveReplayKey(message, entry.sessionKey));
+        for (const [i, message] of entry.messages.entries()) {
+          const key = entry.messageHashes[i] ?? liveReplayKey(message, entry.sessionKey);
+          rememberLiveObservedReplayKey(target.liveObservedReplayKeys, key);
         }
       }
     }
@@ -346,15 +361,22 @@ function maybeCoalescedDrain(outbox: ObserveOutbox, config: RemnicPiConfig, begi
     .then((due) => (due ? beginDrain() : Promise.resolve()));
 }
 
-/** Resolves when every background drain started for this outbox has finished. */
-export async function settleObserveOutboxDrain(outbox: ObserveOutbox): Promise<void> {
+/** Include the durable removal after the response, even when shutdown has no new turns. */
+export async function settleObserveOutboxDrain(outbox: ObserveOutbox, budgetMs = DRAIN_BUDGET_MS): Promise<void> {
   const running = inFlightDrains.get(outbox);
-  if (running) await Promise.all([...running]);
+  if (!running?.size) return;
+  const { promise: deadline, resolve } = Promise.withResolvers<void>();
+  const timer = setTimeout(resolve, budgetMs);
+  try {
+    await Promise.race([Promise.all([...running]), deadline]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 /**
  * Session-start replay: one bounded attempt that can neither reject the `session_start`
- * hook nor hold it past `STARTUP_DRAIN_BUDGET_MS`. The drain has its own catch (via
+ * hook nor hold it past `DRAIN_BUDGET_MS`. The drain has its own catch (via
  * startObserveOutboxDrain); if it is still running at the deadline (a locked outbox file,
  * a hanging daemon) the hook moves on and the drain finishes in the background.
  */
@@ -367,13 +389,6 @@ export async function drainObserveOutboxAtStartup(
   liveObservedReplayKeys?: Map<string, number>,
   stateForSession?: (sessionKey: string) => OutboxDrainTarget | undefined,
 ): Promise<void> {
-  const drain = startObserveOutboxDrain(session, client, config, outbox, observedHashes, liveObservedReplayKeys, true, stateForSession);
-  const { promise: deadline, resolve } = Promise.withResolvers<void>();
-  const timer = setTimeout(resolve, STARTUP_DRAIN_BUDGET_MS);
-  timer.unref();
-  try {
-    await Promise.race([drain, deadline]);
-  } finally {
-    clearTimeout(timer);
-  }
+  void startObserveOutboxDrain(session, client, config, outbox, observedHashes, liveObservedReplayKeys, true, stateForSession);
+  await settleObserveOutboxDrain(outbox);
 }
