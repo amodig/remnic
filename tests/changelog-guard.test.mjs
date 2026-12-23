@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
+import { parse } from "yaml";
 
 import { validateChangelogPatch } from "../scripts/changelog-guard.mjs";
 
@@ -70,11 +71,12 @@ Intro text.
   assert.deepEqual(verdict.invalidNew, [7]);
 });
 
-test("changelog guard workflow runs from the trusted target context", async () => {
+test("changelog guard runs read-only on ordinary pull requests", async () => {
   const workflow = await readFile(".github/workflows/changelog-guard.yml", "utf8");
 
-  assert.match(workflow, /\non:\n  pull_request_target:/);
-  assert.doesNotMatch(workflow, /\n  pull_request:\n/);
+  const { on, permissions } = parse(workflow);
+  assert.deepEqual(Object.keys(on), ["pull_request"]);
+  assert.deepEqual(permissions, { contents: "read", "pull-requests": "read" });
   assert.doesNotMatch(workflow, /actions\/checkout/);
 });
 
