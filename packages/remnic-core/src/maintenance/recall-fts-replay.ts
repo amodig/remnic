@@ -1,41 +1,61 @@
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
+import { hostname } from "node:os";
 import path from "node:path";
 import { mentionPathHash } from "../entity-mention-epoch.js";
-import { resolveSafeStoragePath } from "../storage-paths.js";
+import { resolveSafeStoragePath, storagePathHash } from "../storage-paths.js";
+import { isErrnoCode } from "../utils/errno.js";
 import type { StorageManager } from "../storage.js";
 import type { MemoryFile } from "../types.js";
 
 // A scheduled rebuild runs in a different process. Each scan owns its own
 // short-lived, offline-sync-excluded log; never spool paths or memory text.
-const prefix = "memory-projection.sqlite-replay-";
+const prefix = `memory-projection.sqlite-replay-${storagePathHash(hostname())}-`;
 const maxBytes = 1024 * 1024;
 
-export function recordRecallChange(dir: string, version: number, file?: string): void {
-  const state = path.join(dir, "state");
+// A scheduler timeout can SIGKILL the worker before its finally block runs.
+// Only ESRCH proves the local owner is gone. Never age out a slow live scan.
+function visitReplayLogs(state: string, append?: (log: string) => void): void {
   try {
     for (const name of fs.readdirSync(state)) {
       if (!name.startsWith(prefix)) continue;
+      const owner = /^([1-9]\d{0,9})-[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.exec(name.slice(prefix.length));
+      if (!owner) continue;
       const log = path.join(state, name);
-      if (fs.realpathSync(log) !== path.resolve(log)) continue;
-      const fd = fs.openSync(log, fs.constants.O_WRONLY | fs.constants.O_APPEND | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+      if (!fs.lstatSync(log, { throwIfNoEntry: false })?.isFile() || fs.realpathSync(log) !== path.resolve(log)) continue;
       try {
-        const stat = fs.fstatSync(fd);
-        if (!stat.isFile() || stat.nlink !== 1 || stat.size >= maxBytes) continue;
-        fs.writeSync(fd, `${version}:${file ? mentionPathHash(dir, file) : "-"}\n`);
-      } finally {
-        fs.closeSync(fd);
+        process.kill(Number(owner[1]), 0);
+      } catch (error) {
+        if (isErrnoCode(error, "ESRCH")) {
+          fs.rmSync(log, { force: true });
+          continue;
+        }
       }
+      append?.(log);
     }
   } catch {
     // Missing records make the projection stale, never fail a durable memory write.
   }
 }
 
+export function recordRecallChange(dir: string, version: number, file?: string): void {
+  visitReplayLogs(path.join(dir, "state"), log => {
+    const fd = fs.openSync(log, fs.constants.O_WRONLY | fs.constants.O_APPEND | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+    try {
+      const stat = fs.fstatSync(fd);
+      if (!stat.isFile() || stat.nlink !== 1 || stat.size >= maxBytes) return;
+      fs.writeSync(fd, `${version}:${file ? mentionPathHash(dir, file) : "-"}\n`);
+    } finally {
+      fs.closeSync(fd);
+    }
+  });
+}
+
 export async function beginRecallReplay(dir: string) {
   const state = await resolveSafeStoragePath(dir, "state");
   fs.mkdirSync(state, { recursive: true });
-  const log = path.join(state, prefix + randomUUID());
+  visitReplayLogs(state);
+  const log = path.join(state, `${prefix}${process.pid}-${randomUUID()}`);
   const fd = fs.openSync(log, "wx+", 0o600);
   return {
     close() {

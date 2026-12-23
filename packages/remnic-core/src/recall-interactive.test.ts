@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { execFileSync } from "node:child_process";
+import { mkdtemp, readdir, rm } from "node:fs/promises";
 import { request, type IncomingMessage } from "node:http";
 import { json } from "node:stream/consumers";
 import { tmpdir } from "node:os";
@@ -9,6 +10,7 @@ import { EngramAccessHttpServer } from "./access-http.js";
 import { EngramAccessService, type EngramAccessRecallResponse } from "./access-service.js";
 import { parseConfig } from "./config.js";
 import { rebuildMemoryProjection } from "./maintenance/rebuild-memory-projection.js";
+import { beginRecallReplay } from "./maintenance/recall-fts-replay.js";
 import { getMemoryProjectionPath } from "./memory-projection-store.js";
 import { Orchestrator } from "./orchestrator.js";
 import { indexMemoriesBatchAsync } from "./temporal-index.js";
@@ -356,6 +358,25 @@ test("interactive FTS ranks a selective OR hit ahead of a full page of weak matc
   const { result } = await recall("Barcode Malachite trilogy missingterm");
   assert.ok(result.sourcesUsed.includes("local_fts5"));
   assert.deepEqual(result.memoryIds, [id]);
+});
+
+test("replay reclaims a terminated worker's log without disturbing an active rebuild", async t => {
+  const { memoryDir, orchestrator } = await fixture(t);
+  const logs = async () => (await readdir(path.join(memoryDir, "state")))
+    .filter(name => name.startsWith("memory-projection.sqlite-replay-"));
+  const live = await beginRecallReplay(memoryDir);
+  t.after(() => live.close());
+  const active = await logs();
+  assert.equal(active.length, 1);
+  // Exit without close(), as when the scheduler terminates a stuck worker.
+  execFileSync(process.execPath, [
+    "--import", "tsx", "--input-type=module", "-e",
+    "const { beginRecallReplay } = await import(process.argv[1]); await beginRecallReplay(process.argv[2]);",
+    new URL("./maintenance/recall-fts-replay.js", import.meta.url).href, memoryDir,
+  ]);
+  assert.equal((await logs()).length, 2);
+  await orchestrator.storage.writeMemory("fact", "Keep the active rebuild current");
+  assert.deepEqual(await logs(), active);
 });
 
 test("full projection replays peer writes after the hot scan but never certifies a gap", async t => {
