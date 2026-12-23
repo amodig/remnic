@@ -20,7 +20,7 @@
 import { readdir, stat, unlink } from "node:fs/promises";
 import path from "node:path";
 import { SmartBuffer } from "../buffer.js";
-import { resolveIndexingCapabilities, resolveLocalLlmCapabilities, resolveMemoryLifecycleCapabilities, resolveNamespaceCapabilities, resolveQmdCapabilities, resolveRecallAuxiliaryCapabilities, resolveUtilityLearningCapabilities } from "../capabilities.js";
+import { resolveConsolidationCapabilities, resolveIndexingCapabilities, resolveLocalLlmCapabilities, resolveMemoryLifecycleCapabilities, resolveNamespaceCapabilities, resolveQmdCapabilities, resolveRecallAuxiliaryCapabilities, resolveUtilityLearningCapabilities } from "../capabilities.js";
 import { CompoundingEngine } from "../compounding/engine.js";
 import type { ConversationIndexBackend } from "../conversation-index/backend.js";
 import type { CorrectionService } from "../correction/correction-service.js";
@@ -39,6 +39,7 @@ import { PolicyRuntimeManager, type RuntimePolicyValues } from "../policy-runtim
 import { LastRecallStore, RecallHandleHistoryStore, TierMigrationStatusStore } from "../recall-state.js";
 import { RelevanceStore } from "../relevance.js";
 import { NoopSearchBackend } from "../search/noop-backend.js";
+import { warmPreferenceCache } from "./compounding-recall-sections.js";
 import { StartupSearchSyncRunner } from "./startup-search-sync.js";
 import type { RecallSectionCoordinator } from "./recall-section-coordinator.js";
 import type { SearchBackend } from "../search/port.js";
@@ -852,7 +853,11 @@ export class OrchestratorInitCoordinator {
         })(),
       );
     }
-    cacheWarmups.push(this.deps.storage.readAllMemories().then(() => {}).catch(() => {}));
+    const { config, storage, recallSectionCoordinator } = this.deps;
+    const warmPreferences = resolveConsolidationCapabilities(config).irc && storage.isHotCacheEnabled() &&
+      recallSectionCoordinator.isRecallSectionEnabled("preferences");
+    cacheWarmups.push((warmPreferences ? warmPreferenceCache(storage, config, signal) : storage.readAllMemories())
+      .then(() => {}).catch(() => {}));
     cacheWarmups.push(this.deps.storage.readAllEntityFiles().then(() => {}).catch(() => {}));
     await Promise.all(cacheWarmups);
     if (signal.aborted || !this.isCurrentStartupEpoch(epoch)) return;

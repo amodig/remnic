@@ -10,9 +10,11 @@ import {
   type ConsolidatedPreference,
   type PreferenceConsolidationOptions,
 } from "../compounding/preference-consolidator.js";
+import { indexedPreferences } from "../compounding/preference-index.js";
 import { log } from "../logger.js";
 import { createRecallSectionMetricRecorder } from "../recall-qos.js";
-import type { StorageManager } from "../storage.js";
+import type { PluginConfig } from "../types.js";
+import { StorageManager } from "../storage.js";
 import type { RecallInternalDeps } from "./recall-internal-deps.js";
 
 type RecordRecallSectionMetric = ReturnType<
@@ -103,11 +105,7 @@ export async function buildIrcPreferencesRecallSection(
     });
     return null;
   }
-  let preferences = await readConsolidatedPreferences(profileStorages, {
-    maxPreferences: config.ircMaxPreferences,
-    includeCorrections: config.ircIncludeCorrections,
-    minConfidence: config.ircMinConfidence,
-  });
+  let preferences = await readConsolidatedPreferences(profileStorages, preferenceOptions(config));
   if (resolveConversationContextCapabilities(config).cmcBehaviorLearning) {
     preferences = await augmentWithCausalPreferences(preferences, {
       memoryDir: config.memoryDir,
@@ -139,7 +137,36 @@ export const PREFERENCE_REFRESH_MS = 5 * 60_000;
 type PreferenceStorage = Pick<
   StorageManager,
   "dir" | "hotCacheKeyId" | "isHotCacheEnabled" | "getMemoryStatusVersion" | "readAllMemories"
->;
+> & Partial<Pick<StorageManager, "getMemoryCorpusVersion">>;
+
+function preferenceOptions(config: PluginConfig): PreferenceConsolidationOptions {
+  return {
+    maxPreferences: config.ircMaxPreferences,
+    includeCorrections: config.ircIncludeCorrections,
+    minConfidence: config.ircMinConfidence,
+  };
+}
+
+function preferenceKey(storages: PreferenceStorage[], options: PreferenceConsolidationOptions): string {
+  return JSON.stringify([storages.map(s => [s.dir, s.hotCacheKeyId()]), options]);
+}
+
+function preferenceVersion(storages: PreferenceStorage[]): string {
+  return storages.map(s => `${s.getMemoryStatusVersion()}:${s.getMemoryCorpusVersion?.()}`).join(",");
+}
+
+/** Seed only the scanned root. Never stamp a racing write or key change as current. */
+export async function warmPreferenceCache(storage: StorageManager, config: PluginConfig, signal: AbortSignal): Promise<void> {
+  const options = preferenceOptions(config);
+  const key = preferenceKey([storage], options);
+  const statusVersion = preferenceVersion([storage]);
+  const memories = await storage.readAllMemories({ abortSignal: signal });
+  if (signal.aborted || !storage.isHotCacheEnabled() || key !== preferenceKey([storage], options) ||
+      statusVersion !== preferenceVersion([storage])) return;
+  const preferences = await indexedPreferences([storage], options, { store: storage, memories });
+  if (signal.aborted || key !== preferenceKey([storage], options) || statusVersion !== preferenceVersion([storage])) return;
+  preferencesByKey.set(key, { preferences, loadedAt: Date.now(), statusVersion, refresh: null });
+}
 
 interface PreferenceEntry {
   preferences: ConsolidatedPreference[];
@@ -150,7 +177,7 @@ interface PreferenceEntry {
 
 const preferencesByKey = new Map<string, PreferenceEntry>();
 /**
- * Cold or status-moved reads in flight, keyed by cache key plus the memory-status version the read started
+ * Cold or status-moved reads in flight, keyed by cache key plus the corpus and status versions the read started
  * under. Recalls that miss while one is running wait for it instead of each re-reading the whole corpus
  * (a read takes tens of seconds on a large store, and a burst of recalls multiplied that load). A recall that
  * sees a newer status version never joins an older read, so a deletion cannot be missed.
@@ -161,6 +188,13 @@ async function consolidateFrom(
   storages: PreferenceStorage[],
   options: PreferenceConsolidationOptions,
 ): Promise<ConsolidatedPreference[]> {
+  if (storages.every(storage => storage instanceof StorageManager) && storages.every(storage => storage.isHotCacheEnabled())) {
+    try {
+      return await indexedPreferences(storages, options);
+    } catch {
+      // A racing file or failed enumeration leaves the authoritative scan in charge.
+    }
+  }
   const memoryGroups = await Promise.all(storages.map((storage) => storage.readAllMemories()));
   return consolidatePreferences(memoryGroups.flat(), options).preferences;
 }
@@ -168,11 +202,10 @@ async function consolidateFrom(
 /**
  * Preferences come from the whole corpus but change slowly, and a corpus
  * re-read takes tens of seconds on a large store. Recall waits for the
- * consolidation only the first time and after a deletion or status change
- * (the memory-status version moved), so a removed or superseded preference
+ * consolidation only the first time and after a corpus or status change, so a removed or superseded preference
  * never reaches a prompt. Otherwise it gets the last result at once, and a
  * result older than {@link PREFERENCE_REFRESH_MS} starts one background
- * rebuild for new memories (#3752). The key includes each store's
+ * refresh for out-of-band edits (#3752). The key includes each store's
  * secure-store key identity, so a locked store never receives preferences
  * that another key decrypted. A store with the hot-memories cache turned off
  * (`hotMemoriesCacheEnabled=false`) keeps the uncached behavior: every recall
@@ -186,11 +219,8 @@ export async function readConsolidatedPreferences(
   if (storages.some((storage) => !storage.isHotCacheEnabled())) {
     return consolidateFrom(storages, options);
   }
-  const key = JSON.stringify([
-    storages.map((storage) => [storage.dir, storage.hotCacheKeyId()]),
-    options,
-  ]);
-  const statusOf = () => storages.map((storage) => storage.getMemoryStatusVersion()).join(",");
+  const key = preferenceKey(storages, options);
+  const statusOf = () => preferenceVersion(storages);
   const statusVersion = statusOf();
   const entry = preferencesByKey.get(key);
   if (!entry || entry.statusVersion !== statusVersion) {
@@ -201,18 +231,18 @@ export async function readConsolidatedPreferences(
     const build = (async () => {
       let version = startedUnder;
       let preferences = await consolidateFrom(storages, options);
+      if (key !== preferenceKey(storages, options)) return [];
       const after = statusOf();
       if (after !== version) {
         // A newer read may already have built the entry for this version while this one was slow: use
         // it rather than read the corpus again, and do not overwrite it with an older read's result.
         const newer = preferencesByKey.get(key);
         if (newer && newer.statusVersion === after) return newer.preferences;
-        // A deletion or status change landed during the read: read once more so
-        // this answer reflects it. A change during the second read leaves the
-        // entry keyed to the older version, so the next recall rebuilds again.
+        // Retry one racing change; under sustained churn omit this optional section.
         version = after;
         preferences = await consolidateFrom(storages, options);
       }
+      if (key !== preferenceKey(storages, options) || version !== statusOf()) return [];
       preferencesByKey.set(key, { preferences, loadedAt: Date.now(), statusVersion: version, refresh: null });
       return preferences;
     })();
@@ -226,7 +256,9 @@ export async function readConsolidatedPreferences(
   if (entry.refresh === null && now - entry.loadedAt >= PREFERENCE_REFRESH_MS) {
     entry.refresh = (async () => {
       try {
-        entry.preferences = await consolidateFrom(storages, options);
+        const refreshed = await consolidateFrom(storages, options);
+        if (key !== preferenceKey(storages, options) || statusVersion !== statusOf()) return;
+        entry.preferences = refreshed;
         entry.loadedAt = Date.now();
       } catch (err) {
         log.debug(`preferences refresh failed (previous result kept): ${err}`);

@@ -1,4 +1,5 @@
-import { stat } from "node:fs/promises";
+import { lstat } from "node:fs/promises";
+import { formatStorageFileStamp } from "../storage-paths.js";
 import {
   getCachedMemories,
   getHotCacheEntry,
@@ -60,6 +61,15 @@ export async function publishCorpusAfterScan(
   setCachedMemories(host.dir, memories, version, keyId, host.hotCacheTtlMs(), snapshot, reuseLoadedAt);
 }
 
+async function fileStat(file: string): Promise<HotCacheStatEntry> {
+  const st = await lstat(file, { bigint: true });
+  return { mtimeMs: Number(st.mtimeNs) / 1e6, size: Number(st.size), token: formatStorageFileStamp(st) };
+}
+
+function sameFile(a: HotCacheStatEntry, b: HotCacheStatEntry): boolean {
+  return a.size === b.size && a.mtimeMs === b.mtimeMs;
+}
+
 /**
  * COS-825: read one memory file for a snapshot-bearing scan. Stats before and
  * after the read: only a read that no write straddled yields a stat entry for
@@ -71,7 +81,7 @@ export async function readWithStableStat(
   fullPath: string,
   snapshot: HotCacheStatsSnapshot | undefined,
   read: () => Promise<string>,
-): Promise<{ raw: string; stat: { mtimeMs: number; size: number } } | null> {
+): Promise<{ raw: string; stat: HotCacheStatEntry } | null> {
   if (!snapshot) return { raw: await read(), stat: { mtimeMs: 0, size: 0 } };
   // One retry when a write straddled the read: the retried read pairs fresh
   // content with a fresh stat, so the file stays in the corpus instead of
@@ -80,15 +90,14 @@ export async function readWithStableStat(
   for (let attempt = 0; attempt < 2; attempt++) {
     let before: HotCacheStatEntry;
     try {
-      const st = await stat(fullPath);
-      before = { mtimeMs: st.mtimeMs, size: st.size };
+      before = await fileStat(fullPath);
     } catch {
       return null;
     }
     const raw = await read();
     try {
-      const st = await stat(fullPath);
-      if (st.mtimeMs === before.mtimeMs && st.size === before.size) {
+      const after = await fileStat(fullPath);
+      if (sameFile(after, before) && after.token === before.token) {
         return { raw, stat: before };
       }
     } catch {
@@ -133,11 +142,10 @@ export async function reuseUnchangedMemory(
   const cached = reuse.memories.get(fullPath);
   if (!cached) return null;
   try {
-    const first = await stat(fullPath);
-    if (first.mtimeMs !== stamp.mtimeMs || first.size !== stamp.size) return null;
-    const second = await stat(fullPath);
-    if (second.mtimeMs !== stamp.mtimeMs || second.size !== stamp.size) return null;
-    snapshot.set(fullPath, { mtimeMs: second.mtimeMs, size: second.size });
+    if (!sameFile(await fileStat(fullPath), stamp)) return null;
+    if (!sameFile(await fileStat(fullPath), stamp)) return null;
+    // Reuse is TTL-bound. Never certify old bytes with a newer strong token.
+    snapshot.set(fullPath, stamp);
     reuse.reused += 1;
     return cached;
   } catch {
@@ -183,8 +191,7 @@ export async function serveHotMemoriesValidated(host: HotCacheHost, abortSignal?
     const snap = entry.stats.get(cachedPath);
     if (!snap) return null;
     try {
-      const st = await stat(cachedPath);
-      if (st.mtimeMs !== snap.mtimeMs || st.size !== snap.size) return null;
+      if (!sameFile(await fileStat(cachedPath), snap)) return null;
     } catch {
       return null;
     }
