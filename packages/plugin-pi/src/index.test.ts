@@ -1740,6 +1740,38 @@ test("503 and disconnect recovery preserve distinct turns across branch enrichme
   assert.deepEqual(requests.slice(3), requests.slice(0, 3), "same payload and idempotency key exactly once");
 });
 
+test("shutdown retries a queued 503 with its original key even when the breaker stayed closed", async (t) => {
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "pi-shutdown-503-"));
+  const file = path.join(cwd, "queue.jsonl");
+  const config = {
+    ...baseConfig(), authToken: "test-token", observeOutboxPath: file, observeMaxRetries: 0,
+    statusEnabled: false, mcpToolsEnabled: false, recallEnabled: false,
+  };
+  const requests: string[] = [];
+  const originalFetch = globalThis.fetch;
+  t.after(() => { globalThis.fetch = originalFetch; });
+  globalThis.fetch = async (input, init) => {
+    if (String(input).endsWith("/engram/v1/observe")) {
+      requests.push(String(init?.body));
+      if (requests.length === 1) return Response.json({ error: "capacity" }, { status: 503 });
+    }
+    return Response.json({ ok: true });
+  };
+  const message = { timestamp: 1, role: "assistant", content: "final turn" };
+  const ctx = { cwd, sessionManager: {
+    getSessionId: () => "writer",
+    getBranch: () => [{ id: "entry-1", message: { ...message } }],
+  } };
+  const { pi, emit } = makePiHarness();
+  await createRemnicPiExtension({ config })(pi);
+  await emit("turn_end", { message }, ctx);
+  assert.equal(await new ObserveOutbox(file).size(), 1);
+  await emit("session_shutdown", {}, ctx);
+  assert.equal(requests.length, 2);
+  assert.equal(requests[1], requests[0]);
+  assert.equal(await new ObserveOutbox(file).size(), 0);
+});
+
 test("session_shutdown skips branch messages already observed at turn_end", async (t) => {
   const originalFetch = globalThis.fetch;
   const observeBodies: Array<Record<string, any>> = [];
@@ -3095,6 +3127,10 @@ test("OMP denies fresh and resumed children before any hook, command or outbox a
   assert.equal(fs.readFileSync(file, "utf8"), pending);
 });
 
+// A mocked shutdown must never drain another test's queue or the user's real Pi outbox.
+const testOutboxes = fs.mkdtempSync(path.join(os.tmpdir(), "pi-test-outboxes-"));
+test.after(() => fs.rmSync(testOutboxes, { recursive: true, force: true }));
+
 function baseConfig(): RemnicPiConfig {
   return {
     remnicDaemonUrl: "http://127.0.0.1:4318",
@@ -3103,6 +3139,7 @@ function baseConfig(): RemnicPiConfig {
     recallBudgetChars: 12000,
     recallEnabled: true,
     observeEnabled: true,
+    observeOutboxPath: path.join(testOutboxes, `${crypto.randomUUID()}.jsonl`),
     observeSkipExtraction: false,
     compactionEnabled: true,
     mcpToolsEnabled: true,

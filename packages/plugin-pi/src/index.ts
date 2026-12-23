@@ -376,8 +376,8 @@ export function createRemnicPiExtension(options: RemnicPiExtensionOptions = {}) 
         });
         if (unobservedBranchMessages.length > 0) {
           await observeMessagesForSession(session, client, unobservedBranchMessages, state.observedHashes, state.liveObservedReplayKeys, config, true, observeOutbox, state, recallTimeoutBreaker, sessionStates);
-        } else if (observeOutbox && !client.isReachable()) {
-          // Give a disconnected live turn its last chance under the queued key, not a new branch nonce.
+        } else if (observeOutbox) {
+          // A capacity refusal queues the turn without tripping the connectivity breaker.
           void startObserveOutboxDrain(session, client, config, observeOutbox, state.observedHashes, state.liveObservedReplayKeys, true, key => sessionStates.get(key));
         }
         if (observeOutbox) await settleObserveOutboxDrain(observeOutbox);
