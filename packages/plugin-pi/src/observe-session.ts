@@ -92,7 +92,7 @@ export async function observeMessagesForSession(
     for (const hash of pendingHashes) rememberObservedHash(observedHashes, hash);
     if (liveObservedReplayKeys || liveObservedRawMessages) {
       for (let i = 0; i < sendMessages.length; i += 1) {
-        const replayKey = liveReplayKey(sendMessages[i], session.sessionKey);
+        const replayKey = liveReplayKey(messages[i], session.sessionKey);
         if (liveObservedReplayKeys) rememberLiveObservedReplayKey(liveObservedReplayKeys, replayKey);
         if (liveObservedRawMessages) rememberLiveObservedRawMessage(liveObservedRawMessages, rawByMessage[i], replayKey);
       }
@@ -102,9 +102,7 @@ export async function observeMessagesForSession(
     // handling, so it can neither delay this hook nor turn a delivered live turn
     // into a failed (and re-queued) one.
     if (outbox && config) {
-      const drain = startObserveOutboxDrain(session, client, config, outbox, observedHashes, liveObservedReplayKeys, forceAttempt === true, sessionStates && ((key) => sessionStates.get(key)));
-      // Shutdown is the last chance before teardown: wait for one bounded pass (it never rejects).
-      if (forceAttempt) await drain;
+      void startObserveOutboxDrain(session, client, config, outbox, observedHashes, liveObservedReplayKeys, forceAttempt, sessionStates && ((key) => sessionStates.get(key)));
     }
   } catch (err) {
     if (config && err instanceof Error && isDaemonUnreachableError(err)) client.markUnreachable(config.daemonCooldownMs);
@@ -120,6 +118,11 @@ export async function observeMessagesForSession(
         { sessionKey: session.sessionKey, cwd: session.cwd, messages: sendMessages, messageHashes, replayNonce, principal: config?.principal, destination: config?.remnicDaemonUrl },
         (message, level) => session.notify(message, level),
       );
+      if (liveObservedRawMessages) {
+        for (const [i, raw] of rawByMessage.entries()) {
+          rememberLiveObservedRawMessage(liveObservedRawMessages, raw, liveReplayKey(messages[i], session.sessionKey));
+        }
+      }
     } catch (enqueueErr) {
       // A lock timeout or write failure must not lose the turn silently.
       session.notify(

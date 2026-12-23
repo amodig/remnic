@@ -39,12 +39,18 @@ import {
   collectUnobservedBranchMessages,
   drainObserveOutboxAtStartup,
   rememberObservedHash,
+  settleObserveOutboxDrain,
+  startObserveOutboxDrain,
   type RawObservation,
 } from "./observe-flow.js";
 export type { DaemonProbeResult } from "./status-label.js";
 export { isDaemonUnreachableError } from "./client.js";
 
 export type PiApi = {
+  arktype?: unknown;
+  getActiveTools?(): string[];
+  getAllTools?(): { name: string }[];
+  setActiveTools?(names: string[]): Promise<void>;
   on(event: string, handler: (event: any, ctx: any) => unknown | Promise<unknown>): void;
   registerCommand(name: string, options: { description?: string; handler: (args: string, ctx: any) => Promise<void> }): void;
   registerTool(tool: Record<string, unknown>): void;
@@ -112,6 +118,14 @@ function isRecallProducingToolName(serverToolName: string): boolean {
 type NotifyLevel = "info" | "success" | "warning" | "error";
 type NotifyFn = (message: string, level: NotifyLevel) => void;
 
+type PiHostContext = {
+  agent?: { kind: string; name: string };
+  cwd?: string;
+  hasUI?: boolean;
+  ui?: object;
+  compact?: () => void;
+};
+
 export type PiContextSnapshot = {
   sessionKey: string;
   cwd: string;
@@ -141,6 +155,19 @@ export function resetProcessRecallBreakerForTest(
   config: Pick<RemnicPiConfig, "remnicDaemonUrl" | "namespace" | "authToken" | "recallTimeoutThreshold" | "recallTimeoutWindow">,
 ): void {
   PROCESS_SCOPED_RECALL_BREAKERS.delete(recallTimeoutBreakerCacheKey(config));
+}
+
+// OMP injects its schema builder at factory time, but only supplies trusted identity on events.
+function allowsRemnic(ctx: PiHostContext, pi?: PiApi): boolean {
+  return safeRead(() => {
+    const agent = ctx?.agent;
+    if (agent === undefined) return !pi || !("arktype" in pi);
+    return agent?.kind === "main" && agent.name === "main";
+  }, false);
+}
+
+function isRemnicTool(name: string): boolean {
+  return name.startsWith("mcp__remnic_") || matchRemnicMcpToolName(name) !== null;
 }
 
 export function createRemnicPiExtension(options: RemnicPiExtensionOptions = {}) {
@@ -173,15 +200,33 @@ export function createRemnicPiExtension(options: RemnicPiExtensionOptions = {}) 
     // written during load and flush them once the runtime is live (the first
     // session_start). COS-487.
     const loadPhase = createLoadPhaseEntryQueue(pi);
-    const ensureMcpTools = createMcpRegistration((registered) =>
-      config.mcpToolsEnabled && config.authToken
-        ? registerMcpTools(pi, client, config, recallTimeoutBreaker, sessionStates, registered, loadPhase.append)
-        : Promise.resolve(true),
-    );
+    const omp = "arktype" in pi;
+    const ensureMcpTools = createMcpRegistration(async (registered) => {
+      if (!config.mcpToolsEnabled || !config.authToken) return true;
+      if (omp) {
+        const names = pi.getAllTools?.().map(tool => tool.name) ?? pi.getActiveTools?.() ?? [];
+        if (names.some(name => name.startsWith("mcp__remnic_"))) return true;
+      }
+      return registerMcpTools(pi, client, config, recallTimeoutBreaker, sessionStates, registered, loadPhase.append);
+    });
+    if (omp) {
+      pi.on("tool_call", (event, ctx) => {
+        if (isRemnicTool(event.toolName) && !allowsRemnic(ctx, pi)) {
+          return { block: true, reason: "Remnic is restricted to the main session." };
+        }
+      });
+    }
     pi.on("session_start", async (_event, ctx) => {
+      if (!allowsRemnic(ctx, pi)) {
+        const active = pi.getActiveTools?.() ?? [];
+        const allowed = active.filter(name => !isRemnicTool(name));
+        if (allowed.length !== active.length) await pi.setActiveTools?.(allowed);
+        return;
+      }
       loadPhase.flush();
-      const session = snapshotPiContext(ctx, { includeSessionHistory: true });
+      const session = snapshotPiContext(ctx, pi, { includeSessionHistory: true });
       if (!session) return;
+      if (omp) await ensureMcpTools();
       const { state } = getSessionState(session.sessionKey, sessionStates);
       restoreObservedState(session, state.observedHashes);
       state.cachedContext = null;
@@ -218,7 +263,7 @@ export function createRemnicPiExtension(options: RemnicPiExtensionOptions = {}) 
     });
 
     pi.on("before_agent_start", async (event, ctx) => {
-      const session = snapshotPiContext(ctx);
+      const session = snapshotPiContext(ctx, pi);
       if (!session) return;
       const { state } = getSessionState(session.sessionKey, sessionStates);
       void maybeSyncSessionCodingContext({ session, state, client, config }); // #3515: re-post on branch/root change
@@ -298,7 +343,7 @@ export function createRemnicPiExtension(options: RemnicPiExtensionOptions = {}) 
     });
 
     pi.on("message_end", async (event, ctx) => {
-      const session = snapshotPiContext(ctx);
+      const session = snapshotPiContext(ctx, pi);
       if (!session) return;
       if (!config.observeEnabled || !isUserMessage(event.message)) return;
       const { state } = getSessionState(session.sessionKey, sessionStates);
@@ -308,7 +353,7 @@ export function createRemnicPiExtension(options: RemnicPiExtensionOptions = {}) 
     });
 
     pi.on("turn_end", async (event, ctx) => {
-      const session = snapshotPiContext(ctx);
+      const session = snapshotPiContext(ctx, pi);
       if (!session) return;
       if (!config.observeEnabled) return;
       const messages = [event.message, ...(Array.isArray(event.toolResults) ? event.toolResults : [])];
@@ -318,7 +363,7 @@ export function createRemnicPiExtension(options: RemnicPiExtensionOptions = {}) 
     });
 
     pi.on("session_shutdown", async (_event, ctx) => {
-      const session = snapshotPiContext(ctx, { includeSessionHistory: true });
+      const session = snapshotPiContext(ctx, pi, { includeSessionHistory: true });
       if (!session) return;
       const { sessionKey, state } = getSessionState(session.sessionKey, sessionStates);
       if (config.observeEnabled) {
@@ -326,17 +371,23 @@ export function createRemnicPiExtension(options: RemnicPiExtensionOptions = {}) 
           enrich: messageWithEntryIdentity,
           liveObservedReplayKeys: state.liveObservedReplayKeys,
           liveObservedRawMessages: state.liveObservedRawMessages,
+          observedHashes: state.observedHashes,
+          pendingHashes: observeOutbox ? () => observeOutbox.pendingHashes(config.remnicDaemonUrl) : undefined,
         });
         if (unobservedBranchMessages.length > 0) {
           await observeMessagesForSession(session, client, unobservedBranchMessages, state.observedHashes, state.liveObservedReplayKeys, config, true, observeOutbox, state, recallTimeoutBreaker, sessionStates);
+        } else if (observeOutbox) {
+          // A capacity refusal queues the turn without tripping the connectivity breaker.
+          void startObserveOutboxDrain(session, client, config, observeOutbox, state.observedHashes, state.liveObservedReplayKeys, true, key => sessionStates.get(key));
         }
+        if (observeOutbox) await settleObserveOutboxDrain(observeOutbox);
       }
       persistObservedState(pi, state.observedHashes);
       sessionStates.delete(sessionKey);
     });
 
     pi.on("session_before_compact", async (event, ctx) => {
-      const session = snapshotPiContext(ctx);
+      const session = snapshotPiContext(ctx, pi);
       if (!session) return;
       if (!config.compactionEnabled || !config.authToken) return;
       const preparation = event.preparation ?? {};
@@ -389,7 +440,7 @@ export function createRemnicPiExtension(options: RemnicPiExtensionOptions = {}) 
     });
 
     registerCommands(pi, client, config, recallTimeoutBreaker, sessionStates, ensureMcpTools);
-    await ensureMcpTools();
+    if (!omp) await ensureMcpTools();
     loadPhase.markLoaded();
   };
 }
@@ -471,7 +522,7 @@ function registerCommands(
 ): void {
   pi.registerCommand("remnic-status", {
     description: "Check Remnic daemon status",
-    handler: commandHandler(async (_args, _ctx, session) => {
+    handler: commandHandler(pi, async (_args, _ctx, session) => {
       if (recallTimeoutBreaker.isTripped()) notifyRecallDisabled(session);
       const health = await client.health();
       // The daemon responded (any HTTP result), so clear any stale cooldown a
@@ -484,7 +535,7 @@ function registerCommands(
 
   pi.registerCommand("remnic-recall", {
     description: "Recall Remnic context for a query",
-    handler: commandHandler(async (args, _ctx, session) => {
+    handler: commandHandler(pi, async (args, _ctx, session) => {
       const query = args.trim();
       if (!query) {
         session.notify("Usage: /remnic-recall <query>", "warning");
@@ -515,7 +566,7 @@ function registerCommands(
 
   pi.registerCommand("remnic-remember", {
     description: "Store a Remnic memory",
-    handler: commandHandler(async (args, _ctx, session) => {
+    handler: commandHandler(pi, async (args, _ctx, session) => {
       const content = args.trim();
       if (!content) {
         session.notify("Usage: /remnic-remember <memory>", "warning");
@@ -528,7 +579,7 @@ function registerCommands(
 
   pi.registerCommand("remnic-lcm-search", {
     description: "Search Remnic LCM archived Pi context",
-    handler: commandHandler(async (args, _ctx, session) => {
+    handler: commandHandler(pi, async (args, _ctx, session) => {
       const query = args.trim();
       if (!query) {
         session.notify("Usage: /remnic-lcm-search <query>", "warning");
@@ -541,7 +592,7 @@ function registerCommands(
 
   pi.registerCommand("remnic-why", {
     description: "Explain the last Remnic recall",
-    handler: commandHandler(async (_args, _ctx, session) => {
+    handler: commandHandler(pi, async (_args, _ctx, session) => {
       const result = await client.recallExplain(session.sessionKey);
       session.notify(JSON.stringify(result, null, 2), "info");
     }),
@@ -549,7 +600,7 @@ function registerCommands(
 
   pi.registerCommand("remnic-compact", {
     description: "Trigger Pi compaction with Remnic LCM coordination",
-    handler: commandHandler(async (_args, _ctx, session) => {
+    handler: commandHandler(pi, async (_args, _ctx, session) => {
       session.compact?.();
       session.notify("Compaction requested", "info");
     }),
@@ -557,10 +608,11 @@ function registerCommands(
 }
 
 function commandHandler(
+  pi: PiApi,
   handler: (args: string, ctx: any, session: PiContextSnapshot) => Promise<void>,
 ): (args: string, ctx: any) => Promise<void> {
   return async (args, ctx) => {
-    const session = snapshotPiContext(ctx);
+    const session = snapshotPiContext(ctx, pi);
     if (!session) return;
     try {
       await handler(args, ctx, session);
@@ -632,7 +684,7 @@ async function registerMcpTools(
       description: tool.description ?? `Call ${tool.name}`,
       parameters: toPiToolParametersSchema(tool.inputSchema),
       async execute(_toolCallId: string, params: Record<string, unknown>, signal: AbortSignal | undefined, _onUpdate: unknown, ctx: any) {
-        const session = snapshotPiContext(ctx);
+        const session = snapshotPiContext(ctx, pi);
         if (!session) {
           return {
             content: [{ type: "text", text: "Remnic tool skipped because the Pi context is no longer active." }],
@@ -878,7 +930,8 @@ function persistObservedState(pi: PiApi, observedHashes: Set<string>): void {
   });
 }
 
-function snapshotPiContext(ctx: any, options: PiContextSnapshotOptions = {}): PiContextSnapshot | null {
+function snapshotPiContext(ctx: PiHostContext, pi?: PiApi, options: PiContextSnapshotOptions = {}): PiContextSnapshot | null {
+  if (!allowsRemnic(ctx, pi) || !isRecord(ctx)) return null;
   const sessionKey = safeSessionKeyFromContext(ctx);
   if (!sessionKey) return null;
   const cwd = safeStringRead(() => ctx?.cwd, "");
