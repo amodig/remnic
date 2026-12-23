@@ -2,10 +2,11 @@
  * Corpus maintenance scans (the pure, read-only filesystem work the daemon
  * runs periodically).
  *
- * Three scans live here, all of them corpus-sized:
+ * These scans are all corpus-sized:
  *   - the recall-corpus path walk (hot + cold tiers);
  *   - the entity-entry fingerprint the canonical-id migration reads on every
  *     entity unlock;
+ *   - the entity mention index's path hashes and file stamps;
  *   - the watermark's freshness stat over the newest hot partition.
  *
  * They are plain functions over plain inputs so the corpus-scan worker can run
@@ -20,6 +21,8 @@ import type { Dirent, Stats } from "node:fs";
 import { createHash } from "node:crypto";
 import { lstat, readdir, realpath, stat } from "node:fs/promises";
 import path from "node:path";
+import { setImmediate } from "node:timers/promises";
+import { resolveSafeStoragePath, storageFileStamp } from "./storage-paths.js";
 import { isErrnoCode } from "./utils/errno.js";
 import { isMacOsReplicationJunkBasename } from "./utils/macos-replication-junk.js";
 
@@ -186,6 +189,43 @@ export async function fingerprintEntityEntries(entitiesDir: string): Promise<str
     hash.update("\n");
   }
   return hash.digest("hex");
+}
+
+export type MentionStamp = { key: string; token: string | undefined };
+
+/** Only the worker supplies a synchronous lstat. Inline I/O stays async and bounded. */
+export async function collectMentionStamps(
+  dir: string,
+  paths: readonly string[],
+  checkCancelled?: () => void,
+  stampSync?: (file: string) => string | undefined,
+): Promise<MentionStamp[]> {
+  const root = path.resolve(dir);
+  const checked = new Set<string>();
+  const stamps: MentionStamp[] = [];
+  const batchSize = 128;
+  for (let start = 0; start < paths.length; start += batchSize) {
+    // A synchronous worker loop must let the port deliver cancellation messages.
+    if (start > 0) await setImmediate();
+    checkCancelled?.();
+    const files = paths.slice(start, start + batchSize).map((file) => path.resolve(file));
+    for (const file of files) {
+      // lstat protects only the leaf. Recheck each parent once per request.
+      const parent = file === root ? root : path.dirname(file);
+      if (checked.has(parent)) continue;
+      await resolveSafeStoragePath(root, parent);
+      checkCancelled?.();
+      checked.add(parent);
+    }
+    const tokens = stampSync ? files.map(stampSync) : await Promise.all(files.map(storageFileStamp));
+    checkCancelled?.();
+    for (const [i, file] of files.entries()) {
+      // The mention journal uses the full digest of the store-relative path.
+      const key = createHash("sha256").update(path.relative(root, file)).digest("hex");
+      stamps.push({ key, token: tokens[i] });
+    }
+  }
+  return stamps;
 }
 
 /**

@@ -9,6 +9,7 @@
  * in the daemon's mapping table during recall enrichment.
  */
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -566,12 +567,18 @@ test("duplicate memory snippets with conflicting origins remain fenced on replay
   t.after(() => removeHarness(memoryDir, workspaceDir));
   const entityRef = await storage.writeEntity("Cedar Lattice", "project", ["Cedar Lattice watches the pier."]);
   const content = "The west light glows purple.";
-  await storage.writeMemory("preference", content, { entityRef, origin: "tool_output" });
+  const untrusted = await storage.writeMemory("preference", content, { entityRef, origin: "tool_output" });
   await recall(config, storage, QUERY);
   await storage.writeMemory("fact", content, { entityRef, origin: "assistant" });
   resetEntityMentionIndexMemoryForTest();
   const section = await recall(config, storage, QUERY, { originAuthorityEnabled: true, untrustedOrigins: ["tool_output", "unknown"] });
   assert.match(section ?? "", /> The west light glows purple/);
+  await rm(untrusted.memory.path);
+  entityMentionEpoch.bump(memoryDir);
+  resetEntityMentionIndexMemoryForTest();
+  const restored = await recall(config, storage, QUERY, { originAuthorityEnabled: true, untrustedOrigins: ["tool_output", "unknown"] });
+  assert.match(restored ?? "", /The west light glows purple/);
+  assert.doesNotMatch(restored ?? "", /> The west light glows purple/);
 });
 
 test("a broken category does not block recall from a healthy category during replay", async (t) => {
@@ -705,4 +712,62 @@ test("a new collision includes the unchanged direct contributor without poisonin
   dropEntityMentionIndexCache();
   assert.equal(await recall(config, storage, QUERY), result);
   assert.deepEqual(JSON.parse(await readFile(index, "utf8")).entities, replayed);
+});
+
+test("cold replay reuses unchanged contributor slots in scan order across edits and removals", async t => {
+  const { memoryDir, workspaceDir, config, storage } = await buildHarness("remnic-delta-slots");
+  t.after(() => removeHarness(memoryDir, workspaceDir));
+  const entityRef = await storage.writeEntity("Cedar Lattice", "project", ["Cedar Lattice watches the pier."]);
+  const peer = new StorageManager(memoryDir, config.entitySchemas);
+  const first = await peer.writeMemory("fact", "The bronze beacon glows.", { entityRef });
+  for (let i = 0; i < 12; i++) {
+    await peer.writeMemory("fact", `Confidential signal ${i}.`, { entityRef, origin: "tool_output" });
+  }
+  await recall(config, storage, QUERY);
+  const file = path.join(memoryDir, "state", "entity-mention-index.json");
+  assert.doesNotMatch(await readFile(`${file}.inputs`, "utf8"), /Confidential|tool_output|beacon/);
+  const reads = t.mock.method(storage, "readMemoryByPath");
+  const bulk = t.mock.method(storage, "readAllMemories");
+  const restart = async () => {
+    resetEntityMentionIndexMemoryForTest();
+    await recall(config, storage, QUERY);
+    return JSON.parse(await readFile(file, "utf8")).entities;
+  };
+  await peer.updateMemory(first.id, "The silver beacon glows.");
+  assert.match(JSON.stringify(await restart()), /silver beacon/);
+  assert.deepEqual(reads.mock.calls.map(c => c.arguments[0]), [first.memory.path]);
+  await rm(first.memory.path);
+  entityMentionEpoch.bump(memoryDir);
+  await restart();
+  await peer.addEntityRelationship(entityRef, { target: "North Pier", label: "supports" });
+  const replayed = await restart();
+  assert.equal(reads.mock.callCount(), 1);
+  assert.equal(bulk.mock.callCount(), 0);
+  bulk.mock.restore();
+  dropEntityMentionIndexCache();
+  await recall(config, storage, QUERY);
+  assert.deepEqual(JSON.parse(await readFile(file, "utf8")).entities, replayed);
+});
+
+test("legacy replay inputs populate positions without a bulk rebuild", async t => {
+  const { memoryDir, workspaceDir, config, storage } = await buildHarness("remnic-delta-legacy");
+  t.after(() => removeHarness(memoryDir, workspaceDir));
+  await seed(storage);
+  await recall(config, storage, QUERY);
+  const file = path.join(memoryDir, "state", "entity-mention-index.json");
+  const meta = JSON.parse(await readFile(`${file}.meta`, "utf8"));
+  const { files, links, stamps } = JSON.parse(await readFile(`${file}.inputs`, "utf8"));
+  const legacy = JSON.stringify({ files, links, stamps });
+  meta.inputsDigest = createHash("sha256").update(legacy).digest("hex");
+  await writeFile(`${file}.inputs`, legacy);
+  await writeFile(`${file}.meta`, JSON.stringify(meta));
+  const reads = t.mock.method(storage, "readMemoryByPath");
+  const scans = t.mock.method(storage, "readAllMemories");
+  for (const target of ["North Pier", "South Pier"]) {
+    await storage.addEntityRelationship("project-cedar-lattice", { target, label: "supports" });
+    resetEntityMentionIndexMemoryForTest();
+    assert.match(await recall(config, storage, QUERY) ?? "", /nightly/);
+    assert.equal(scans.mock.callCount(), 0);
+    assert.equal(reads.mock.callCount(), 1);
+  }
 });

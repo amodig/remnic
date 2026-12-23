@@ -26,6 +26,7 @@ import type { ConversationIndexBackend } from "../conversation-index/backend.js"
 import type { CorrectionService } from "../correction/correction-service.js";
 import { EmbeddingFallback } from "../embedding-fallback.js";
 import { ContentHashIndex, StorageManager } from "../index.js";
+import { warmDefaultEntityIndex } from "../entity-retrieval.js";
 import { assertExternalWikiRootOutsideMemoryDirCanonical } from "../external-wiki-guard.js";
 import { log } from "../logger.js";
 import { migrateFromEngram } from "../migrate/from-engram.js";
@@ -39,6 +40,7 @@ import { LastRecallStore, RecallHandleHistoryStore, TierMigrationStatusStore } f
 import { RelevanceStore } from "../relevance.js";
 import { NoopSearchBackend } from "../search/noop-backend.js";
 import { StartupSearchSyncRunner } from "./startup-search-sync.js";
+import type { RecallSectionCoordinator } from "./recall-section-coordinator.js";
 import type { SearchBackend } from "../search/port.js";
 import { SessionObserverState } from "../session-observer-state.js";
 import { SharedContextManager } from "../shared-context/manager.js";
@@ -62,6 +64,7 @@ export interface OrchestratorInitDeps {
   readonly buffer: SmartBuffer;
   readonly compounding?: CompoundingEngine;
   readonly config: PluginConfig;
+  readonly recallSectionCoordinator: RecallSectionCoordinator;
   configuredNamespaceList(): string[];
   contentHashIndex: ContentHashIndex | null;
   readonly conversationIndexBackend?: ConversationIndexBackend;
@@ -143,6 +146,31 @@ export class OrchestratorInitCoordinator {
     } finally {
       this.startupStorageWrites.delete(write);
     }
+  }
+
+  /** The daemon gate can open before deferred init when search is disabled or overridden. */
+  scheduleEntityIndexWarmup(): void {
+    const { config, recallSectionCoordinator: sections, deferredInitAbort } = this.deps;
+    const signal = deferredInitAbort?.signal;
+    const { entityRetrieval, secureStore } = resolveRecallAuxiliaryCapabilities(config);
+    const id = "entity-retrieval";
+    // Only the router-resolved default store is eligible; never warm secure stores.
+    if (!signal || signal.aborted || secureStore ||
+        !entityRetrieval || !sections.isRecallSectionEnabled(id) ||
+        (sections.getRecallSectionMaxChars(id) ?? config.entityRetrievalMaxChars) === 0 ||
+        (sections.getRecallSectionNumber(id, "maxHints") ?? config.entityRetrievalMaxHints) === 0 ||
+        (sections.getRecallSectionNumber(id, "maxSupportingFacts") ?? config.entityRetrievalMaxSupportingFacts) === 0) return;
+
+    void this.deps.deferredReady.then(() => {
+      if (signal.aborted) return;
+      const warmup = this.deps.storageRouter.storageFor(config.defaultNamespace)
+        .then((storage) => warmDefaultEntityIndex(config, storage, signal))
+        .catch((err) => {
+          if (!signal.aborted) log.debug(`entity index startup warm-up failed (non-fatal): ${err}`);
+        });
+      this.startupWarmups.add(warmup);
+      void warmup.finally(() => this.startupWarmups.delete(warmup));
+    });
   }
 
   /** Wait for background startup warm-ups; destroy() only, never the deferredReady gate. */
