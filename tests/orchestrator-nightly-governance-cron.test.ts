@@ -45,6 +45,7 @@ function stubInitializeDependencies(
     ensureDirectories: async () => {},
     drainEntityCanonicalIdMigration: async () => {},
     loadAliases: async () => {},
+    isHotCacheEnabled: () => false,
     readAllMemories: async () => [],
     readAllEntityFiles: async () => [],
     ...storageOverrides,
