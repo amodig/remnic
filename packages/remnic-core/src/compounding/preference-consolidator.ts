@@ -184,6 +184,82 @@ export interface PreferenceConsolidationOptions {
   minConfidence?: number;
 }
 
+export function preferenceCandidate({ frontmatter: fm, content }: MemoryFile) {
+  const { category, confidence, created, status } = fm;
+  if (status && status !== "active") return null;
+  if (category === "fact") {
+    if (!FACT_PREFERENCE_LANGUAGE_PATTERN.test(content) && !FACT_USE_CONTEXT_PATTERN.test(content)) return null;
+  } else if ((category !== "preference" && category !== "correction") || !content || content.trim().length < 10) {
+    return null;
+  }
+  return { category, confidence: confidence ?? 0, created, dedup: content.trim().toLowerCase().slice(0, 80) };
+}
+
+type Candidate = NonNullable<ReturnType<typeof preferenceCandidate>>;
+
+export function selectPreferenceCandidates<T extends Candidate>(candidates: T[], opts?: PreferenceConsolidationOptions): T[] {
+  // Explicit preferences and corrections win duplicates before inferred facts, across roots.
+  const explicit: T[] = [];
+  const facts: T[] = [];
+  for (const candidate of candidates) {
+    if (candidate.confidence < (opts?.minConfidence ?? 0.3)) continue;
+    if (candidate.category === "correction" && opts?.includeCorrections === false) continue;
+    (candidate.category === "fact" ? facts : explicit).push(candidate);
+  }
+  const seen = new Set<string>();
+  return explicit.concat(facts).filter(({ dedup }) => {
+    if (seen.has(dedup)) return false;
+    seen.add(dedup);
+    return true;
+  }).sort((a, b) => b.confidence - a.confidence || b.created.localeCompare(a.created))
+    .slice(0, (opts?.maxPreferences ?? 20) * 2);
+}
+
+export function synthesizePreference(mem: MemoryFile): ConsolidatedPreference | null {
+  const content = mem.content.trim();
+  const hasDoubleNegatedAversion = DOUBLE_NEGATED_AVERSION_PATTERN.test(content);
+  const hasWithdrawnPreference = WITHDRAWN_PREFERENCE_PATTERN.test(content);
+  const strippedContent = hasDoubleNegatedAversion
+    ? content.replace(DOUBLE_NEGATED_AVERSION_GLOBAL_PATTERN, " ").trim()
+    : content;
+  const replacementContent = hasWithdrawnPreference
+    ? replacementPreferenceClause(strippedContent)
+    : null;
+  const extractionContent = replacementContent ?? strippedContent;
+  let statement: string | null = null;
+
+  // Try pattern-based extraction first
+  for (const extractor of PREFERENCE_EXTRACTORS) {
+    const match = extractionContent.match(extractor.pattern);
+    if (match) {
+      statement = extractor.transform(match, extractionContent);
+      break;
+    }
+  }
+
+  if (!statement && hasDoubleNegatedAversion) {
+    return null;
+  }
+
+  // Fallback: generic prefix
+  if (!statement) {
+    statement = fallbackPreferenceStatement(replacementContent ?? content, mem.frontmatter.category);
+  }
+
+  // Skip if statement is too short or too generic
+  if (statement.length < 20 && !replacementContent) return null;
+
+  const keywords = extractKeywords(statement);
+
+  return {
+    statement,
+    sourceIds: [mem.frontmatter.id],
+    category: mem.frontmatter.category,
+    confidence: mem.frontmatter.confidence ?? 0.7,
+    keywords,
+  };
+}
+
 /**
  * Consolidate preference and correction memories into explicit preference statements.
  *
@@ -196,101 +272,15 @@ export function consolidatePreferences(
   opts?: PreferenceConsolidationOptions,
 ): PreferenceConsolidationResult {
   const maxPreferences = opts?.maxPreferences ?? 20;
-  const includeCorrections = opts?.includeCorrections ?? true;
-  const minConfidence = opts?.minConfidence ?? 0.3;
-
-  // Filter to preference and correction memories
-  const relevantCategories: MemoryCategory[] = includeCorrections
-    ? ["preference", "correction"]
-    : ["preference"];
-
-  const relevant = memories.filter((m) => {
-    if (!relevantCategories.includes(m.frontmatter.category)) return false;
-    if (m.frontmatter.status && m.frontmatter.status !== "active") return false;
-    if ((m.frontmatter.confidence ?? 0) < minConfidence) return false;
-    if (!m.content || m.content.trim().length < 10) return false;
-    return true;
-  });
-
-  // Also include fact memories that contain preference-like language
-  const preferenceFactMemories = memories.filter((m) => {
-    if (m.frontmatter.category !== "fact") return false;
-    if (m.frontmatter.status && m.frontmatter.status !== "active") return false;
-    if ((m.frontmatter.confidence ?? 0) < minConfidence) return false;
-    return (
-      FACT_PREFERENCE_LANGUAGE_PATTERN.test(m.content) ||
-      FACT_USE_CONTEXT_PATTERN.test(m.content)
-    );
-  });
-
-  const allRelevant = [...relevant, ...preferenceFactMemories];
-
-  if (allRelevant.length === 0) {
-    return { preferences: [], recallSection: null };
+  const candidates = [];
+  for (const memory of memories) {
+    const candidate = preferenceCandidate(memory);
+    if (candidate) candidates.push({ ...candidate, memory });
   }
-
-  // Deduplicate by content similarity
-  const seen = new Set<string>();
-  const deduped = allRelevant.filter((m) => {
-    const key = m.content.trim().toLowerCase().slice(0, 80);
-    if (seen.has(key)) return false;
-    seen.add(key);
-    return true;
-  });
-
-  // Sort by confidence (descending), then recency
-  deduped.sort((a, b) => {
-    const confDiff = (b.frontmatter.confidence ?? 0) - (a.frontmatter.confidence ?? 0);
-    if (confDiff !== 0) return confDiff;
-    return b.frontmatter.created.localeCompare(a.frontmatter.created);
-  });
-
-  // Synthesize preference statements
   const preferences: ConsolidatedPreference[] = [];
-
-  for (const mem of deduped.slice(0, maxPreferences * 2)) {
-    const content = mem.content.trim();
-    const hasDoubleNegatedAversion = DOUBLE_NEGATED_AVERSION_PATTERN.test(content);
-    const hasWithdrawnPreference = WITHDRAWN_PREFERENCE_PATTERN.test(content);
-    const strippedContent = hasDoubleNegatedAversion
-      ? content.replace(DOUBLE_NEGATED_AVERSION_GLOBAL_PATTERN, " ").trim()
-      : content;
-    const replacementContent = hasWithdrawnPreference
-      ? replacementPreferenceClause(strippedContent)
-      : null;
-    const extractionContent = replacementContent ?? strippedContent;
-    let statement: string | null = null;
-
-    // Try pattern-based extraction first
-    for (const extractor of PREFERENCE_EXTRACTORS) {
-      const match = extractionContent.match(extractor.pattern);
-      if (match) {
-        statement = extractor.transform(match, extractionContent);
-        break;
-      }
-    }
-
-    if (!statement && hasDoubleNegatedAversion) {
-      continue;
-    }
-
-    // Fallback: generic prefix
-    if (!statement) {
-      statement = fallbackPreferenceStatement(replacementContent ?? content, mem.frontmatter.category);
-    }
-
-    // Skip if statement is too short or too generic
-    if (statement.length < 20 && !replacementContent) continue;
-
-    const keywords = extractKeywords(statement);
-
-    preferences.push({
-      statement,
-      sourceIds: [mem.frontmatter.id],
-      category: mem.frontmatter.category,
-      confidence: mem.frontmatter.confidence ?? 0.7,
-      keywords,
-    });
+  for (const { memory } of selectPreferenceCandidates(candidates, opts)) {
+    const preference = synthesizePreference(memory);
+    if (preference) preferences.push(preference);
   }
 
   // Limit to maxPreferences

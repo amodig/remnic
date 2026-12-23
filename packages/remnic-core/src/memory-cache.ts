@@ -24,6 +24,7 @@ interface CacheEntry {
 
 /** COS-825: one file's entry in a hot-cache stat snapshot. */
 export interface HotCacheStatEntry {
+  token?: string; // Strong identity for reuse beyond the hot-cache TTL.
   mtimeMs: number;
   size: number;
 }
