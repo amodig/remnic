@@ -101,7 +101,7 @@ function projectedPaths(dir: string, terms: string[], corpusVersion: number): st
     if (!db.prepare("SELECT 1 FROM meta WHERE key = 'recallCorpusVersion' AND value = ?").get(String(corpusVersion))) return [];
     const search = db.prepare<[string, number], { path_rel: string }>(`
       SELECT m.path_rel FROM recall_fts f JOIN memory_current m ON m.rowid = f.rowid
-      WHERE recall_fts MATCH ? AND m.path_valid = 1 AND m.private_record = 0 LIMIT ?
+      WHERE recall_fts MATCH ? AND m.path_valid = 1 AND m.private_record = 0 ORDER BY f.rank LIMIT ?
     `);
     const quoted = terms.map(term => `"${term}"`);
     let rows = search.all(quoted.join(" AND "), MAX_LOCAL_CANDIDATES);

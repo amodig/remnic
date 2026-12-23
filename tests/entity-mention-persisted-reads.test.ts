@@ -12,7 +12,7 @@ import assert from "node:assert/strict";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { parseConfig } from "@remnic/core/config";
 import { buildEntityRecallSection, type BuildEntityRecallSectionOptions } from "@remnic/core/entity-retrieval";
 import { entityMentionEpoch } from "../packages/remnic-core/src/entity-mention-epoch.js";
@@ -353,8 +353,8 @@ test("cold scoped recall rejects changed namespace, aliases, key fingerprint and
   t.mock.method(storage, "secureStoreKeyFingerprint", () => "secure-store:sha256:rotated");
   await checkMiss("key");
   await storage.writeMemory("fact", "Tide tables arrive every Tuesday.", {});
-  entityMentionEpoch.bump(memoryDir); // Out-of-band write with no tracked path.
-  await checkMiss("untracked epoch");
+  await appendFile(path.join(memoryDir, "state", ".entity-mention-epoch.log"), "xabc");
+  await checkMiss("truncated path record");
 });
 
 test("a mixed scope cannot overwrite a single-store index, including when both names resolve to one root", async (t) => {
@@ -382,7 +382,7 @@ test("a mixed scope cannot overwrite a single-store index, including when both n
   }
 });
 
-test("a persisted index with an untracked edit still rebuilds from the corpus", async () => {
+test("an untracked edit without verified file stamps still rebuilds from the corpus", async () => {
   const { memoryDir, workspaceDir, config, storage } = await buildHarness("remnic-restart-stale");
   try {
     await seed(storage);
@@ -392,6 +392,7 @@ test("a persisted index with an untracked edit still rebuilds from the corpus", 
     // A write after the publish moves the mention epoch, so the persisted
     // index no longer matches live identity at the next process start.
     entityMentionEpoch.bump(memoryDir);
+    await rm(path.join(memoryDir, "state", "entity-mention-index.json.inputs"));
     resetEntityMentionIndexMemoryForTest();
     const restartedStorage = new StorageManager(memoryDir, config.entitySchemas);
 
@@ -422,6 +423,8 @@ test("a carried-snippet rebuild never stamps a cold-servable sidecar", async () 
     // the next warm recall takes the entity-only rebuild path and carries the
     // previous index's snippets rather than rescanning the corpus, so the
     // index it publishes cannot claim the post-write mention identity.
+    // Missing dependencies force the carried path instead of stamp-based replay.
+    await rm(path.join(memoryDir, "state", "entity-mention-index.json.inputs"));
     entityMentionEpoch.bump(memoryDir);
     await storage.writeEntity("Fern Relay", "project", ["Fern Relay watches the fog line."]);
 
@@ -538,20 +541,24 @@ test("tracked writes do not hide direct memory edits, additions or removals acro
   const entityRef = await storage.writeEntity("Cedar Lattice", "project", ["Cedar Lattice watches the pier."]);
   const { memory } = await storage.writeMemory("fact", "The west light glows purple.", { entityRef });
   await recall(config, storage, QUERY);
+  const bulk = t.mock.method(storage, "readAllMemories");
+  entityMentionEpoch.bump(memoryDir);
   const text = await readFile(memory.path, "utf8");
   await writeFile(memory.path, text.replace("purple", "yellow"));
   const extra = path.join(path.dirname(memory.path), "extra.md");
   await writeFile(extra, text.replace(memory.frontmatter.id, "extra").replace("purple", "silver"));
   await storage.writeMemory("fact", "Unrelated tidal marker.", {});
+  entityMentionEpoch.bump(memoryDir);
   resetEntityMentionIndexMemoryForTest();
   const edited = await recall(config, storage, QUERY) ?? "";
   assert.match(edited, /yellow/);
   assert.match(edited, /silver/);
   assert.doesNotMatch(edited, /purple/);
   await rm(memory.path);
-  await storage.writeMemory("fact", "Another unrelated marker.", {});
+  entityMentionEpoch.bump(memoryDir);
   resetEntityMentionIndexMemoryForTest();
   assert.doesNotMatch(await recall(config, storage, QUERY) ?? "", /yellow/);
+  assert.equal(bulk.mock.callCount(), 0, "verified stamps should reconcile pathless and mixed invalidations");
 });
 
 test("duplicate memory snippets with conflicting origins remain fenced on replay", async (t) => {

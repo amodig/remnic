@@ -13,6 +13,7 @@ import { getMemoryProjectionPath } from "./memory-projection-store.js";
 import { Orchestrator } from "./orchestrator.js";
 import { indexMemoriesBatchAsync } from "./temporal-index.js";
 import { openBetterSqlite3 } from "./runtime/better-sqlite.js";
+import { StorageManager } from "./storage.js";
 
 async function fixture(t: test.TestContext) {
   const memoryDir = await mkdtemp(path.join(tmpdir(), "remnic-interactive-"));
@@ -343,6 +344,51 @@ test("a slow QMD search is dropped once local memory already has an answer", asy
   const { result } = await recall("Citrine launch port", undefined, undefined, 2, 60_000);
   assert.deepEqual(result.memoryIds, [id]);
   assert.ok(heldMs < 350, `QMD was held ${heldMs} ms, close to its full budget`);
+});
+
+test("interactive FTS ranks a selective OR hit ahead of a full page of weak matches", async t => {
+  const { memoryDir, orchestrator, recall } = await fixture(t);
+  const { storage } = orchestrator;
+  orchestrator.qmd.search = async () => [];
+  await rebuildMemoryProjection({ memoryDir, storage, dryRun: false });
+  for (let i = 0; i < 50; i++) await storage.writeMemory("fact", `Barcode for unrelated item ${i}`);
+  const { id } = await storage.writeMemory("fact", "Barcode for Malachite trilogy: 12345");
+  const { result } = await recall("Barcode Malachite trilogy missingterm");
+  assert.ok(result.sourcesUsed.includes("local_fts5"));
+  assert.deepEqual(result.memoryIds, [id]);
+});
+
+test("full projection replays peer writes after the hot scan but never certifies a gap", async t => {
+  const { memoryDir, orchestrator, id, recall } = await fixture(t);
+  const { storage } = orchestrator;
+  const peer = new StorageManager(memoryDir);
+  orchestrator.qmd.search = async () => [];
+  const cold = storage.readAllColdMemories.bind(storage);
+  const scan = t.mock.method(storage, "readAllColdMemories");
+  scan.mock.mockImplementationOnce(async () => {
+    assert.ok(await peer.updateMemory(id, "Aquamarine launch port"));
+    await peer.writeMemory("fact", "Heliotrope deployment");
+    await peer.writeMemory("preference", "Privatemarker", { tags: ["support-passport-card"] });
+    await peer.writeEntity("Heliotrope", "project", ["A deployment"]);
+    return cold();
+  });
+  await rebuildMemoryProjection({ memoryDir, storage, dryRun: false });
+  const db = openBetterSqlite3(getMemoryProjectionPath(memoryDir), { readonly: true });
+  try {
+    const hits = db.prepare("SELECT rowid FROM recall_fts WHERE recall_fts MATCH ?");
+    assert.equal(hits.all("Aquamarine OR Heliotrope").length, 2);
+    assert.equal(hits.all("Citrine OR Privatemarker").length, 0);
+  } finally {
+    db.close();
+  }
+  assert.ok((await recall("Heliotrope")).result.sourcesUsed.includes("local_fts5"));
+  scan.mock.mockImplementationOnce(async () => {
+    peer.invalidateAllMemoriesCacheForDir();
+    await peer.writeMemory("fact", "Unrelated marker");
+    return cold();
+  });
+  await rebuildMemoryProjection({ memoryDir, storage, dryRun: false });
+  assert.ok((await recall("Aquamarine")).result.sourcesUsed.includes("local_lexical"));
 });
 
 test("interactive FTS tracks creations and replacements but never bridges a missed corpus version", async t => {

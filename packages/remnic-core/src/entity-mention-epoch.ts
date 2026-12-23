@@ -62,7 +62,7 @@ export function mentionPathHash(dir: string, file: string): string {
 
 export async function changedMentionPaths(dir: string, start: number, end: number): Promise<Set<string> | null> {
   const length = end - start;
-  if (!Number.isSafeInteger(start) || start < 0 || length < 0 || length > 1024 * 1024 || length % 65 !== 0) return null;
+  if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || length < 0 || length > 1024 * 1024) return null;
   if (!length) return new Set();
   if (fallbackByDir.get(path.resolve(dir))?.extra) return null;
   try {
@@ -71,10 +71,17 @@ export async function changedMentionPaths(dir: string, start: number, end: numbe
       const buf = Buffer.alloc(length);
       if ((await file.stat()).size !== end || (await file.read(buf, 0, length, start)).bytesRead !== length) return null;
       const changes = new Set<string>();
-      for (let offset = 0; offset < length; offset += 65) {
+      for (let offset = 0; offset < length;) {
+        // A pathless bump has no hint. Replay still compares the complete live
+        // inventory against the digest-bound stamps, including removed paths.
+        if (buf[offset] === 0x78) { // "x"
+          offset++;
+          continue;
+        }
         const record = buf.toString("latin1", offset, offset + 65);
         if (!/^[a-f0-9]{64}\n$/.test(record)) return null;
         changes.add(record.slice(0, -1));
+        offset += 65;
       }
       return changes;
     } finally {
