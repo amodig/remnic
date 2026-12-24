@@ -83,6 +83,17 @@ function holdFirstScan(sm: StorageManager): {
   };
 }
 
+test("readAllMemories: simultaneous cold readers start only one disk scan", async () => {
+  await withStorage("remnic-cold-burst-", async (sm) => {
+    await sm.writeMemory("fact", "shared cold read");
+    sm.invalidateAllMemoriesCacheForDir();
+    const spy = installScanSpy(sm);
+    const results = await Promise.all([sm.readAllMemories(), sm.readAllMemories(), sm.readAllMemories()]);
+    for (const rows of results) assert.equal(rows[0]?.content, "shared cold read");
+    assert.equal(spy.scans(), 1);
+  });
+});
+
 test("readAllMemories: an unfired signal changes nothing", async () => {
   await withStorage("remnic-2307-memories-inert-", async (sm) => {
     await sm.writeMemory("fact", "inert signal memory");
@@ -155,16 +166,18 @@ test("readAllMemories: a second reader protects the coalesced scan from the star
       const joiner = sm.readAllMemories();
 
       starterAbort.abort();
+      const outcome = await starterOutcome;
+      const lateJoiner = sm.readAllMemories();
       hold.release();
 
-      const joined = await joiner;
+      const [joined, late] = await Promise.all([joiner, lateJoiner]);
+      assert.deepEqual(late, joined);
       assert.ok(
         joined.some((m) => m.content === "joined memory"),
         "a joiner must never be handed a cancelled or truncated read",
       );
       // The joiner keeps the scan alive, so it completes — but the starter still
       // gets its own AbortError, because it asked to be cancelled.
-      const outcome = await starterOutcome;
       assert.equal(outcome.ok, false, "the starter must not be handed data it cancelled");
       assert.ok(!outcome.ok && isAbort(outcome.error));
       assert.equal(spy.scans(), 1, "the joiner reused the in-flight scan rather than starting its own");
