@@ -1,5 +1,7 @@
 import { monitorEventLoopDelay } from "node:perf_hooks";
+import { getHeapStatistics } from "node:v8";
 import { log } from "@remnic/core";
+import { hotCacheReadStats } from "@remnic/core/memory-cache";
 
 export interface LagSample {
   p99Ms: number;
@@ -13,6 +15,7 @@ export interface EventLoopLagOptions {
   /** Returns the window's lag and resets it. Injectable for tests. */
   sample?: () => LagSample;
   warn?: (message: string) => void;
+  info?: (message: string) => void;
   /** Returns a disarm function. Injectable for tests. */
   schedule?: (fn: () => void, intervalMs: number) => () => void;
   /** Stops the monitor when aborted (the daemon's shutdown signal). */
@@ -22,13 +25,15 @@ export interface EventLoopLagOptions {
 /**
  * Daemon.log had no signal for a starved event loop, so MCP timeouts (COS-666)
  * could not be split into "loop blocked" vs "downstream slow". Warns once per
- * window when lag crosses a threshold; silent otherwise.
+ * window when lag crosses a threshold; report heap and cache totals on scan activity.
  */
 export function startEventLoopLagMonitor(options: EventLoopLagOptions = {}): () => void {
   const intervalMs = options.intervalMs ?? 30_000;
   const warnP99Ms = options.warnP99Ms ?? 250;
   const warnMaxMs = options.warnMaxMs ?? 1_000;
   const warn = options.warn ?? ((m: string) => log.warn(m));
+  const info = options.info ?? ((m: string) => log.info(m));
+  let lastScans = hotCacheReadStats.fullScans;
   let sample = options.sample;
   let stopHistogram = () => {};
   if (!sample) {
@@ -50,8 +55,16 @@ export function startEventLoopLagMonitor(options: EventLoopLagOptions = {}): () 
     });
   const disarm = schedule(() => {
     const { p99Ms, maxMs } = sample();
-    if (p99Ms >= warnP99Ms || maxMs >= warnMaxMs) {
-      warn(`event loop lag: p99=${Math.round(p99Ms)}ms max=${Math.round(maxMs)}ms over last ${intervalMs / 1000}s`);
+    const stalled = p99Ms >= warnP99Ms || maxMs >= warnMaxMs;
+    const { fullScans, replayedScans, validatedHits } = hotCacheReadStats;
+    if (!stalled && fullScans === lastScans) return;
+    lastScans = fullScans;
+    const { used_heap_size, heap_size_limit } = getHeapStatistics();
+    const stats = `heapBytes=${used_heap_size} heapLimitBytes=${heap_size_limit} fullScans=${fullScans} replayedScans=${replayedScans} validatedHits=${validatedHits}`;
+    if (stalled) {
+      warn(`event loop lag: p99=${Math.round(p99Ms)}ms max=${Math.round(maxMs)}ms over last ${intervalMs / 1000}s ${stats}`);
+    } else {
+      info(`corpus cache: ${stats}`);
     }
   }, intervalMs);
   const stop = () => {

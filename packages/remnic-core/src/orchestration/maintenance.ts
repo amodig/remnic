@@ -28,6 +28,7 @@ import path from "node:path";
 import type { PluginConfig } from "../types.js";
 import type { SearchBackend } from "../search/port.js";
 import type { StorageManager } from "../index.js";
+import type { ConsolidationRunCoordinator } from "./consolidation-run.js";
 import {
   NamespaceSearchRouter,
   type NamespaceUpdateResult,
@@ -116,6 +117,8 @@ export interface MaintenanceSchedulerDeps {
   onActivitySynced?: (summary: ActivitySyncRunSummary) => void;
 }
 
+type ConsolidationTask = () => Promise<void | Awaited<ReturnType<ConsolidationRunCoordinator["run"]>>>;
+
 /**
  * Schedules and debounces memory maintenance work. Owns the cadence +
  * singleflight state that previously lived as private orchestrator fields.
@@ -128,7 +131,9 @@ export class MaintenanceScheduler {
   // ── Consolidation scheduling state ──
   private nonZeroExtractionsSinceConsolidation = 0;
   private lastConsolidationRunAtMs = 0;
-  private consolidationRunPromise: Promise<unknown> | null = null;
+  private consolidationRunPromise: ReturnType<ConsolidationTask> | null = null;
+  private backlogDrains = 0;
+  private pendingConsolidation?: ConsolidationTask;
   private disposed = false;
 
   // ── QMD maintenance scheduling state ──
@@ -407,45 +412,36 @@ export class MaintenanceScheduler {
   // Consolidation scheduling
   // ───────────────────────────────────────────────────────────────────────
 
-  /**
-   * Maybe trigger a background consolidation pass after an extraction.
-   * Counted + interval gated so a burst of extractions does not fan into a
-   * burst of consolidation passes. The consolidation runner itself is
-   * passed in as a callback because it lives on the orchestrator (LLM +
-   * storage dependency surface) and is not owned by this module.
-   */
-  maybeScheduleConsolidation(
-    nonZeroExtraction: boolean,
-    runConsolidation: () => Promise<unknown>,
-  ): void {
-    // A failover replica must not run this pass: its retention deletes (TTL,
-    // commitments) are the primary's decision (#3833). The count is not banked
-    // either, so a promotion starts from the extraction count at that moment.
-    if (resolveConsolidationCapabilities(this.deps.config).consolidationEnabled === false) return;
+  /** Count only primary extractions: replicas can't make retention decisions or bank work for promotion (#3833). */
+  maybeScheduleConsolidation(nonZeroExtraction: boolean, runConsolidation: ConsolidationTask): void {
+    const { config } = this.deps;
+    if (resolveConsolidationCapabilities(config).consolidationEnabled === false) return;
     if (nonZeroExtraction) this.nonZeroExtractionsSinceConsolidation += 1;
-    if (
-      this.deps.config.consolidationRequireNonZeroExtraction &&
-      !nonZeroExtraction
-    ) {
-      return;
-    }
-    if (
-      this.nonZeroExtractionsSinceConsolidation <
-      this.deps.config.consolidateEveryN
-    ) {
-      return;
-    }
+    if (config.consolidationRequireNonZeroExtraction && !nonZeroExtraction) return;
+    if (this.nonZeroExtractionsSinceConsolidation < config.consolidateEveryN) return;
+    if (Date.now() - this.lastConsolidationRunAtMs < config.consolidationMinIntervalMs) return;
+    if (this.disposed || this.isConsolidationInFlight()) return;
+    // The trigger can be inside a claim. Don't await that same claim from its own extraction.
+    if (this.backlogDrains) this.pendingConsolidation = runConsolidation;
+    else this.startConsolidation(runConsolidation);
+  }
 
-    const now = Date.now();
-    if (
-      now - this.lastConsolidationRunAtMs <
-      this.deps.config.consolidationMinIntervalMs
-    ) {
-      return;
-    }
-    if (this.disposed || this.consolidationRunPromise) return;
+  /** Reserve before the async claim decision; release only after the drain exits. */
+  beginBacklogDrain(): (stopping: boolean) => void {
+    this.backlogDrains++;
+    return (stopping) => {
+      this.backlogDrains--;
+      if (this.backlogDrains || !this.pendingConsolidation) return;
+      const run = this.pendingConsolidation;
+      this.pendingConsolidation = undefined;
+      if (!stopping && !this.disposed && resolveConsolidationCapabilities(this.deps.config).consolidationEnabled !== false) {
+        this.startConsolidation(run);
+      }
+    };
+  }
 
-    this.lastConsolidationRunAtMs = now;
+  private startConsolidation(runConsolidation: ConsolidationTask): void {
+    this.lastConsolidationRunAtMs = Date.now();
     this.nonZeroExtractionsSinceConsolidation = 0;
     this.consolidationRunPromise = Promise.resolve()
       .then(runConsolidation)
@@ -457,11 +453,11 @@ export class MaintenanceScheduler {
       });
   }
 
-  /** Whether a background consolidation pass is currently running. Exposed so
+  /** Includes a pass waiting for admitted claims to finish. Exposed so
    *  the orchestrator's waitForConsolidationIdle can poll idle state without
    *  owning the cadence state (issue #1526 PR1). */
   isConsolidationInFlight(): boolean {
-    return this.consolidationRunPromise !== null;
+    return this.pendingConsolidation !== undefined || this.consolidationRunPromise !== null;
   }
 
   /** Whether a debounced QMD maintenance pass is armed and waiting for the
@@ -1168,6 +1164,7 @@ export class MaintenanceScheduler {
    */
   async dispose(): Promise<void> {
     this.disposed = true;
+    this.pendingConsolidation = undefined;
     terminateScheduledProjectionRebuilds(this.projectionRebuild);
     const consolidationDrain = this.consolidationRunPromise;
     // The registrar latches teardown first (so a draining tick's onRun cannot

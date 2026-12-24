@@ -25,40 +25,60 @@ export interface HotCacheHost {
   collectActiveMemoryPaths(options?: { abortSignal?: AbortSignal }): Promise<string[]>;
 }
 
-/**
- * COS-825: per-file stat snapshot for the hot-memories cache. The snapshot is
- * captured by the scan itself (stat before and after each file's read), so a
- * peer write that straddled a read omits that file and validation later
- * misses — a snapshot can only vouch bytes actually read. Fail closed; an edit that
- * preserves size and mtime is outside what file metadata can observe.
- */
+// Only the latest scan can publish. Track paths, never a second corpus or a durable change log.
+const scanning = new Map<string, { keyId: string; version: number; paths: Set<string> }>();
 
-/**
- * COS-825: publish a freshly scanned corpus with its scan-collected stat
- * snapshot. Counts one disk scan. The #1902 publish guards (version and key
- * identity unchanged through the scan) live here: the version guard prevents
- * clobbering a newer patched + re-keyed entry, the keyId guard prevents
- * publishing this key's decrypted corpus under a since-changed identity
- * (#1902 Codex Medium), and a cancelled scan never reaches this at all — the
- * checkpoints throw — so a partial corpus is never published.
- */
-export async function publishCorpusAfterScan(
+export function recordFrontmatterWrite(dir: string, keyId: string, version: number, file: string): void {
+  const scan = scanning.get(dir);
+  // A missing version (peer, bulk change, create/delete) permanently disqualifies this scan.
+  if (!scan || scan.keyId !== keyId || version !== scan.version + 1 || scan.paths.size >= 256) return;
+  scan.paths.add(file);
+  scan.version = version;
+}
+
+export async function scanHotCorpus(
   host: HotCacheHost,
-  memories: MemoryFile[],
-  version: number,
   keyId: string,
-  snapshot?: HotCacheStatsSnapshot,
-  reuseLoadedAt?: number,
-): Promise<void> {
-  hotCacheReadStats.fullScans++;
-  if (
-    !host.isHotCacheEnabled() ||
-    host.getMemoryCorpusVersion() !== version ||
-    host.hotCacheKeyId() !== keyId
-  ) {
-    return;
+  signal: AbortSignal,
+  read: (snapshot?: HotCacheStatsSnapshot, reuse?: HotCacheReuseSource) => Promise<MemoryFile[]>,
+  reread: (paths: string[], snapshot: HotCacheStatsSnapshot) => Promise<MemoryFile[]>,
+): Promise<MemoryFile[]> {
+  const snapshot: HotCacheStatsSnapshot | undefined = host.isHotCacheEnabled() ? new Map() : undefined;
+  const previous = snapshot ? getHotCacheEntry(host.dir, keyId) : null;
+  const ttl = host.hotCacheTtlMs();
+  // Reusing an expired entry could hide an external edit preserving size and mtime.
+  const reuse = previous && (ttl <= 0 || Date.now() - previous.loadedAt <= ttl)
+    ? { ...previous, reused: 0 } : undefined;
+  const scan = { keyId, version: host.getMemoryCorpusVersion(), paths: new Set<string>() };
+  if (snapshot) scanning.set(host.dir, scan);
+  try {
+    const memories = await read(snapshot, reuse);
+    signal.throwIfAborted();
+    hotCacheReadStats.fullScans++;
+    const version = scan.version;
+    // Freeze the replay boundary: even another local edit during reread invalidates publication.
+    const current = () => scanning.get(host.dir) === scan && host.isHotCacheEnabled() &&
+      host.hotCacheKeyId() === keyId && host.getMemoryCorpusVersion() === version;
+    if (!snapshot || !current()) return memories;
+    if (scan.paths.size) {
+      // Only replace existing rows. Never certify a missing, unreadable or concurrently rewritten path.
+      const positions = new Map<string, number>();
+      memories.forEach((m, i) => { if (scan.paths.has(m.path)) positions.set(m.path, i); });
+      if (positions.size !== scan.paths.size) return memories;
+      const paths = [...positions.keys()];
+      for (const file of paths) snapshot.delete(file);
+      const fresh = await reread(paths, snapshot);
+      signal.throwIfAborted();
+      if (!current()) return memories;
+      if (fresh.length !== paths.length || paths.some(file => !snapshot.has(file))) return memories;
+      for (const row of fresh) memories[positions.get(row.path)!] = row;
+      hotCacheReadStats.replayedScans++;
+    }
+    setCachedMemories(host.dir, memories, version, keyId, host.hotCacheTtlMs(), snapshot, reuse?.reused ? reuse.loadedAt : undefined);
+    return memories;
+  } finally {
+    if (scanning.get(host.dir) === scan) scanning.delete(host.dir);
   }
-  setCachedMemories(host.dir, memories, version, keyId, host.hotCacheTtlMs(), snapshot, reuseLoadedAt);
 }
 
 async function fileStat(file: string): Promise<HotCacheStatEntry> {

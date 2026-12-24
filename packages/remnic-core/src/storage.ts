@@ -78,10 +78,12 @@ import {
   clearMemoryCache,
   getCachedMemories,
   getHotCacheEntry,
+  hotCacheEntryWarm,
   invalidateAllForDir,
   invalidateDerivedAndGlobalForDir,
   invalidateForScope,
   invalidateForScopeExceptHot,
+  rekeyAfterWrite,
   setCachedMemories,
   updateCacheOnDelete,
   updateCacheOnWrite,
@@ -89,7 +91,8 @@ import {
 } from "./memory-cache.js";
 import { patchRuleCacheAfterSingleFileWrite, ruleCacheEntryWarm } from "./storage/rule-cache-on-write.js";
 import {
-  publishCorpusAfterScan,
+  recordFrontmatterWrite,
+  scanHotCorpus,
   readWithStableStat,
   reuseUnchangedMemory,
   serveHotMemoriesValidated,
@@ -4390,39 +4393,12 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     // Sole-waiter cancellation lives with the registry that decides whether this scan is
     // still cancellable at all — see `beginCoalescedScan` (issue #2307).
     const scan = beginCoalescedScan(this.baseDir, keyId, options?.abortSignal);
-    const readPromise = (async (): Promise<MemoryFile[]> => {
-      const version = this.getMemoryCorpusVersion();
-      const snapshot: HotCacheStatsSnapshot | undefined = this.isHotCacheEnabled() ? new Map() : undefined;
-      // COS-825 follow-up: seed the scan with the previous stamped entry so
-      // unchanged files reuse their already-parsed records instead of a second
-      // full copy. Only entries with a stat snapshot can vouch a record — and
-      // an entry past its TTL NEVER feeds reuse: the TTL is the recovery bound
-      // for edits that preserve size and mtime, so an expired entry forces the
-      // full re-parse (getHotCacheEntry does not age-check; the version
-      // mismatch exits getVersionedCacheEntry before its TTL eviction).
-      const previous = snapshot ? getHotCacheEntry(this.baseDir, keyId) : null;
-      const ttlMs = this.hotCacheTtlMs();
-      const reuse: HotCacheReuseSource | null =
-        previous && (ttlMs <= 0 || Date.now() - previous.loadedAt <= ttlMs)
-          ? { memories: previous.memories, stats: previous.stats, loadedAt: previous.loadedAt, reused: 0 }
-          : null;
-      const memories = await this._readAllMemoriesFromDisk(
-        { abortSignal: scan.scanSignal },
-        snapshot,
-        reuse ?? undefined,
-      );
-      // Reused records keep the previous entry's loadedAt so one real re-read
-      // still happens per TTL; a scan that reused nothing is a full real read.
-      await publishCorpusAfterScan(
-        this,
-        memories,
-        version,
-        keyId,
-        snapshot,
-        reuse && reuse.reused > 0 ? reuse.loadedAt : undefined,
-      );
-      return memories;
-    })();
+    const scanOptions = { abortSignal: scan.scanSignal };
+    const readPromise = scanHotCorpus(
+      this, keyId, scan.scanSignal,
+      (snapshot, reuse) => this._readAllMemoriesFromDisk(scanOptions, snapshot, reuse),
+      (paths, snapshot) => this.readParsedMemoriesFromPaths(paths, 50, scanOptions, snapshot),
+    );
     scan.arm(readPromise);
     try {
       // The starter races its own signal too. Refcounting means a sole waiter's
@@ -4563,7 +4539,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
    * invalidateAllMemoriesCache() drop instead (issue #1902 Step 5).
    */
   private async patchHotMemoriesCache(
-    opts: { addedPath?: string; removedPath?: string },
+    opts: { addedPath?: string; removedPath?: string; frontmatterOnly?: boolean },
     scope: "memory-create" | "memory-mutate" = "memory-mutate"
   ): Promise<void> {
     const prevVersion = this.getMemoryCorpusVersion();
@@ -4573,7 +4549,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     const keyId = this.hotCacheKeyId();
     const warm =
       this.hotMemoriesCacheEnabled &&
-      getCachedMemories(this.baseDir, prevVersion, keyId, this.hotCacheTtlMs()) !== null;
+      hotCacheEntryWarm(this.baseDir, prevVersion, keyId, this.hotCacheTtlMs());
     if (warm && opts.removedPath !== undefined && !this.isColdOrArchiveTierPath(opts.removedPath)) {
       updateCacheOnDelete(this.baseDir, opts.removedPath, keyId);
     }
@@ -4586,6 +4562,9 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     // memory-status is deliberately NOT bumped here so plain creates/content
     // edits don't invalidate the entity cache (issue #1902).
     const { produced, exclusive } = this.bumpMemoryCorpusVersionExclusive({ changedPath: opts.addedPath ?? opts.removedPath });
+    if (opts.frontmatterOnly && opts.addedPath && exclusive && produced === prevVersion + 1) {
+      recordFrontmatterWrite(this.baseDir, keyId, produced, opts.addedPath);
+    }
     if (scope === "memory-create" || opts.removedPath !== undefined) bumpCorpusMembershipVersion(this.baseDir);
     deleteInFlightReadsForDir(this.baseDir);
     let patchedOk = warm;
@@ -4608,7 +4587,6 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
       const [parsed] = await reading;
       if (parsed) {
         parsedWrite = parsed;
-        if (warm) updateCacheOnWrite(this.baseDir, parsed, keyId);
       } else {
         // Could not re-parse the write — don't trust the patched entry; leaving
         // it tagged at prevVersion means the version-bumped read rejects it
@@ -4630,15 +4608,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
       // Otherwise a concurrent read has already republished disk truth at the
       // newer version, or our patched corpus lacks a peer's write — either way
       // leave it version-rejected so the next read rescans.
-      const patched = getCachedMemories(this.baseDir, prevVersion, keyId);
-      if (patched) {
-        // COS-825: carry the stat snapshot through the re-key. The written
-        // path's stamp is gone (updateCacheOnWrite unvouches it), so validation
-        // never falsely promotes the patched file — but every other stamp
-        // survives, so the next full scan reuses unchanged records.
-        const stats = getHotCacheEntry(this.baseDir, keyId)?.stats;
-        setCachedMemories(this.baseDir, patched, produced, keyId, this.hotCacheTtlMs(), stats);
-      }
+      rekeyAfterWrite(this.baseDir, prevVersion, keyId, parsedWrite);
     }
     // Evict the non-hot layers (scope-aware, #1904): a create clears only the
     // derived views (global QMD + entity stay warm); a mutate/rollback also
@@ -5393,7 +5363,10 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
       });
     }
     if (mentionReentry && !entityMentionEpoch.neutral(memory.frontmatter, updated)) entityMentionEpoch.bump(this.baseDir, memory.path);
-    await this.patchHotMemoriesCache({ addedPath: memory.path });
+    await this.patchHotMemoriesCache({
+      addedPath: memory.path,
+      frontmatterOnly: mentionReentry && existedBeforeWrite && lockedId === updated.id,
+    });
     if (memory.path.includes(`${path.sep}cold${path.sep}`)) {
       this.invalidateColdMemoriesCache();
     }
@@ -6529,7 +6502,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     const keyId = this.hotCacheKeyId();
     const warm =
       this.hotMemoriesCacheEnabled &&
-      getCachedMemories(this.baseDir, prevVersion, keyId, this.hotCacheTtlMs()) !== null;
+      hotCacheEntryWarm(this.baseDir, prevVersion, keyId, this.hotCacheTtlMs());
     // Record each applied patch so the end-of-flush re-key can re-apply them on
     // top of whatever is cached at prevVersion — robust to a concurrent scan
     // that republished an UNpatched corpus mid-flush (Cursor Medium #1902).
@@ -6616,13 +6589,15 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
                 }
               : m;
           });
+          const entry = getHotCacheEntry(this.baseDir, keyId);
           setCachedMemories(
             this.baseDir,
             reapplied,
             produced,
             keyId,
             this.hotCacheTtlMs(),
-            getHotCacheEntry(this.baseDir, keyId)?.stats,
+            entry?.stats,
+            entry?.loadedAt,
           );
         }
       }

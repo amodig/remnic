@@ -37,6 +37,46 @@ async function withDir(run: (memoryDir: string, storage: StorageManager) => Prom
   }
 }
 
+for (const peerWrite of [false, true]) {
+  test(`metadata during a cold scan: ${peerWrite ? "a peer bump forces a fresh read" : "replay just the edited row"}`, async () => {
+    await withDir(async (dir, storage) => {
+      await storage.writeMemory("fact", "score me", { source: "test" });
+      await storage.writeMemory("fact", "keep me", { source: "test" });
+      const initial = await storage.readAllMemories();
+      const target = initial.find(m => m.content.includes("score me"))!;
+      const other = initial.find(m => m.content.includes("keep me"))!;
+      clearMemoryCache();
+      const writer = new StorageManager(dir);
+      // Interleave after the scan read the old bytes, before it can publish them.
+      const read = storage["_readAllMemoriesFromDisk"].bind(storage);
+      let once = true;
+      storage["_readAllMemoriesFromDisk"] = async (...args) => {
+        const rows = await read(...args);
+        if (once) {
+          once = false;
+          assert.ok(await writer.writeMemoryFrontmatter(target, { heatScore: 0.25 }));
+          if (peerWrite) {
+            await writeFile(other.path, (await readFile(other.path, "utf8")).replace("keep me", "changed"));
+            bumpMemoryCorpusVersionForDir(dir);
+          }
+          assert.ok(await writer.writeMemoryFrontmatter(target, { heatScore: 0.75 }));
+        }
+        return rows;
+      };
+      const raced = await storage.readAllMemories();
+      const next = await storage.readAllMemories();
+      assert.equal(next.find(m => m.path === target.path)?.frontmatter.heatScore, 0.75);
+      assert.ok(next.some(m => m.content.includes(peerWrite ? "changed" : "keep me")));
+      assert.equal(hotCacheReadStats.fullScans, peerWrite ? 2 : 1);
+      assert.equal(hotCacheReadStats.replayedScans, peerWrite ? 0 : 1);
+      if (!peerWrite) {
+        assert.equal(raced.find(m => m.path === target.path)?.frontmatter.heatScore, 0.75);
+        assert.strictEqual(next.find(m => m.path === other.path), raced.find(m => m.path === other.path));
+      }
+    });
+  });
+}
+
 test("a peer process version bump promotes the unchanged entry instead of re-reading (COS-825)", async () => {
   await withDir(async (_memoryDir, storage) => {
     await storage.writeMemory("fact", "alpha stat fact", { source: "test" });
