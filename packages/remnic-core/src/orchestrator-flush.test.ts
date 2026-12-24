@@ -2118,6 +2118,7 @@ test("runExtraction preserves deduped buffers when the caller aborts during meta
   const abortController = new AbortController();
   const orchestrator = Object.create(Orchestrator.prototype) as any;
   orchestrator.config = config;
+  orchestrator.extractionQueueCoordinator = new ExtractionQueueCoordinator(1);
   orchestrator.buffer = {
     clearAfterExtraction: async () => {
       clearCalls += 1;
@@ -2742,6 +2743,7 @@ test("runExtraction aborts before late buffer clearing when the caller cancels",
 
   const orchestrator = Object.create(Orchestrator.prototype) as any;
   orchestrator.config = config;
+  orchestrator.extractionQueueCoordinator = new ExtractionQueueCoordinator(1);
   orchestrator.buffer = {
     clearAfterExtraction: async () => {
       clearCalls += 1;
@@ -2803,6 +2805,7 @@ test("runExtraction still clears the session buffer after persistence even if re
 
   const orchestrator = Object.create(Orchestrator.prototype) as any;
   orchestrator.config = config;
+  orchestrator.extractionQueueCoordinator = new ExtractionQueueCoordinator(1);
   orchestrator.buffer = {
     clearAfterExtraction: async () => {
       clearCalls += 1;
