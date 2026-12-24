@@ -15,6 +15,7 @@ import {
   getCachedMemories,
   invalidateAllForDir,
   invalidateDerivedAndGlobalForDir,
+  rekeyAfterWrite,
   setCachedMemories,
   updateCacheOnDelete,
   updateCacheOnWrite,
@@ -178,8 +179,24 @@ test("hot cache: updateCacheOnWrite unvouches only the written path's stamp (nev
   clearMemoryCache();
 });
 
+test("hot cache: re-key preserves the map and TTL and refuses a late or differently keyed patch", () => {
+  const dir = "/tmp/remnic-hot-unit-rekey";
+  clearMemoryCache();
+  setCachedMemories(dir, [mem("a.md")], 5, "key", 0, new Map(STATS), 100);
+  const original = getHotCacheEntry(dir, "key");
+  assert.ok(original);
+  rekeyAfterWrite(dir, 5, "key", mem("a.md", "fresh"));
+  rekeyAfterWrite(dir, 5, "key", mem("a.md", "late"));
+  rekeyAfterWrite(dir, 6, "other", mem("a.md", "wrong key"));
+  assert.strictEqual(getHotCacheEntry(dir, "key")?.memories, original.memories);
+  assert.equal(getCachedMemories(dir, 6, "key")?.[0]?.content, "fresh");
+  assert.equal(getHotCacheEntry(dir, "key")?.loadedAt, 100);
+  clearMemoryCache();
+});
+
 test("hot cache: read counters track validated hits vs full scans", () => {
   clearMemoryCache();
   assert.equal(hotCacheReadStats.validatedHits, 0);
   assert.equal(hotCacheReadStats.fullScans, 0);
+  assert.equal(hotCacheReadStats.replayedScans, 0);
 });

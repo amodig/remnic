@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { hotCacheReadStats } from "@remnic/core/memory-cache";
 
 import { startEventLoopLagMonitor, type LagSample } from "./event-loop-lag.js";
 
 function harness(samples: LagSample[]) {
   const warnings: string[] = [];
+  const reports: string[] = [];
   let tick: (() => void) | undefined;
   const stop = startEventLoopLagMonitor({
     intervalMs: 30_000,
@@ -12,6 +14,7 @@ function harness(samples: LagSample[]) {
     warnMaxMs: 1_000,
     sample: () => samples.shift() ?? { p99Ms: 0, maxMs: 0 },
     warn: (m) => warnings.push(m),
+    info: (m) => reports.push(m),
     schedule: (fn) => {
       tick = fn;
       return () => {
@@ -19,13 +22,31 @@ function harness(samples: LagSample[]) {
       };
     },
   });
-  return { warnings, tick: () => tick?.(), stop, armed: () => tick !== undefined };
+  return { warnings, reports, tick: () => tick?.(), stop, armed: () => tick !== undefined };
 }
 
 test("stays silent while the loop is healthy", () => {
   const h = harness([{ p99Ms: 20, maxMs: 80 }]);
   h.tick();
   assert.deepEqual(h.warnings, []);
+  assert.deepEqual(h.reports, []);
+});
+
+test("reports only aggregate heap and scan counters once per active window", () => {
+  const h = harness([]);
+  try {
+    hotCacheReadStats.fullScans++;
+    hotCacheReadStats.replayedScans++;
+    h.tick();
+    h.tick();
+    assert.equal(h.reports.length, 1);
+    assert.match(h.reports[0]!, /^corpus cache: heapBytes=\d+ heapLimitBytes=\d+ fullScans=1 replayedScans=1 validatedHits=0$/);
+    assert.deepEqual(h.warnings, []);
+  } finally {
+    hotCacheReadStats.fullScans--;
+    hotCacheReadStats.replayedScans--;
+    h.stop();
+  }
 });
 
 test("warns with p99 and max when the loop stalls", () => {
@@ -35,6 +56,7 @@ test("warns with p99 and max when the loop stalls", () => {
   assert.match(h.warnings[0]!, /event loop lag/);
   assert.match(h.warnings[0]!, /p99=400ms/);
   assert.match(h.warnings[0]!, /max=2300ms/);
+  assert.match(h.warnings[0]!, /heapBytes=\d+ .*fullScans=\d+/);
 });
 
 test("a single long block warns even when p99 is low", () => {

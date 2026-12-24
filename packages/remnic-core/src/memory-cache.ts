@@ -33,7 +33,7 @@ export interface HotCacheStatEntry {
 export type HotCacheStatsSnapshot = Map<string, HotCacheStatEntry>;
 
 /** COS-825 diagnostics for the hot-memories read path. */
-export const hotCacheReadStats = { validatedHits: 0, fullScans: 0 };
+export const hotCacheReadStats = { validatedHits: 0, fullScans: 0, replayedScans: 0 };
 
 // Module-level singleton — shared across all StorageManager instances and sessions
 const hotCacheByDir = new Map<string, CacheEntry>();
@@ -77,6 +77,18 @@ function getVersionedCacheEntry<K, E extends { version: number; keyId: string; l
     return null;
   }
   return entry;
+}
+
+export function hotCacheEntryWarm(baseDir: string, version: number, keyId: string, ttlMs: number): boolean {
+  return getVersionedCacheEntry(hotCacheByDir, baseDir, version, keyId, ttlMs) !== null;
+}
+
+/** Re-key in place without copying the corpus or extending its original TTL. */
+export function rekeyAfterWrite(baseDir: string, prevVersion: number, keyId: string, memory?: MemoryFile): void {
+  const entry = getVersionedCacheEntry(hotCacheByDir, baseDir, prevVersion, keyId, 0);
+  if (!entry) return;
+  if (memory) updateCacheOnWrite(baseDir, memory, keyId);
+  entry.version++;
 }
 
 export function getCachedMemories(
@@ -702,6 +714,7 @@ export function clearMemoryCache(baseDir?: string): void {
   }
   hotCacheReadStats.validatedHits = 0;
   hotCacheReadStats.fullScans = 0;
+  hotCacheReadStats.replayedScans = 0;
   entityCacheStats.hits = 0;
   entityCacheStats.rebuilds = 0;
 }

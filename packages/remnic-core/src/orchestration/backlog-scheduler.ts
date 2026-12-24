@@ -35,6 +35,7 @@ import type { BufferDrainClaims, DrainLease } from "../storage/buffer-drain-clai
 import { BufferDrainRunner } from "./buffer-drain-runner.js";
 import type { DrainRunnerEvent, DrainSessionOutcome } from "./buffer-drain-runner.js";
 import type { ExtractionQueueCoordinator } from "./extraction-queue-coordinator.js";
+import type { MaintenanceScheduler } from "./maintenance.js";
 import type { ProviderBreakerSnapshot } from "./provider-breaker.js";
 
 /** What the scheduler needs from its host (structurally satisfied by the
@@ -42,6 +43,7 @@ import type { ProviderBreakerSnapshot } from "./provider-breaker.js";
 export interface BacklogSchedulerDeps {
   queue: Pick<ExtractionQueueCoordinator, "tryReserveKey" | "releaseKeyReservation" | "maxConcurrency">;
   claims: Pick<BufferDrainClaims, "list" | "listPage" | "claimFromSessionFile" | "isClaimed">;
+  consolidation?: Pick<MaintenanceScheduler, "isConsolidationInFlight" | "beginBacklogDrain">;
   /** Hosts without an admission fence and a live lease scan cannot attest to a drain. */
   maintenance?: {
     pauseIfIdle(): boolean;
@@ -297,7 +299,7 @@ export class BacklogScheduler {
   }
 
   private async tick(): Promise<void> {
-    if (this.ticking || this.stopped || this.maintenance) return;
+    if (this.ticking || this.stopped || this.maintenance || this.deps.consolidation?.isConsolidationInFlight()) return;
     this.ticking = true;
     const cursorBeforeTick = this.claimCursor;
     try {
@@ -331,7 +333,7 @@ export class BacklogScheduler {
         );
         return;
       }
-      if (this.stopped || this.maintenance) {
+      if (this.stopped || this.maintenance || this.deps.consolidation?.isConsolidationInFlight()) {
         this.claimCursor = cursorBeforeTick;
         return;
       }
@@ -420,6 +422,7 @@ export class BacklogScheduler {
     const controller = new AbortController();
     const { promise: settled, resolve: settle } = Promise.withResolvers<void>();
     this.inFlight.set(key, { controller, settled });
+    const release = this.deps.consolidation?.beginBacklogDrain();
     try {
       if (!(await this.claimForSubmit(key, needsClaim, this.options.ownerId))) return;
       // Stopped between the claim decision and the task: leave the claim
@@ -441,6 +444,7 @@ export class BacklogScheduler {
       this.reserved.delete(key);
       this.deps.queue.releaseKeyReservation(key);
       settle();
+      release?.(this.stopped);
     }
   }
 
@@ -575,6 +579,7 @@ export function wireBacklogScheduler(
     {
       queue,
       claims,
+      consolidation: orchestrator.maintenanceScheduler,
       maintenance: {
         pauseIfIdle: () => !orchestrator.maintenanceScheduler.isConsolidationInFlight() && queue.pauseIfIdle(),
         resume: () => queue.resumeAfterMaintenance(),

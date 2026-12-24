@@ -598,6 +598,56 @@ test("managed stop lets a blocked persist finish before sealing the queue and re
   }
 });
 
+test("consolidation waits for admitted backlog, blocks new claims and releases them on failure", { timeout: 10_000 }, async () => {
+  const dir = await mkTempMemoryDir("backlog-consolidation");
+  const host = new Orchestrator(makeHarmonicLifecycleConfig(dir, {
+    consolidateEveryN: 1, extractionMinChars: 0, extractionMinUserTurns: 1,
+  }));
+  const scheduler = wireBacklogScheduler(host, { pollMs: 3_600_000 });
+  const writing = Promise.withResolvers<void>();
+  const finish = Promise.withResolvers<void>();
+  const pass = Promise.withResolvers<void>();
+  let runs = 0;
+  stubExtraction(host, () => singleFactResult("consolidation test"));
+  stubPersistExtraction(host, async () => {
+    writing.resolve();
+    await finish.promise;
+    return ["fact-1"];
+  });
+  try {
+    await host.buffer.addTurn("first", turn("first fact", "first"));
+    await host.buffer.save();
+    scheduler.start();
+    await writing.promise;
+    host.maintenanceScheduler.maybeScheduleConsolidation(true, async () => {
+      runs++;
+      await pass.promise;
+      throw new Error("failed pass");
+    });
+    await host.buffer.addTurn("next", turn("next fact", "next"));
+    await host.buffer.save();
+    await scheduler.tickForTest();
+    assert.equal(runs, 0, "a pending pass cannot race an admitted write");
+    finish.resolve();
+    await scheduler.settleForTest();
+    assert.equal(runs, 1);
+    await scheduler.tickForTest();
+    assert.equal(scheduler.snapshot().counters.claimed, 1);
+    assert.equal(host.storage.isBufferSessionClaimed("next"), false);
+    pass.resolve();
+    assert.ok(await host.waitForConsolidationIdle(2_000));
+    await scheduler.tickForTest();
+    await scheduler.settleForTest();
+    assert.equal(scheduler.snapshot().counters.processed, 2);
+  } finally {
+    finish.resolve();
+    pass.resolve();
+    await scheduler.stop();
+    await host.destroy();
+    await cleanupDir(dir);
+  }
+});
+
 test("managed stop waits for detached consolidation and ignores rollback from an older prepare", async () => {
   const dir = await mkTempMemoryDir("maintenance-consolidation");
   const host = new Orchestrator(makeHarmonicLifecycleConfig(dir, { consolidateEveryN: 1 }));
