@@ -83,6 +83,17 @@ function holdFirstScan(sm: StorageManager): {
   };
 }
 
+test("readAllMemories: simultaneous cold readers start only one disk scan", async () => {
+  await withStorage("remnic-cold-burst-", async (sm) => {
+    await sm.writeMemory("fact", "shared cold read");
+    sm.invalidateAllMemoriesCacheForDir();
+    const spy = installScanSpy(sm);
+    const results = await Promise.all([sm.readAllMemories(), sm.readAllMemories(), sm.readAllMemories()]);
+    for (const rows of results) assert.equal(rows[0]?.content, "shared cold read");
+    assert.equal(spy.scans(), 1);
+  });
+});
+
 test("readAllMemories: an unfired signal changes nothing", async () => {
   await withStorage("remnic-2307-memories-inert-", async (sm) => {
     await sm.writeMemory("fact", "inert signal memory");

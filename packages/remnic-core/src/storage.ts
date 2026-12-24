@@ -4382,12 +4382,13 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     // The in-flight slot get/set/delete also key on this snapshot so a mid-scan
     // key change can't orphan the slot registered under the old identity.
     const keyId = this.hotCacheKeyId();
-    const joined = await this.tryJoinInFlight(keyId, options);
+    const joined = this.tryJoinInFlight(keyId, options);
     if (joined !== null) return joined;
     const served = await serveHotMemoriesValidated(this, options?.abortSignal);
     if (served !== null) return this.rememberMemorySnapshots(served);
-    // COS-825 round-5 re-probe: cold bursts all pass the first probe before validation yields.
-    const rejoined = await this.tryJoinInFlight(keyId, options);
+    checkCorpusReadAbort(options);
+    // A miss must not yield before scan.arm(): simultaneous cold readers would each start a scan.
+    const rejoined = this.tryJoinInFlight(keyId, options);
     if (rejoined !== null) return rejoined;
 
     // Sole-waiter cancellation lives with the registry that decides whether this scan is
@@ -4417,15 +4418,12 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
     }
   }
 
-  /** Join an in-flight corpus scan if one exists (null = caller starts the scan); joins precede COS-825 validation. */
-  private async tryJoinInFlight(keyId: string, options?: CorpusReadOptions): Promise<MemoryFile[] | null> {
+  private tryJoinInFlight(keyId: string, options?: CorpusReadOptions): Promise<MemoryFile[]> | null {
     const inFlight = attachInFlightReader(this.baseDir, keyId, options?.abortSignal);
     if (!inFlight) return null;
-    try {
-      return this.rememberMemorySnapshots(await raceAbort(inFlight.read, options?.abortSignal, "corpus read aborted"));
-    } finally {
-      inFlight.waiter.leave();
-    }
+    return raceAbort(inFlight.read, options?.abortSignal, "corpus read aborted")
+      .then(rows => this.rememberMemorySnapshots(rows))
+      .finally(inFlight.waiter.leave);
   }
 
   /** Invalidate the readAllMemories() cache after writes that add/remove memories. */
