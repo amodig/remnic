@@ -38,11 +38,14 @@ function prePushOnBranch(source) {
     writeFileSync(join(tree, "packages", "remnic-core", "src", "pre-push-anti-slop-fixture.ts"), source);
     git(tree, ["add", "packages/remnic-core/src/pre-push-anti-slop-fixture.ts"]);
     git(tree, [...identity, "commit", "-q", "-m", "fixture"]);
-    return spawnSync(process.execPath, ["scripts/check-pre-push.mjs"], {
+    const result = spawnSync(process.execPath, ["scripts/check-pre-push.mjs"], {
       cwd: tree,
       encoding: "utf8",
       env: { ...process.env, REMNIC_PRE_PUSH_ONLY: "scoped anti-slop", REMNIC_PRE_PUSH_BASE_REF: base, REMNIC_ANTI_SLOP_BASE_REF: "" },
     });
+    const output = result.stdout + result.stderr;
+    assert.ok(output.includes(`against ${base}`), output);
+    return result;
   } finally {
     git(repoRoot, ["worktree", "remove", "--force", tree]);
     rmSync(dir, { recursive: true, force: true });

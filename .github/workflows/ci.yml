@@ -213,15 +213,14 @@ jobs:
   # selectTestShard is an exact partition (enforced by test), so the package
   # pair's union is exactly its unsharded suite.
   #
-  # Runner selection (public repo, self-hosted safety): the `remnic` pool only
-  # serves package tests on pushes to main and manual runs from main. Every pull
-  # request runs on GitHub-hosted runners. Pool down? Temporarily replace the
-  # expression with 'ubuntu-latest'.
+  # Only upstream has the `remnic` pool. Keep forks and all PRs on hosted runners.
   tests:
     if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
-    # Root and pull request jobs stay hosted. Trusted main runs may use the
-    # self-hosted pool for package tests.
-    runs-on: ${{ (matrix.shard != 'root' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main') && 'remnic' || 'ubuntu-latest' }}
+    runs-on: >-
+      ${{ github.repository == 'joshuaswarren/remnic' &&
+          matrix.shard != 'root' &&
+          (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+          github.ref == 'refs/heads/main' && 'remnic' || 'ubuntu-latest' }}
     timeout-minutes: 20
     strategy:
       fail-fast: false
