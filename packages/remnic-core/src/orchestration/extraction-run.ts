@@ -59,6 +59,7 @@ export interface ExtractionRunCoordinatorDeps {
   config: PluginConfig;
   /** Plugin-instance scope for the extraction-LLM health record (AGENTS: scope singletons per plugin ID). */
   llmScope?: string;
+  trackOperation?: (operation: Promise<unknown>) => void;
   getBuffer: () => SmartBuffer;
   getExtraction: () => Pick<ExtractionEngine, "extract">;
   getStorageRouter: () => Pick<NamespaceStorageRouter, "storageFor">;
@@ -424,6 +425,10 @@ export class ExtractionRunCoordinator {
     const throwIfAborted = (stage: string, signal: AbortSignal | undefined = options.abortSignal): void => {
       throwIfRecallAborted(signal, `extraction aborted (${stage})`);
     };
+    const racePhase = <T>(operation: Promise<T>, signal: AbortSignal | undefined, message: string): Promise<T> => {
+      if (signal) this.deps.trackOperation?.(operation);
+      return raceRecallAbort(operation, signal, message);
+    };
     const runPassiveCapture = async (
       captureTurns: readonly BufferTurn[],
       captureOptions: {
@@ -461,7 +466,7 @@ export class ExtractionRunCoordinator {
         scheduleDeadlineAbort();
       }
       try {
-        await raceRecallAbort(
+        await racePhase(
           this.deps.maybeCapturePassiveCorrections(captureTurns, {
             ...captureOptions,
             ...(captureSignal ? { abortSignal: captureSignal } : {}),
@@ -692,17 +697,10 @@ export class ExtractionRunCoordinator {
           throwIfDeadlineExceeded(phase);
         }
         if (operationSignal?.aborted) {
-          // Throw for the signal this guard just tested (extractionAbortSignal,
-          // which also carries the deadline/shutdown signals), not only the
-          // caller's raw signal — otherwise an aborted run proceeds and starts
-          // the phase's operation anyway.
+          // Check the combined signal: the caller alone misses shutdown and deadline aborts.
           throwIfAborted(phase, operationSignal);
         }
-        return await raceRecallAbort(
-          operation(),
-          operationSignal,
-          `extraction aborted (${phase})`,
-        );
+        return await racePhase(operation(), operationSignal, `extraction aborted (${phase})`);
       } catch (error) {
         if (clearTimerOnError) clearExtractionDeadlineTimer();
         if (!options.ignoreDeadline && typeof deadlineMs === "number" && Date.now() >= deadlineMs) {
@@ -859,7 +857,7 @@ export class ExtractionRunCoordinator {
       const probe = startProbeDeadline(extractionProbeOwned, extractionAbortSignal, this.deps.halfOpenProbeTimeoutMs);
       const engine = this.deps.getExtraction();
       try {
-        result = await raceRecallAbort(
+        result = await racePhase(
           extractChunkedExtraction(engine, this.config, normalizedTurns, existingEntities, probe.signal),
           probe.signal,
           "extraction aborted (during_extract)",

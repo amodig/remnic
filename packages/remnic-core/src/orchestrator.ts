@@ -782,6 +782,7 @@ export class Orchestrator {
       config: this.config,
       llmScope: this.serviceId,
       getBuffer,
+      trackOperation: (operation) => this.extractionQueueCoordinator.trackOperation(operation),
       providerBreaker: this.providerBreaker,
       getExtraction: () => this.extraction,
       getStorageRouter: () => this.storageRouter,

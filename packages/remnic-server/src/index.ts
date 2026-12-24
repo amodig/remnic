@@ -848,6 +848,7 @@ export async function startServer(options?: ServerRuntimeOptions): Promise<Serve
     authTokenEntriesGetter: () => getAllValidTokenEntriesCached(),
     tokenPathPolicy: (connector, pathname) => !isOAuthConnector(connector) || pathname === "/mcp",
     readiness: () => readiness,
+    extractionMaintenance: () => backlogScheduler,
     principal: parsedServerConfig.principal,
     trustPrincipalHeader: parsedServerConfig.trustPrincipalHeader,
     maxBodyBytes: parsedServerConfig.maxBodyBytes,

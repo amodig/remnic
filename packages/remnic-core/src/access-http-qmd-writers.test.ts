@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
-import { EventEmitter } from "node:events";
+import { EventEmitter, once } from "node:events";
+import { IncomingMessage, ServerResponse } from "node:http";
+import { Socket } from "node:net";
+import { handleMaintenanceAdmin } from "./access-http-maintenance.js";
 import test from "node:test";
 import { EngramAccessHttpServer } from "./access-http.js";
 import type { EngramAccessService } from "./access-service.js";
@@ -67,6 +70,14 @@ test("only the primary operator can inspect, pause or resume QMD writers", async
   await expectState("POST", "/resume", "running");
   await expectState("POST", "/resume", "running");
   await expectState("GET", "", "running");
+
+  for (const route of ["prepare-stop", "stop-ready", "resume"]) {
+    const url = `http://127.0.0.1:${port}/engram/v1/admin/extraction/${route}`;
+    const method = route === "stop-ready" ? "GET" : "POST";
+    const control = (token: string) => fetch(url, { method, headers: { authorization: `Bearer ${token}` } });
+    assert.equal((await control("secondary")).status, 403);
+    assert.equal((await control("owner")).status, 503);
+  }
 });
 
 test("a string-token loader cannot supply a QMD operator when no primary token is configured", async (t) => {
@@ -82,4 +93,26 @@ test("a string-token loader cannot supply a QMD operator when no primary token i
     headers: { authorization: "Bearer legacy" },
   });
   assert.equal(response.status, 403);
+});
+
+test("an undelivered prepare response releases only its own pause", async () => {
+  for (const delivered of [false, true]) {
+    const socket = new Socket();
+    const res = new ServerResponse(new IncomingMessage(socket));
+    let cancelled = false;
+    await handleMaintenanceAdmin(
+      "POST", "/engram/v1/admin/extraction/prepare-stop", res, () => true,
+      (code) => assert.equal(code, 200),
+      () => ({
+        prepareStop: async () => () => { cancelled = true; },
+        readyToStop: async () => true,
+        resumeAfterMaintenance: () => assert.fail("must not resume a different attempt"),
+      }), new AbortController().signal,
+    );
+    if (delivered) res.emit("finish");
+    const closed = once(socket, "close");
+    socket.destroy();
+    await closed;
+    assert.equal(cancelled, !delivered);
+  }
 });

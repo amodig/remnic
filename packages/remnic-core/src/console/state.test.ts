@@ -3,6 +3,7 @@ import { test } from "node:test";
 import { mkdtempSync, writeFileSync, mkdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { ExtractionQueueCoordinator } from "../orchestration/extraction-queue-coordinator.js";
 
 import {
   gatherConsoleState,
@@ -98,6 +99,23 @@ test("missing optional accessors fall back to placeholders", async () => {
   assert.equal(snapshot.bufferState.turnsCount, 0);
   // No errors — these are graceful empty fallbacks, not failures.
   assert.deepEqual(snapshot.errors, []);
+});
+
+test("console depth counts running work even when the FIFO is empty", async () => {
+  const queue = new ExtractionQueueCoordinator(1);
+  const host = makeOrchestrator({ extractionQueueCoordinator: queue });
+  const snapshot = async () => (await gatherConsoleState(host)).extractionQueue;
+  const write = Promise.withResolvers<void>();
+  queue.enqueue(() => write.promise);
+  try {
+    assert.deepEqual(await snapshot(), { depth: 1, queued: 0, running: 1, recentVerdicts: [] });
+    queue.enqueue(async () => {});
+    assert.deepEqual(await snapshot(), { depth: 2, queued: 1, running: 1, recentVerdicts: [] });
+  } finally {
+    write.resolve();
+  }
+  assert.ok(await queue.waitForIdle(1_000));
+  assert.deepEqual(await snapshot(), { depth: 0, queued: 0, running: 0, recentVerdicts: [] });
 });
 
 test("optional accessors populate extractionQueue and dedupRecent", async () => {

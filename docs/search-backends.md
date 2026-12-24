@@ -761,6 +761,28 @@ All backends support `searchGlobal()`, which searches across all collections (no
 - **LanceDB**: Queries all tables in the database
 - **Meilisearch**: Uses `multiSearch` across all server indexes
 
+## Preparing a standalone daemon for a managed stop
+
+Use the primary operator bearer token. Stop incoming writes and confirm this
+process owns the backlog scheduler; a separate worker is not covered. Console
+`extractionQueue.depth` is queued plus running tasks, **not** a stop permit.
+
+1. Before pausing QMD writers, `POST /engram/v1/admin/extraction/prepare-stop`.
+   New scheduler submissions pause. The daemon waits up to 60 seconds for
+   accepted work, including operations still running after a caller timeout
+   and extraction-triggered consolidation. It closes extraction admission and
+   checks for lease files, even expired or orphaned ones. A failed preparation
+   releases its own pause.
+2. Require HTTP 200, `ready: true` and the expected daemon `pid`. Drain QMD
+   writers as described below. Immediately before stopping, require the same
+   proof from `GET /engram/v1/admin/extraction/stop-ready`, which checks leases
+   again. Independently verify service identity and durable queue receipts.
+3. **Do not stop or switch builds** on a timeout, missing endpoint, unexpected
+   reply or failed check. If abandoning a prepared stop on the same running
+   daemon, resume any QMD writers you paused, then send
+   `POST /engram/v1/admin/extraction/resume`. Serialize maintenance operations;
+   don't resume another operator's pause. Pauses do not survive restart.
+
 ## Pausing QMD writers for maintenance
 
 Using the daemon's primary operator bearer token, send `POST /engram/v1/admin/qmd-writers/pause`.

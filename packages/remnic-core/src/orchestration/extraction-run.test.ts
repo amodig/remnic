@@ -13,6 +13,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 
+import { ExtractionQueueCoordinator } from "./extraction-queue-coordinator.js";
 import { SmartBuffer } from "../buffer.js";
 import { preemptedExtractionError } from "../abort-error.js";
 import {
@@ -2176,8 +2177,10 @@ test("half-open probe timeout keeps the caller deadline enforced while the failu
   });
   try {
     let calls = 0;
+    const queue = new ExtractionQueueCoordinator();
     const coord = new ExtractionRunCoordinator({
       ...h.makeDeps(),
+      trackOperation: (operation) => queue.trackOperation(operation),
       halfOpenProbeTimeoutMs: 20,
       getExtraction: () => ({
         extract: async (_turns, _entities, signal) => {
@@ -2193,7 +2196,8 @@ test("half-open probe timeout keeps the caller deadline enforced while the failu
     await h.run(coord, "fp-1"); // opens the breaker
     // Recording the probe failure must not outlive the caller deadline.
     const storage = await h.storageForNs("default");
-    storage.updateMeta = () => new Promise<never>(() => {});
+    const write = Promise.withResolvers<void>();
+    storage.updateMeta = () => write.promise;
     const guard = Promise.withResolvers<"hung">();
     const guardTimer = setTimeout(() => guard.resolve("hung"), 2_000);
     const outcome = await Promise.race([
@@ -2210,6 +2214,10 @@ test("half-open probe timeout keeps the caller deadline enforced while the failu
     ]);
     clearTimeout(guardTimer);
     assert.notEqual(outcome, "hung", "the caller deadline cut the hung metadata write");
+    assert.equal(queue.pauseIfIdle(), false, "the underlying metadata write is still pending");
+    write.resolve();
+    await write.promise;
+    assert.equal(queue.pauseIfIdle(), true);
   } finally {
     await h.cleanup();
   }

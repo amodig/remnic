@@ -29,6 +29,7 @@ import {
   mkTempMemoryDir,
   singleFactResult,
   stubExtraction,
+  stubPersistExtraction,
 } from "./testing/orchestrator-lite.js";
 import type { DrainLease } from "./storage/buffer-drain-claims.js";
 import type { BufferTurn } from "./types.js";
@@ -509,7 +510,119 @@ test("stop aborts in-flight drains; a fresh start resumes the still-claimed back
   }
 });
 
+test("maintenance fences discovery and unwinds on cancellation or scan failure", { timeout: 5_000 }, async () => {
+  const queue = new ExtractionQueueCoordinator(1);
+  const state: StubState = {
+    counts: new Map([["new", { turns: 1, retainedTurns: 0 }]]),
+    claimed: new Set(), claimTurns: new Map(), claimedThisRun: new Set(), outcomes: [], drained: [],
+  };
+  const deps = makeDeps(state, queue);
+  const discovery = Promise.withResolvers<typeof state.counts>();
+  deps.liveBufferCounts = () => discovery.promise;
+  const scan = Promise.withResolvers<boolean>();
+  const scanning = Promise.withResolvers<void>();
+  deps.maintenance = {
+    pauseIfIdle: () => queue.pauseIfIdle(),
+    resume: () => queue.resumeAfterMaintenance(),
+    hasLeaseFiles: () => { scanning.resolve(); return scan.promise; },
+  };
+  const scheduler = new BacklogScheduler(deps, { pollMs: 3_600_000 });
+  scheduler.start();
+  try {
+    const controller = new AbortController();
+    const first = scheduler.prepareStop(controller.signal);
+    discovery.resolve(state.counts);
+    await scanning.promise;
+    assert.equal(state.claimedThisRun.size, 0);
+    assert.equal(queue.enqueue(async () => {}), false);
+    controller.abort();
+    assert.equal(queue.enqueue(async () => {}), true);
+    assert.equal(await first, false, "cancellation does not wait for a stuck lease scan");
+    scan.resolve(false);
+    deps.maintenance.hasLeaseFiles = async () => { throw new Error("lease scan failed"); };
+    await assert.rejects(scheduler.prepareStop(AbortSignal.timeout(2_000)), /lease scan failed/);
+    assert.equal(await scheduler.readyToStop(), false);
+    await scheduler.tickForTest();
+    await scheduler.settleForTest();
+    assert.ok(state.claimedThisRun.has("new"), "failed drain reopens scheduler and queue");
+  } finally {
+    await scheduler.stop();
+  }
+});
+
 // ── Real wiring: scheduler over a real orchestrator (native claim path) ────
+
+test("managed stop lets a blocked persist finish before sealing the queue and releasing the lease", { timeout: 10_000 }, async () => {
+  const dir = await mkTempMemoryDir("backlog-maintenance");
+  const host = new Orchestrator(makeHarmonicLifecycleConfig(dir, { extractionMinChars: 0, extractionMinUserTurns: 1 }));
+  const writing = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  stubExtraction(host, () => singleFactResult("maintenance test"));
+  stubPersistExtraction(host, async () => {
+    writing.resolve();
+    await release.promise;
+    return ["fact-1"];
+  });
+  const scheduler = wireBacklogScheduler(host, { pollMs: 3_600_000 });
+  const queue = host.extractionQueueCoordinator;
+  const claims = host.storage.bufferDrainClaims();
+  try {
+    await host.buffer.addTurn("busy", turn("maintenance test", "busy"));
+    await host.buffer.save();
+    scheduler.start();
+    await writing.promise;
+    assert.equal(await scheduler.prepareStop(AbortSignal.timeout(10)), false);
+    assert.equal(await scheduler.readyToStop(), false, "timeout cannot attest to a running write");
+    const signal = AbortSignal.timeout(5_000);
+    const prepared = scheduler.prepareStop(signal);
+    assert.equal(await scheduler.prepareStop(signal), false, "a second attempt cannot steal the pause");
+    assert.equal(await scheduler.readyToStop(), false);
+    assert.equal(await claims.hasLeaseFiles(), true);
+    assert.equal(queue.running, 1);
+    release.resolve();
+    assert.ok(await prepared);
+    assert.equal(scheduler.snapshot().counters.processed, 1);
+    assert.equal(await claims.hasLeaseFiles(), false);
+    assert.equal(queue.isProcessing, false);
+    assert.equal(queue.enqueue(async () => {}, { front: true }), false);
+    assert.equal(queue.tryReserveKey("late"), false);
+    assert.ok(await scheduler.readyToStop());
+    scheduler.resumeAfterMaintenance();
+    assert.equal(await scheduler.readyToStop(), false);
+    assert.ok(queue.enqueue(async () => {}));
+  } finally {
+    release.resolve();
+    await scheduler.stop();
+    await host.destroy();
+    await cleanupDir(dir);
+  }
+});
+
+test("managed stop waits for detached consolidation and ignores rollback from an older prepare", async () => {
+  const dir = await mkTempMemoryDir("maintenance-consolidation");
+  const host = new Orchestrator(makeHarmonicLifecycleConfig(dir, { consolidateEveryN: 1 }));
+  const scheduler = wireBacklogScheduler(host, { pollMs: 3_600_000 });
+  const pass = Promise.withResolvers<void>();
+  scheduler.start();
+  try {
+    await scheduler.tickForTest();
+    host.maintenanceScheduler.maybeScheduleConsolidation(true, () => pass.promise);
+    assert.ok(host.maintenanceScheduler.isConsolidationInFlight());
+    assert.equal(await scheduler.prepareStop(AbortSignal.timeout(20)), false);
+    pass.resolve();
+    const rollback = await scheduler.prepareStop(AbortSignal.timeout(2_000));
+    assert.ok(rollback);
+    scheduler.resumeAfterMaintenance();
+    assert.ok(await scheduler.prepareStop(AbortSignal.timeout(2_000)));
+    rollback();
+    assert.ok(await scheduler.readyToStop(), "the newer pause still belongs to the second caller");
+  } finally {
+    pass.resolve();
+    await scheduler.stop();
+    await host.destroy();
+    await cleanupDir(dir);
+  }
+});
 
 test("a wired scheduler drains real backlog and resumes after tombstone-consuming ingress", async () => {
   const memoryDir = await mkTempMemoryDir("backlog-sched-wired");
