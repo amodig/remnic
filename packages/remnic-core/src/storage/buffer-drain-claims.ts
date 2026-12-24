@@ -407,6 +407,11 @@ export class BufferDrainClaims {
     return path.join(this.stateDir, "buffer", "drain");
   }
 
+  /** Include orphaned, expired and unreadable leases, even for empty claims. */
+  async hasLeaseFiles(): Promise<boolean> {
+    return (await this.drainNames()).some((name) => name.endsWith(".lease.json"));
+  }
+
   private fileFor(key: string): string {
     return path.join(this.dir, bufferSessionFileName(key));
   }
@@ -998,13 +1003,17 @@ export class BufferDrainClaims {
   }
 
   /** Claim body file names in the drain directory (no leases, inboxes, summaries or locks). */
-  private async claimNames(): Promise<string[] | null> {
+  private async claimNames(): Promise<string[]> {
+    return (await this.drainNames()).filter((name) => name.endsWith(".json") && !name.endsWith(".lease.json")).sort();
+  }
+
+  private async drainNames(): Promise<string[]> {
     try {
-      return (await readdir(this.dir)).filter((name) => name.endsWith(".json") && !name.endsWith(".lease.json")).sort();
+      return await readdir(this.dir);
     } catch (err) {
       // SAFETY: readdir rejects with NodeJS system errors; only the ENOENT
       // (no claims directory yet) case maps to an empty listing.
-      if ((err as NodeJS.ErrnoException | undefined)?.code === "ENOENT") return null;
+      if ((err as NodeJS.ErrnoException | undefined)?.code === "ENOENT") return [];
       throw err;
     }
   }
@@ -1046,7 +1055,7 @@ export class BufferDrainClaims {
   /** Every claim with its lease state (CLI scan + summaries). */
   async list(): Promise<DrainClaimListing[]> {
     const out: DrainClaimListing[] = [];
-    for (const name of (await this.claimNames()) ?? []) {
+    for (const name of await this.claimNames()) {
       const listing = await this.describeClaim(name);
       if (listing) out.push(listing);
     }
@@ -1066,7 +1075,7 @@ export class BufferDrainClaims {
    */
   async listPage(afterName: string | undefined, limit: number): Promise<{ entries: DrainClaimListing[]; nextCursor?: string }> {
     const names = await this.claimNames();
-    if (names === null) return { entries: [] };
+    if (names.length === 0) return { entries: [] };
     const start = afterName === undefined ? 0 : names.findIndex((name) => name > afterName);
     const out: DrainClaimListing[] = [];
     // The cursor is the LAST CONSUMED entry name: the next page starts

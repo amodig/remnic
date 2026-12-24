@@ -153,6 +153,35 @@ test("a booted daemon drains persisted backlog through the real pipeline (actual
       const body = JSON.parse(await readFile(path.join(drainDir, name), "utf8")) as { entry?: { turns?: string[] } };
       assert.equal(body.entry?.turns?.length ?? 0, 0, `claim ${name} ended as an empty tombstone`);
     }
+
+    const admin = `http://127.0.0.1:${result.port}/engram/v1/admin`;
+    const request = (route: string, method = "POST") => fetch(`${admin}/${route}`, {
+      method, headers: { authorization: "Bearer test-token" },
+    });
+    const prepare = () => request("extraction/prepare-stop");
+    const check = () => request("extraction/stop-ready", "GET");
+    const orphan = path.join(drainDir, "orphan.lease.json");
+    assert.equal((await check()).status, 409, "idle alone is not a stop permit");
+    await writeFile(orphan, "unreadable lease");
+    assert.equal((await prepare()).status, 409);
+    await rm(orphan);
+    const ready = await prepare();
+    assert.equal(ready.status, 200);
+    assert.equal(ready.headers.get("cache-control"), "no-store");
+    assert.deepEqual(await ready.json(), { ready: true, pid: process.pid });
+    await writeFile(orphan, "late lease");
+    assert.equal((await check()).status, 409, "recheck reads the directory again");
+    assert.equal((await request("extraction/resume")).status, 200);
+    await rm(orphan);
+    assert.equal((await check()).status, 409);
+    assert.equal((await prepare()).status, 200);
+    try {
+      assert.deepEqual(await (await request("qmd-writers/pause")).json(), { state: "drained", active: 0 });
+      assert.deepEqual(await (await check()).json(), { ready: true, pid: process.pid });
+    } finally {
+      await request("qmd-writers/resume");
+    }
+    await result.stop();
   } finally {
     await result?.stop().catch(() => {});
     await model.close();

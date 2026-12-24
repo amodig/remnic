@@ -27,6 +27,7 @@
 
 import { randomUUID } from "node:crypto";
 import { hostname } from "node:os";
+import { setTimeout as delay } from "node:timers/promises";
 import { resolveMaxTurnsPerSession } from "../buffer-session-cap.js";
 import { log } from "../logger.js";
 import type { Orchestrator } from "../orchestrator.js";
@@ -41,6 +42,12 @@ import type { ProviderBreakerSnapshot } from "./provider-breaker.js";
 export interface BacklogSchedulerDeps {
   queue: Pick<ExtractionQueueCoordinator, "tryReserveKey" | "releaseKeyReservation" | "maxConcurrency">;
   claims: Pick<BufferDrainClaims, "list" | "listPage" | "claimFromSessionFile" | "isClaimed">;
+  /** Hosts without an admission fence and a live lease scan cannot attest to a drain. */
+  maintenance?: {
+    pauseIfIdle(): boolean;
+    resume(): void;
+    hasLeaseFiles(): Promise<boolean>;
+  };
   /** Live per-key pending counts (counts only — never turn payloads). May be
    *  async: hosts with a lazily-loaded buffer load it here (idempotent). */
   liveBufferCounts():
@@ -143,6 +150,7 @@ export class BacklogScheduler {
   private timer: ReturnType<typeof setInterval> | undefined;
   private ticking = false;
   private stopped = true;
+  private maintenance?: { prepared: boolean };
 
   constructor(deps: BacklogSchedulerDeps, options: BacklogSchedulerOptions = {}) {
     this.deps = deps;
@@ -159,10 +167,56 @@ export class BacklogScheduler {
   /** Idempotent. Starts the poll timer (unref'd) and runs an initial tick. */
   start(): void {
     if (!this.stopped) return;
+    this.resumeAfterMaintenance();
     this.stopped = false;
     this.timer = setInterval(() => void this.tick(), this.options.pollMs);
     this.timer.unref?.();
     void this.tick();
+  }
+
+  /** Let submitted claims finish without aborting. Success returns a rollback
+   * scoped to this attempt in case the operator response cannot be delivered. */
+  async prepareStop(signal: AbortSignal): Promise<false | (() => void)> {
+    const controls = this.deps.maintenance;
+    if (!controls || this.stopped || this.maintenance || signal.aborted) return false;
+    const attempt = { prepared: false };
+    this.maintenance = attempt;
+    const cancelled = Promise.withResolvers<true>();
+    const cancel = () => {
+      if (this.maintenance === attempt) this.resumeAfterMaintenance();
+      cancelled.resolve(true);
+    };
+    signal.addEventListener("abort", cancel, { once: true });
+    try {
+      while (this.maintenance === attempt && !this.stopped) {
+        // A claim decision can still enqueue work. Only fence producers once it settles.
+        if (!this.ticking && !this.inFlight.size && !this.reserved.size && controls.pauseIfIdle()) {
+          // A wedged filesystem must not hold admission closed beyond the deadline.
+          const leased = await Promise.race([controls.hasLeaseFiles(), cancelled.promise]);
+          if (leased || this.maintenance !== attempt || this.stopped || !controls.pauseIfIdle()) return false;
+          attempt.prepared = true;
+          return cancel;
+        }
+        await delay(50);
+      }
+      return false;
+    } finally {
+      signal.removeEventListener("abort", cancel);
+      if (!attempt.prepared) cancel();
+    }
+  }
+
+  async readyToStop(): Promise<boolean> {
+    const attempt = this.maintenance;
+    if (!attempt?.prepared || this.stopped || !this.deps.maintenance) return false;
+    if (await this.deps.maintenance.hasLeaseFiles()) return false;
+    return this.maintenance === attempt && !this.stopped && this.deps.maintenance.pauseIfIdle();
+  }
+
+  resumeAfterMaintenance(): void {
+    if (!this.maintenance) return;
+    this.maintenance = undefined;
+    this.deps.maintenance?.resume();
   }
 
   /** Idempotent. Stops the timer, aborts in-flight drains (their claims stay
@@ -243,7 +297,7 @@ export class BacklogScheduler {
   }
 
   private async tick(): Promise<void> {
-    if (this.ticking || this.stopped) return;
+    if (this.ticking || this.stopped || this.maintenance) return;
     this.ticking = true;
     const cursorBeforeTick = this.claimCursor;
     try {
@@ -277,7 +331,10 @@ export class BacklogScheduler {
         );
         return;
       }
-      if (this.stopped) return;
+      if (this.stopped || this.maintenance) {
+        this.claimCursor = cursorBeforeTick;
+        return;
+      }
       const dropped = this.submitCandidates(candidates);
       // The concurrency bound stopped submission mid-page: rewind the page
       // cursor so the unsubmitted claims are re-listed on the next tick
@@ -512,10 +569,17 @@ export function wireBacklogScheduler(
   options: BacklogSchedulerOptions = {}
 ): BacklogScheduler {
   const runner = new BufferDrainRunner(orchestrator);
+  const queue = orchestrator.extractionQueueCoordinator;
+  const claims = orchestrator.storage.bufferDrainClaims();
   return new BacklogScheduler(
     {
-      queue: orchestrator.extractionQueueCoordinator,
-      claims: orchestrator.storage.bufferDrainClaims(),
+      queue,
+      claims,
+      maintenance: {
+        pauseIfIdle: () => !orchestrator.maintenanceScheduler.isConsolidationInFlight() && queue.pauseIfIdle(),
+        resume: () => queue.resumeAfterMaintenance(),
+        hasLeaseFiles: () => claims.hasLeaseFiles(),
+      },
       liveBufferCounts: async () => {
         // The daemon's buffer may be lazy: ensure the persisted state is in
         // memory before counting (load is guarded/idempotent).

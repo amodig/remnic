@@ -10,7 +10,7 @@ import { gunzipSync } from "node:zlib";
 import { currentCorrelationId, runWithCorrelationId } from "./access-correlation.js";
 import { log } from "./logger.js";
 import { respondBufferAdmissionError } from "./access-http-admission.js";
-import { handleQmdWriterAdmin } from "./access-http-qmd-writers.js";
+import { handleMaintenanceAdmin } from "./access-http-maintenance.js";
 import { resolveNamespaceCapabilities } from "./capabilities.js";
 import { WriteRateLimiter, type WriteRateLimitReservation } from "./write-rate-limiter.js";
 import { startEngramAccessHttpLagMonitor } from "./event-loop-lag.js";
@@ -312,6 +312,7 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
   protected readonly adminConsolePublicDir: string;
   private readonly adminConsolePrefillToken?: string;
   private readonly adminControls?: RemnicAdminControls;
+  private readonly extractionMaintenance: EngramAccessHttpServerOptions["extractionMaintenance"];
   private readonly trustPrincipalHeader: boolean;
   private readonly adapterRegistry: AdapterRegistry | null;
   private readonly readiness: () => AccessHttpReadinessState;
@@ -373,6 +374,7 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
     this.adminConsolePublicDir = options.adminConsolePublicDir ?? defaultAdminConsolePublicDir;
     this.adminConsolePrefillToken = options.adminConsolePrefillToken === true ? this.authToken : undefined;
     this.adminControls = options.adminControls;
+    this.extractionMaintenance = options.extractionMaintenance;
     this.trustPrincipalHeader = options.trustPrincipalHeader === true;
     this.readiness = options.readiness ?? (() => ({ ready: true, warmupAttempts: 0 }));
     this.resourceMetadataUrl = assertResourceMetadataUrl(options.resourceMetadataUrl);
@@ -897,21 +899,19 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
       return;
     }
 
-    if (handleQmdWriterAdmin(req.method, pathname, res, () => {
+    if (pathname.startsWith("/engram/v1/admin/") && await handleMaintenanceAdmin(req.method, pathname, res, () => {
       const matched = this.resolveMatchedEntry(req, pathname);
       return !!this.authToken && !!matched && this.timingSafeStringEqual(matched.token, this.authToken);
-    }, status => this.respondJson(res, 200, status))) return;
+    }, (code, body) => this.respondJson(res, code, body), this.extractionMaintenance, abortSignal)) return;
     if (
       req.method === "GET" &&
       (pathname === "/engram/v1/admin/dashboard" || pathname === "/remnic/v1/admin/dashboard")
     ) {
       this.requireOperatorToken();
       if (!this.adminControls) {
-        this.respondJson(res, 404, { error: "admin_controls_unavailable", code: "admin_controls_unavailable" });
-        return;
+        return this.respondJson(res, 404, { error: "admin_controls_unavailable", code: "admin_controls_unavailable" });
       }
-      this.respondJson(res, 200, await this.adminControls.status());
-      return;
+      return this.respondJson(res, 200, await this.adminControls.status());
     }
 
     if (

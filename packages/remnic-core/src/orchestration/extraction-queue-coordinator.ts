@@ -90,6 +90,8 @@ export class ExtractionQueueCoordinator {
   /** Whether the drain loop is currently running. */
   private processing = false;
   private accepting = true;
+  private maintenancePaused = false;
+  private pendingOperations = 0;
   /** Buffer keys with a task currently running (per-key exclusion). */
   private readonly activeKeys = new Set<string>();
   /**
@@ -147,6 +149,10 @@ export class ExtractionQueueCoordinator {
     return this.queue.length;
   }
 
+  get running(): number {
+    return this.activeForeground + this.activeBacklog;
+  }
+
   /** Whether the drain loop is currently running (idle-wait + test seam). */
   get isProcessing(): boolean {
     return this.processing;
@@ -164,7 +170,7 @@ export class ExtractionQueueCoordinator {
    * discard queued work.
    */
   enqueue(task: ExtractionQueueTask, options?: ExtractionQueueEnqueueOptions): boolean {
-    if (!this.accepting) return false;
+    if (!this.accepting || this.maintenancePaused) return false;
     // Depth bound (#10689): refuse non-front tasks past the cap. Front tasks
     // (fail-closed flushes, preemptions) always admit — they are the work
     // that drains the queue, so shedding them would deadlock the bound.
@@ -216,7 +222,7 @@ export class ExtractionQueueCoordinator {
    * single-threaded JS makes this check+add atomic.
    */
   tryReserveKey(key: string): boolean {
-    if (this.activeKeys.has(key) || this.reservedKeys.has(key)) return false;
+    if (this.maintenancePaused || this.activeKeys.has(key) || this.reservedKeys.has(key)) return false;
     if (this.queue.some((entry) => entry.key === key)) return false;
     this.reservedKeys.add(key);
     // The processor may be parked with ONLY reserved entries left: restart
@@ -288,6 +294,24 @@ export class ExtractionQueueCoordinator {
     return Promise.resolve(run(signal)).finally(() => {
       if (preemptable && preempt) preempt.disarm();
     });
+  }
+
+  /** A caller deadline can end the task before the underlying storage promise settles. */
+  trackOperation(operation: Promise<unknown>): void {
+    this.pendingOperations += 1;
+    const settled = () => { this.pendingOperations -= 1; };
+    void operation.then(settled, settled);
+  }
+
+  /** Independent of teardown: cancelling maintenance must never undo stopAccepting(). */
+  pauseIfIdle(): boolean {
+    if (!this.accepting || this.processing || this.length || this.running || this.reservedKeys.size || this.pendingOperations) return false;
+    this.maintenancePaused = true;
+    return true;
+  }
+
+  resumeAfterMaintenance(): void {
+    this.maintenancePaused = false;
   }
 
   /** Stop new producers from entering the queue. */

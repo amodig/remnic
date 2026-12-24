@@ -44,11 +44,7 @@ export interface ConsoleStateOrchestratorLike {
     isAvailable?: () => boolean;
     isDaemonMode?: () => boolean;
   };
-  /**
-   * Optional console-specific read surface added by future slices.
-   * The aggregator falls back to placeholders when these are absent
-   * so PR 1/3 ships without coupling to private orchestrator state.
-   */
+  extractionQueueCoordinator?: { readonly length: number; readonly running: number };
   getConsoleExtractionQueueDepth?: () => number;
   getConsoleExtractionRecentVerdicts?: () => ReadonlyArray<ConsoleExtractionVerdict>;
   getConsoleDedupRecentDecisions?: () => ReadonlyArray<ConsoleDedupDecision>;
@@ -84,8 +80,10 @@ export interface ConsoleExtractionVerdict {
 }
 
 export interface ConsoleExtractionQueueState {
-  /** Number of pending extraction tasks queued in the orchestrator. */
+  /** Total outstanding tasks. Older hosts and traces may lack the breakdown. */
   depth: number;
+  queued?: number;
+  running?: number;
   /** Most recent judge verdicts, newest last. Capped at 25 entries. */
   recentVerdicts: ConsoleExtractionVerdict[];
 }
@@ -317,10 +315,6 @@ function readExtractionQueue(
   errors: string[],
 ): ConsoleExtractionQueueState {
   try {
-    const depth =
-      typeof orchestrator.getConsoleExtractionQueueDepth === "function"
-        ? orchestrator.getConsoleExtractionQueueDepth()
-        : 0;
     const verdicts =
       typeof orchestrator.getConsoleExtractionRecentVerdicts === "function"
         ? orchestrator.getConsoleExtractionRecentVerdicts()
@@ -332,6 +326,12 @@ function readExtractionQueue(
         kind: typeof v?.kind === "string" ? v.kind : "unknown",
         ...(typeof v?.reason === "string" ? { reason: v.reason } : {}),
       }));
+    const queue = orchestrator.extractionQueueCoordinator;
+    if (queue) {
+      const { length: queued, running } = queue;
+      return { depth: queued + running, queued, running, recentVerdicts };
+    }
+    const depth = orchestrator.getConsoleExtractionQueueDepth?.() ?? 0;
     return { depth: Number.isFinite(depth) ? depth : 0, recentVerdicts };
   } catch (err) {
     errors.push(`extractionQueue: ${describeError(err)}`);

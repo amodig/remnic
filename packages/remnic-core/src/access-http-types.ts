@@ -1,3 +1,4 @@
+import type { BacklogScheduler } from "./orchestration/backlog-scheduler.js";
 import type { AdapterRegistry } from "./adapters/index.js";
 import type { EngramAccessService } from "./access-service.js";
 import type { McpToolProfile } from "./mcp-tool-profile.js";
@@ -79,6 +80,8 @@ export interface EngramAccessHttpServerOptions {
   mcpToolProfile?: McpToolProfile;
   /** Optional authenticated admin dashboard/config controls supplied by the host server. */
   adminControls?: RemnicAdminControls;
+  /** Only the process owning the scheduler can attest to an extraction drain. */
+  extractionMaintenance?: () => Pick<BacklogScheduler, "prepareStop" | "readyToStop" | "resumeAfterMaintenance"> | undefined;
   /**
    * Standalone readiness state. Defaults to ready so embedded hosts keep their
    * existing health behavior.
