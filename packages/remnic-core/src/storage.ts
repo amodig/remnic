@@ -101,7 +101,6 @@ import {
 import {
   attachInFlightReader,
   beginCoalescedScan,
-  deleteInFlightRead,
   deleteInFlightReadsForDir,
   clearInFlightReads,
 } from "./in-flight-reads.js";
@@ -4413,8 +4412,8 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
         await raceAbort(readPromise, options?.abortSignal, "corpus read aborted"),
       );
     } finally {
+      // Only the last waiter may withdraw the scan, even if its starter aborted.
       scan.leave();
-      deleteInFlightRead(this.baseDir, keyId, readPromise);
     }
   }
 
