@@ -20,9 +20,9 @@ const PATCHED_LLM_JS = [
   "function isJsonRpcStdoutChunk(line) { return true; }",
   'log.warn("qmd rerank aborted");',
 ].join("\n");
-const STOCK_MARKERS = { vramPadding: false, stdoutJsonRpc: false, cancelCursor: false, questionArchives: false };
+const STOCK_MARKERS = { vramPadding: false, stdoutJsonRpc: false, cancelCursor: false, questionArchives: false, stableLifecycle: false };
 const STOCK_LLM_JS = "export async function getLlama() { return null; }\n";
-const CLI_JS_PATCHED = "// QMD_VRAM_PADDING_MB documented\n";
+const CLI_JS_PATCHED = "// QMD_VRAM_PADDING_MB documented\nprocess.env.REMNIC_QMD_STABLE_LIFECYCLE\n";
 const CLI_JS_STOCK = "// cli bundle\n";
 
 async function makeQmdPackage(options: {
@@ -43,7 +43,7 @@ async function makeQmdPackage(options: {
   if (options.includeDist !== false) {
     const distDir = path.join(pkg, "dist");
     await mkdir(path.join(distDir, "cli"), { recursive: true });
-    await writeFile(path.join(distDir, "store.js"), options.storeJs ?? "process.env.REMNIC_QMD_SKIP_QUESTION_ARCHIVES");
+    await writeFile(path.join(distDir, "store.js"), options.storeJs ?? "process.env.REMNIC_QMD_SKIP_QUESTION_ARCHIVES\nprocess.env.REMNIC_QMD_STABLE_LIFECYCLE");
     await writeFile(path.join(distDir, "llm.js"), options.llmJs ?? PATCHED_LLM_JS);
     await writeFile(path.join(distDir, "cli", "qmd.js"), options.cliJs ?? CLI_JS_PATCHED);
   }
@@ -66,7 +66,7 @@ function probeWith(overrides: Partial<QmdInstallProbe>): QmdInstallProbe {
     versionTuple: parseQmdVersion("2.9.0"),
     binaryPath: "/usr/local/bin/qmd",
     packageDir: "/usr/local/lib/node_modules/@tobilu/qmd",
-    markers: { vramPadding: true, stdoutJsonRpc: true, cancelCursor: true, questionArchives: true },
+    markers: { vramPadding: true, stdoutJsonRpc: true, cancelCursor: true, questionArchives: true, stableLifecycle: true },
     patched: true,
     ...overrides,
   };
@@ -94,6 +94,7 @@ test("probeQmdInstall reports patched markers for a patched package", async () =
     stdoutJsonRpc: true,
     cancelCursor: true,
     questionArchives: true,
+    stableLifecycle: true,
   });
 });
 
@@ -107,6 +108,16 @@ test("probeQmdInstall reports patched=false for a stock package", async () => {
   assert.equal(probe.markers?.vramPadding, false);
   assert.equal(probe.markers?.stdoutJsonRpc, false);
   assert.equal(probe.markers?.cancelCursor, false);
+});
+
+test("the four-patch build and a store-only upgrade both need lifecycle support", async t => {
+  for (const storeJs of ["process.env.REMNIC_QMD_SKIP_QUESTION_ARCHIVES", undefined]) {
+    const { root, bin } = await makeQmdPackage({ storeJs, cliJs: "// QMD_VRAM_PADDING_MB" });
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const probe = await probeQmdInstall({ qmdPath: bin, run: versionRunner("qmd 2.9.0") });
+    assert.equal(probe.markers?.stableLifecycle, false);
+    assert.equal(planQmdPatch(probe, "2.9.0").action, "build");
+  }
 });
 
 test("a previous three-patch QMD needs the archive filter", async t => {
@@ -176,7 +187,8 @@ test("planQmdPatch builds for a stock build at the supported version", () => {
   assert.equal(plan.action, "build");
   if (plan.action === "build") {
     assert.equal(plan.release.commit, "aa247d0ee2e5dc3b83e1270714c0f06ca94e2514");
-    assert.equal(plan.release.patches.length, 4);
+    assert.ok(plan.release.patches.includes("qmd-2.9.0-stable-lifecycle.patch"));
+    assert.equal(plan.release.patches.length, 5);
   }
 });
 
@@ -278,7 +290,7 @@ test("ensureQmdPatchedBuild runs the pinned build sequence and re-probes", async
   const joined = calls.join("\n");
   assert.match(joined, /git init/);
   assert.match(joined, /fetch --depth 1 origin aa247d0ee2e5dc3b83e1270714c0f06ca94e2514/);
-  assert.equal((joined.match(/ apply \S*qmd-2\.9\.0/g) ?? []).length, 4);
+  assert.equal((joined.match(/ apply \S*qmd-2\.9\.0/g) ?? []).length, 5);
   assert.match(joined, /npm install -g .*qmd-2\.9\.0\.tgz/);
 });
 
@@ -412,7 +424,7 @@ test("ensureQmdPatchedBuild dry-run reports the plan and runs nothing", async ()
   assert.equal(result.ok, true);
   assert.equal(result.action, "planned");
   assert.match(result.message, /dry-run/);
-  assert.match(result.message, /4 patch\(es\)/);
+  assert.match(result.message, /5 patch\(es\)/);
   assert.equal(result.workDir, undefined);
   assert.equal(ran, false);
 });
@@ -685,7 +697,7 @@ test("ensureQmdPatchedBuild records a failed patch reversal", async () => {
   assert.match(result.message, /patch failed: llm\.ts:120/);
 });
 
-test("defaultQmdPatchDir ships the four 2.9.0 patch files", async () => {
+test("defaultQmdPatchDir ships the five 2.9.0 patch files", async () => {
   const dir = defaultQmdPatchDir();
   const { readdir } = await import("node:fs/promises");
   const files = await readdir(dir);
@@ -694,6 +706,7 @@ test("defaultQmdPatchDir ships the four 2.9.0 patch files", async () => {
     "qmd-2.9.0-vram-padding.patch",
     "qmd-2.9.0-mcp-cancel.patch",
     "qmd-2.9.0-question-archives.patch",
+    "qmd-2.9.0-stable-lifecycle.patch",
   ]) {
     assert.ok(files.includes(name), `missing ${name} in ${dir}`);
   }

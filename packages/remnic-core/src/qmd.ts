@@ -955,6 +955,7 @@ export class QmdClient
   private buildRuntimeEnv(opts?: QmdClientOptions): QmdRuntimeEnv {
     const env: QmdRuntimeEnv = {};
     env.REMNIC_QMD_SKIP_QUESTION_ARCHIVES = "1";
+    env.REMNIC_QMD_STABLE_LIFECYCLE = "1";
     if (opts?.qmdForceCpu === true) {
       env.QMD_FORCE_CPU = "1";
     }

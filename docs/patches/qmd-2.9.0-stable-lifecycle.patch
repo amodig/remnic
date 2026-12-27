@@ -1,0 +1,135 @@
+diff --git a/src/cli/qmd.ts b/src/cli/qmd.ts
+index f3da70b..56970c2 100644
+--- a/src/cli/qmd.ts
++++ b/src/cli/qmd.ts
+@@ -2195,3 +2195,4 @@ async function indexFiles(pwd?: string, globPattern: string = DEFAULT_GLOB, coll
+   const processorSpec = getCollectionFromYaml(collectionName)?.processor;
+-  if (processorSpec || hasProcessorMode(db, collectionName)) {
++  // Collection add must use the same search input as subsequent updates.
++  if (processorSpec || hasProcessorMode(db, collectionName) || process.env.REMNIC_QMD_STABLE_LIFECYCLE === "1") {
+     if (processorSpec && !await resolveLocalConfigTrust()) {
+diff --git a/src/store.ts b/src/store.ts
+index 8c1012b..9c2c5d3 100644
+--- a/src/store.ts
++++ b/src/store.ts
+@@ -2246,2 +2246,3 @@ async function reindexCollectionIn(
+   const syncStateMap = getFileSyncStateMap(db, collectionName);
++  const remnic = process.env.REMNIC_QMD_STABLE_LIFECYCLE === "1";
+
+@@ -2324,2 +2325,5 @@ async function reindexCollectionIn(
+
++    const source = content;
++    if (remnic && path.endsWith(".md")) content = remnicSearchContent(source);
++
+     // Synchronous on purpose: hashing is CPU work, and awaiting it here would
+@@ -2340,3 +2344,3 @@ async function reindexCollectionIn(
+       if (existingForMeta) {
+-        const extraction = syncDocumentMetadata(db, existingForMeta.id, content, path, { onlyIfStale: true });
++        const extraction = syncDocumentMetadata(db, existingForMeta.id, source, path, { onlyIfStale: !remnic });
+         if (extraction?.error) metadataErrors++;
+@@ -2379,5 +2383,5 @@ async function reindexCollectionIn(
+
+-    // Metadata extraction
+-    const extraction = syncDocumentMetadata(db, documentId, content, path,
+-      contentChanged ? undefined : { onlyIfStale: true });
++    // Filters belong to the file, not its vector. Also refresh when the last permission was removed.
++    const extraction = syncDocumentMetadata(db, documentId, source, path,
++      { onlyIfStale: !contentChanged && !remnic });
+     if (extraction?.error) metadataErrors++;
+@@ -3960,2 +3964,17 @@ export function runCleanup(db: Database, hooks: CleanupHooks = {}): CleanupStats
+
++// Only Remnic's serialized memory header. Leave other Markdown, nested fields and the body intact.
++// The stored search text, hash, chunk offsets and model input must all describe the same bytes.
++function remnicSearchContent(source: string): string {
++  if (!/^---\r?\nid: .+\r?\ncategory: .+\r?\n(?:created: .+\r?\n)?updated: .+\r?\nsource: /.test(source)) return source;
++  const end = /\n(?:---|\.\.\.)[ \t]*\r?(?:\n|$)/.exec(source);
++  if (!end) return source;
++  const offset = end.index + 1;
++  const header = source.slice(0, offset)
++    // Archive and supersession writes also advance `updated`.
++    .replace(/^(?:updated|heatScore|decayScore|lastValidatedAt|accessCount|lastAccessed|lifecycleState): .*\r?\n/gm, "")
++    .replace(/^(?:status|archivedAt|supersededAt|supersededBy|supersessionCause|policyClass|toolScoped|blockedBy|tombstoneBlockTier): .*\r?\n/gm, "")
++    .replace(/^qmd:[^\n]*\n(?:[ \t][^\n]*\n)*/gm, "");
++  return header + source.slice(offset);
++}
++
+ /**
+diff --git a/test/store.test.ts b/test/store.test.ts
+index 89b759b..90b533b 100644
+--- a/test/store.test.ts
++++ b/test/store.test.ts
+@@ -5626,2 +5626,74 @@ describe("Embedding batching", () => {
+
++  test("Remnic bookkeeping edits keep embeddings, not stale permissions or content", async () => {
++    const store = await createTestStore();
++    const dir = await mkdtemp(join(testDir, "remnic-projection-"));
++    const file = join(dir, "memory.md");
++    const raw = "---\nid: fact-1\ncategory: fact\ncreated: 2026-01-01\nupdated: 2026-01-01\nsource: test\n" +
++      "lifecycleState: active\nheatScore: 0.1\ndecayScore: 0.2\nlastValidatedAt: 2026-01-01T00:00:00.000Z\n" +
++      "qmd:\n  metadata:\n    audience: team\n---\n# Heading\nheatScore: keep this literal\n";
++    const scan = () => reindexCollection(store, dir, "**/*.md", "docs");
++    const embed = () => generateEmbeddings(store, { collection: "docs" });
++    const fake = createFakeEmbedLlm();
++    store.llm = fake as any;
++    setDefaultLlamaCpp(createFakeTokenizer() as any);
++    try {
++      vi.stubEnv("REMNIC_QMD_STABLE_LIFECYCLE", "0");
++      await writeFile(file, raw);
++      await scan();
++      expect((await embed()).docsProcessed).toBe(1);
++      expect(store.searchFTS("Heading")[0]?.body).toBe(raw);
++      fake.embedBatchCalls.length = fake.embedCalls.length = 0;
++      // Do not relabel an old full-file vector when a touched file first migrates.
++      vi.stubEnv("REMNIC_QMD_STABLE_LIFECYCLE", "1");
++      await writeFile(file, raw.replace("0.1", "0.12"));
++      expect((await scan()).updated).toBe(1);
++      expect(store.getHashesNeedingEmbedding()).toBe(1);
++      expect((await embed()).docsProcessed).toBe(1);
++      const edit = raw.replace("0.1", "0.75").replace("0.2", "0.5").replace("T00:", "T01:");
++      await writeFile(file, edit);
++      expect(await scan()).toMatchObject({ updated: 0, unchanged: 1 });
++      expect(store.getHashesNeedingEmbedding()).toBe(0);
++      expect((await embed()).docsProcessed).toBe(0);
++      expect(await readFile(file, "utf8")).toBe(edit);
++      const input = fake.embedBatchCalls.flat().join("") + fake.embedCalls.map(c => c.text).join("");
++      expect(input).toContain("heatScore: keep this literal");
++      expect(input).not.toMatch(/heatScore: 0|decayScore:|lastValidatedAt:|audience:/);
++
++      const team = { field: "audience", operator: "eq", value: "team" } as const;
++      const vectors = (value: string) => store.searchVec("ignored", "fake-embed", 5, "docs",
++        undefined, [1, 2, 3], { ...team, value });
++      expect(await vectors("team")).toHaveLength(1);
++      const archived = edit.replace("updated: 2026-01-01", "updated: 2026-02-01")
++        .replace("active", "archived\nstatus: archived\narchivedAt: 2026-02-01");
++      await writeFile(file, archived.replace("team", "private"));
++      expect((await scan()).unchanged).toBe(1);
++      expect(store.searchFTS("Heading", 5, "docs", team)).toHaveLength(0);
++      expect(await vectors("team")).toHaveLength(0);
++      expect(await vectors("private")).toHaveLength(1);
++      const noFilters = edit.replace("qmd:\n  metadata:\n    audience: team\n", "");
++      await writeFile(file, noFilters.replace("updated: 2026-01-01", "updated: 2026-03-01")
++        .replace("source: test", "source: test\nstatus: superseded\nsupersededBy: fact-2\nsupersededAt: 2026-03-01"));
++      expect((await scan()).unchanged).toBe(1);
++      expect(await vectors("private")).toHaveLength(0);
++      expect((await embed()).docsProcessed).toBe(0);
++      await writeFile(file, noFilters.replace("Heading", "New heading"));
++      expect((await scan()).updated).toBe(1);
++      expect((await embed()).docsProcessed).toBe(1);
++      await writeFile(file, noFilters.replace("Heading", "New heading").replace("literal", "body edit"));
++      expect((await scan()).updated).toBe(1);
++      expect(store.getHashesNeedingEmbedding()).toBe(1);
++      expect(store.searchFTS("edit")[0]?.body).toContain("heatScore: keep this body edit");
++      for (const other of [raw.replace("category:", "section:"), raw.replace("\n---\n#", "\n#")]) {
++        await writeFile(file, other);
++        await scan();
++        expect(store.searchFTS("Heading")[0]?.body).toBe(other);
++      }
++    } finally {
++      vi.unstubAllEnvs();
++      setDefaultLlamaCpp(null);
++      await rm(dir, { recursive: true, force: true });
++      await cleanupTestDb(store);
++    }
++  });
++
+   test("generateEmbeddings tokenizes with the store-local LLM", async () => {

@@ -4,7 +4,7 @@
 
 The supported install is tag `v2.9.0` =
 `aa247d0ee2e5dc3b83e1270714c0f06ca94e2514` of tobi/qmd plus these patches.
-Apply all four, in any order — they touch disjoint regions:
+Apply all five in the order below:
 
 - `qmd-2.9.0-stdio-stdout.patch` — keep JSON-RPC on stdout while llama
   initializes (#971). A chunk that starts with `{"jsonrpc":` stays on the
@@ -21,10 +21,12 @@ Apply all four, in any order — they touch disjoint regions:
   taking work.
 - `qmd-2.9.0-question-archives.patch` — Remnic sets `REMNIC_QMD_SKIP_QUESTION_ARCHIVES=1`
   to omit archived questions from embedding and pending counts, not keyword search.
+- `qmd-2.9.0-stable-lifecycle.patch` — `REMNIC_QMD_STABLE_LIFECYCLE=1`
+  keeps lifecycle scores and filter metadata out of the indexed search text.
 
 Install, backup, and rollback steps are in `docs/qmd-2.9.0.md`.
 
-The same four files are mirrored at `packages/remnic-core/patches/` —
+The same five files are mirrored at `packages/remnic-core/patches/` —
 that copy ships inside `@remnic/core` and is what the autopatcher
 (`openclaw engram qmd patch`, doctor, setup, postinstall) applies. Keep
 the two directories byte-identical when a patch changes.

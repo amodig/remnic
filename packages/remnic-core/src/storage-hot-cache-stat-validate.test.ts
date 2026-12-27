@@ -37,6 +37,22 @@ async function withDir(run: (memoryDir: string, storage: StorageManager) => Prom
   }
 }
 
+test("lifecycle bookkeeping updates warm reads without scheduling another embedding", async () => {
+  await withDir(async (_, storage) => {
+    const writes: string[] = [];
+    storage.onMemoryWrite = file => writes.push(file);
+    await storage.writeMemory("fact", "score me", { source: "test" });
+    const [memory] = await storage.readAllMemories();
+    assert.ok(memory);
+    assert.deepEqual(writes, [memory.path]);
+    assert.ok(await storage.writeMemoryFrontmatter(memory, { heatScore: 0.75, lifecycleState: "stale" }));
+    const [updated] = await storage.readAllMemories();
+    assert.equal(updated?.frontmatter.heatScore, 0.75);
+    assert.equal(updated?.frontmatter.lifecycleState, "stale");
+    assert.deepEqual(writes, [memory.path]);
+  });
+});
+
 for (const peerWrite of [false, true]) {
   test(`metadata during a cold scan: ${peerWrite ? "a peer bump forces a fresh read" : "replay just the edited row"}`, async () => {
     await withDir(async (dir, storage) => {
