@@ -598,7 +598,12 @@ test("managed stop lets a blocked persist finish before sealing the queue and re
   }
 });
 
-test("managed stop yields after a durable chunk and defers the queued claim until resume", { timeout: 10_000 }, async () => {
+for (const parts of [["first".repeat(12)], ["a".repeat(100), "b".repeat(100), "c".repeat(60)]]) {
+  test(`managed stop finishes a ${parts.length}-part turn and defers queued work until resume`, { timeout: 10_000 },
+    () => checkMaintenanceYield(parts));
+}
+
+async function checkMaintenanceYield(parts: string[]) {
   const dir = await mkTempMemoryDir("backlog-yield");
   const host = new Orchestrator(makeHarmonicLifecycleConfig(dir, {
     extractionMinChars: 0, extractionQueueConcurrency: 2, consolidateEveryN: 1,
@@ -614,7 +619,7 @@ test("managed stop yields after a durable chunk and defers the queued claim unti
   });
   const scheduler = wireBacklogScheduler(host, { pollMs: 3_600_000 });
   const claims = host.storage.bufferDrainClaims();
-  const contents = ["first", "second", "queued"].map(name => `${name} ${"x".repeat(55)}`);
+  const contents = [parts.join(""), "second".repeat(10), "queued".repeat(10)];
   let passes = 0;
   try {
     for (const text of contents.slice(0, 2)) await host.buffer.addTurn("active", turn(text, "active"));
@@ -636,7 +641,7 @@ test("managed stop yields after a durable chunk and defers the queued claim unti
     finish.resolve();
     const resume = await prepared;
     assert.ok(resume);
-    assert.equal(calls.length, 1, "no second chunk or queued extraction");
+    assert.deepEqual(calls.flat().map(t => t.content), parts, "finish only the active turn");
     assert.equal(passes, 0, "the last yield must not start a consolidation");
     assert.equal(await claims.hasLeaseFiles(), false);
     assert.ok(await scheduler.readyToStop());
@@ -655,7 +660,7 @@ test("managed stop yields after a durable chunk and defers the queued claim unti
       await scheduler.settleForTest();
     }
     assert.equal(scheduler.snapshot().counters.processed, 2);
-    assert.deepEqual(calls.flat().map(t => t.content).sort(), [...contents].sort());
+    assert.deepEqual(calls.flat().map(t => t.content).sort(), [...parts, ...contents.slice(1)].sort());
     assert.equal(await claims.hasLeaseFiles(), false);
   } finally {
     finish.resolve();
@@ -663,7 +668,7 @@ test("managed stop yields after a durable chunk and defers the queued claim unti
     await host.destroy();
     await cleanupDir(dir);
   }
-});
+}
 
 test("consolidation waits for admitted backlog, blocks new claims and releases them on failure", { timeout: 10_000 }, async () => {
   const dir = await mkTempMemoryDir("backlog-consolidation");

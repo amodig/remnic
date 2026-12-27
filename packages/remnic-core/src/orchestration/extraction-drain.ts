@@ -361,8 +361,11 @@ export class ExtractionDrain {
     const dropAfter = this.deps.config.extractionChunkDropAfterFailures;
     let aggregate: ExtractionRunResult | null = null;
     for (const [position, chunk] of chunks.entries()) {
-      // The preceding extraction and any split-parent cleanup have both settled.
-      if (aggregate && this.deps.shouldYield?.()) return maintenanceYield(aggregate);
+      if (aggregate && this.deps.shouldYield?.()) {
+        // Parts are contiguous; the claim still holds the whole parent until its last part clears.
+        const first = chunk[0]!;
+        if (!partParents?.has(first) || first.extractionPartOf?.part === 1) return maintenanceYield(aggregate);
+      }
       this.qualified.set(bufferKey, chunkFingerprint(chunk.slice(0, 1)));
       const { options: chunkOptions, preempt } = this.chunkOptionsFor(
         chunks,

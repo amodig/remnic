@@ -176,7 +176,7 @@ export class BacklogScheduler {
     void this.tick();
   }
 
-  /** Finish the active chunk without aborting. Success returns a rollback
+  /** Finish the active chunk and any split turn it started. Success returns a rollback
    * scoped to this attempt in case the operator response cannot be delivered. */
   async prepareStop(signal: AbortSignal): Promise<false | (() => void)> {
     const controls = this.deps.maintenance;
