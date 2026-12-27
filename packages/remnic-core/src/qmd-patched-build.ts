@@ -46,6 +46,7 @@ export const QMD_PATCHED_RELEASES: QmdPatchReleaseMap = {
       "qmd-2.9.0-vram-padding.patch",
       "qmd-2.9.0-mcp-cancel.patch",
       "qmd-2.9.0-question-archives.patch",
+      "qmd-2.9.0-stable-lifecycle.patch",
     ],
   },
 };
@@ -65,6 +66,8 @@ export interface QmdPatchMarkers {
   cancelCursor: boolean;
   /** dist/store.js filters archived questions from embedding work and counts. */
   questionArchives: boolean;
+  /** Collection add and update share the Remnic search projection. */
+  stableLifecycle: boolean;
 }
 
 export interface QmdInstallProbe {
@@ -93,6 +96,7 @@ const MARKER_STRINGS = {
   stdoutJsonRpc: { file: "dist/llm.js", needle: "isJsonRpcStdoutChunk" },
   cancelCursor: { file: "dist/llm.js", needle: "qmd rerank aborted" },
   questionArchives: { file: "dist/store.js", needle: "REMNIC_QMD_SKIP_QUESTION_ARCHIVES" },
+  stableLifecycle: { file: "dist/store.js", needle: "REMNIC_QMD_STABLE_LIFECYCLE" },
 } satisfies Record<keyof QmdPatchMarkers, { file: string; needle: string }>;
 const DOCTOR_MARKER = { file: "dist/cli/qmd.js", needle: "QMD_VRAM_PADDING_MB" };
 
@@ -219,6 +223,7 @@ async function readMarkers(packageDir: string): Promise<QmdPatchMarkers | null> 
     stdoutJsonRpc: llmJs.includes(MARKER_STRINGS.stdoutJsonRpc.needle),
     cancelCursor: llmJs.includes(MARKER_STRINGS.cancelCursor.needle),
     questionArchives: storeJs.includes(MARKER_STRINGS.questionArchives.needle),
+    stableLifecycle: storeJs.includes(MARKER_STRINGS.stableLifecycle.needle) && cliJs.includes(MARKER_STRINGS.stableLifecycle.needle),
   };
   // The doctor env listing is part of the vram-padding patch; require it too
   // when the CLI bundle is present so a half-applied tree never reads as patched.

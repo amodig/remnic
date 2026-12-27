@@ -10,7 +10,7 @@ binary this tree expects. The install is the `v2.9.0` tag of
 | Tag `v2.9.0` | `aa247d0ee2e5dc3b83e1270714c0f06ca94e2514` — the commit the autopatcher checks out; the shipped patches were verified to apply cleanly on it |
 | Release commit | `2ca179db532c7e73071efda43aebab511b328ac5` (`release: v2.9.0`); the tag adds four test-only commits on top, none of which touch `src/llm.ts` patch context |
 | `package.json` version | `2.9.0` |
-| Patches | `docs/patches/qmd-2.9.0-stdio-stdout.patch`, `docs/patches/qmd-2.9.0-vram-padding.patch`, `docs/patches/qmd-2.9.0-mcp-cancel.patch` (includes the test-mock updates), `docs/patches/qmd-2.9.0-question-archives.patch` |
+| Patches | `docs/patches/qmd-2.9.0-stdio-stdout.patch`, `docs/patches/qmd-2.9.0-vram-padding.patch`, `docs/patches/qmd-2.9.0-mcp-cancel.patch` (includes the test-mock updates), `docs/patches/qmd-2.9.0-question-archives.patch`, `docs/patches/qmd-2.9.0-stable-lifecycle.patch` |
 
 Do not track floating `main`. Do not open a pull request or issue on tobi/qmd
 for these patches from this tree; the patches are written so they can be
@@ -122,8 +122,8 @@ running `qmd mcp` on Metal should be re-checked on this build; no
 Remnic ships an idempotent autopatcher (`qmd-patched-build`) so every user
 reaches this build without the manual steps above. It probes the `qmd`
 binary on `PATH`, reads the installed package's `dist/` bundles for the
-four patch markers (`QMD_VRAM_PADDING_MB`, `isJsonRpcStdoutChunk`,
-the rerank abort path, and `REMNIC_QMD_SKIP_QUESTION_ARCHIVES`), and only when a marker is missing does it clone
+five patch markers (`QMD_VRAM_PADDING_MB`, `isJsonRpcStdoutChunk`,
+the rerank abort path, `REMNIC_QMD_SKIP_QUESTION_ARCHIVES` and `REMNIC_QMD_STABLE_LIFECYCLE`), and only when a marker is missing does it clone
 the pinned tag, apply `patches/qmd-2.9.0-*.patch` (shipped inside
 `@remnic/core`), `npm pack`, and `npm install -g` the tarball. A build
 that already carries every marker is a no-op, so fresh installs and
@@ -181,6 +181,7 @@ git apply /path/to/remnic/docs/patches/qmd-2.9.0-stdio-stdout.patch
 git apply /path/to/remnic/docs/patches/qmd-2.9.0-vram-padding.patch
 git apply /path/to/remnic/docs/patches/qmd-2.9.0-mcp-cancel.patch
 git apply /path/to/remnic/docs/patches/qmd-2.9.0-question-archives.patch
+git apply /path/to/remnic/docs/patches/qmd-2.9.0-stable-lifecycle.patch
 npm install
 npm run build
 npm pack
@@ -188,9 +189,16 @@ npm install -g ./tobilu-qmd-2.9.0.tgz   # a copy; `npm install -g .` would only 
 qmd --version   # prints 2.9.0
 ```
 
-The four patches apply in any order. Remnic sets `REMNIC_QMD_SKIP_QUESTION_ARCHIVES=1`
-for its QMD processes. Standalone QMD commands retain the stock embedding policy
-unless launched with the same variable.
+Apply all five patches in the order shown. Remnic sets `REMNIC_QMD_SKIP_QUESTION_ARCHIVES=1`
+and `REMNIC_QMD_STABLE_LIFECYCLE=1`. Use both for manual maintenance on the same
+index. Without them, standalone QMD uses stock inputs for files it reads.
+
+On the next ordinary scan that reads a Remnic memory, QMD indexes a copy without
+volatile scores, lifecycle status or `qmd` filter fields. Keyword search and QMD
+document reads see that copy. Filters refresh from the original Markdown; Remnic
+still checks eligibility and permissions against its own storage. An old vector
+whose input differs must be embedded once under the new hash. No forced reindex
+or model change is needed.
 
 Install the tarball, not the directory: `npm install -g .` links the global
 package to the checkout, and deleting or moving the checkout leaves `qmd`

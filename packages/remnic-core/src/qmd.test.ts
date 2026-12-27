@@ -459,6 +459,7 @@ test("QmdClient runtime env maps qmd 2.5 model and GPU controls", async () => {
   });
   assert.deepEqual((client as any).qmdRuntimeEnv, {
     REMNIC_QMD_SKIP_QUESTION_ARCHIVES: "1",
+    REMNIC_QMD_STABLE_LIFECYCLE: "1",
     QMD_FORCE_CPU: "1",
     QMD_LLAMA_GPU: "metal",
     QMD_EMBED_PARALLELISM: "8",
