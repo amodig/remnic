@@ -28,6 +28,7 @@ export type DrainRunOptions = RunOptions & {
 
 /** What the drain needs from its host (structurally satisfied by `TurnIngestionDeps`). */
 export interface ExtractionDrainDeps {
+  shouldYield?(): boolean;
   config: {
     extractionMinUserTurns: number;
     extractionMinChars: number;
@@ -87,6 +88,10 @@ interface ChunkVerdict {
 interface ChunkExecutionOptions {
   options: DrainRunOptions;
   preempt?: AbortController;
+}
+
+function maintenanceYield(progress?: ExtractionRunResult): ExtractionRunResult {
+  return { persistedCount: 0, durableOutputCount: 0, ...progress, status: "skipped", reason: "maintenance_yield" };
 }
 
 export class ExtractionDrain {
@@ -178,6 +183,8 @@ export class ExtractionDrain {
     preemptable = false,
     preemptHandle?: ExtractionPreemptHandle
   ): Promise<ExtractionRunResult> {
+    // A claim may have been queued before maintenance started.
+    if (this.deps.shouldYield?.()) return maintenanceYield();
     const budgetChars = this.deps.extractionWindowBudgetChars?.() ?? Number.POSITIVE_INFINITY;
     // Exact duplicates (same role AND content, one scope) collapse to their first
     // occurrence before chunk planning (#3443): chunks pack unique turns and the model
@@ -354,6 +361,8 @@ export class ExtractionDrain {
     const dropAfter = this.deps.config.extractionChunkDropAfterFailures;
     let aggregate: ExtractionRunResult | null = null;
     for (const [position, chunk] of chunks.entries()) {
+      // The preceding extraction and any split-parent cleanup have both settled.
+      if (aggregate && this.deps.shouldYield?.()) return maintenanceYield(aggregate);
       this.qualified.set(bufferKey, chunkFingerprint(chunk.slice(0, 1)));
       const { options: chunkOptions, preempt } = this.chunkOptionsFor(
         chunks,

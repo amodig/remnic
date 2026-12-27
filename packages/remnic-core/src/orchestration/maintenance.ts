@@ -453,11 +453,16 @@ export class MaintenanceScheduler {
       });
   }
 
+  /** A pending pass cannot start while maintenance holds the backlog fence. */
+  isConsolidationRunning(): boolean {
+    return this.consolidationRunPromise !== null;
+  }
+
   /** Includes a pass waiting for admitted claims to finish. Exposed so
    *  the orchestrator's waitForConsolidationIdle can poll idle state without
    *  owning the cadence state (issue #1526 PR1). */
   isConsolidationInFlight(): boolean {
-    return this.pendingConsolidation !== undefined || this.consolidationRunPromise !== null;
+    return this.pendingConsolidation !== undefined || this.isConsolidationRunning();
   }
 
   /** Whether a debounced QMD maintenance pass is armed and waiting for the

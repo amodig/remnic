@@ -598,6 +598,73 @@ test("managed stop lets a blocked persist finish before sealing the queue and re
   }
 });
 
+test("managed stop yields after a durable chunk and defers the queued claim until resume", { timeout: 10_000 }, async () => {
+  const dir = await mkTempMemoryDir("backlog-yield");
+  const host = new Orchestrator(makeHarmonicLifecycleConfig(dir, {
+    extractionMinChars: 0, extractionQueueConcurrency: 2, consolidateEveryN: 1,
+  }));
+  Object.defineProperty(host, "extractionWindowBudgetChars", { value: () => 100 });
+  const writing = Promise.withResolvers<void>();
+  const finish = Promise.withResolvers<void>();
+  const calls = stubExtraction(host, ([first]) => singleFactResult(first!.content));
+  stubPersistExtraction(host, async (_, call) => {
+    writing.resolve();
+    await finish.promise;
+    return [`fact-${call}`];
+  });
+  const scheduler = wireBacklogScheduler(host, { pollMs: 3_600_000 });
+  const claims = host.storage.bufferDrainClaims();
+  const contents = ["first", "second", "queued"].map(name => `${name} ${"x".repeat(55)}`);
+  let passes = 0;
+  try {
+    for (const text of contents.slice(0, 2)) await host.buffer.addTurn("active", turn(text, "active"));
+    await host.buffer.save();
+    scheduler.start();
+    await writing.promise;
+    await host.buffer.addTurn("waiting", turn(contents[2]!, "waiting"));
+    await host.buffer.save();
+    await scheduler.tickForTest();
+    const queued = AbortSignal.timeout(2_000);
+    while (!host.extractionQueueCoordinator.length) {
+      queued.throwIfAborted();
+      await new Promise<void>(resolve => setImmediate(resolve));
+    }
+    host.maintenanceScheduler.maybeScheduleConsolidation(true, async () => { passes++; });
+    const prepared = scheduler.prepareStop(AbortSignal.timeout(3_000));
+    assert.equal(await scheduler.readyToStop(), false);
+    assert.equal(await claims.hasLeaseFiles(), true);
+    finish.resolve();
+    const resume = await prepared;
+    assert.ok(resume);
+    assert.equal(calls.length, 1, "no second chunk or queued extraction");
+    assert.equal(passes, 0, "the last yield must not start a consolidation");
+    assert.equal(await claims.hasLeaseFiles(), false);
+    assert.ok(await scheduler.readyToStop());
+    assert.equal(scheduler.snapshot().counters.failed, 0);
+    assert.equal(scheduler.snapshot().counters.processed, 0);
+    for (const [key, text] of [["active", contents[1]], ["waiting", contents[2]]] as const) {
+      assert.deepEqual((await claims.load(key))?.entry.turns.map(t => t.content), [text]);
+      assert.deepEqual(host.buffer.getTurns(key).map(t => t.content), [text]);
+    }
+    resume();
+    assert.ok(await host.waitForConsolidationIdle(2_000));
+    assert.equal(passes, 1);
+    // The rotating claim cursor may need a poll to wrap past the active key.
+    for (let poll = 0; poll < 2; poll++) {
+      await scheduler.tickForTest();
+      await scheduler.settleForTest();
+    }
+    assert.equal(scheduler.snapshot().counters.processed, 2);
+    assert.deepEqual(calls.flat().map(t => t.content).sort(), [...contents].sort());
+    assert.equal(await claims.hasLeaseFiles(), false);
+  } finally {
+    finish.resolve();
+    await scheduler.stop();
+    await host.destroy();
+    await cleanupDir(dir);
+  }
+});
+
 test("consolidation waits for admitted backlog, blocks new claims and releases them on failure", { timeout: 10_000 }, async () => {
   const dir = await mkTempMemoryDir("backlog-consolidation");
   const host = new Orchestrator(makeHarmonicLifecycleConfig(dir, {
