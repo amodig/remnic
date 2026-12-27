@@ -57,6 +57,8 @@ export interface BufferDrainRunnerOptions {
   leaseMs?: number;
   /** Cancels the run at the next chunk boundary. */
   signal?: AbortSignal;
+  /** Maintenance may withdraw this request without cancelling a running write. */
+  shouldYield?: () => boolean;
   /** Progress callback (per session, and per claim transition). */
   onEvent?: (event: DrainRunnerEvent) => void;
 }
@@ -295,7 +297,7 @@ function buildClaimExecution(
   orchestrator: Orchestrator,
   claims: BufferDrainClaims,
   key: string,
-  ownerId: string,
+  { ownerId, shouldYield }: BufferDrainRunnerOptions,
   claim: { entry: BufferEntryState }
 ): ClaimDrainExecution {
   const claimBuffer = new SmartBuffer(orchestrator.config, new ClaimBufferStorage(claims, key, ownerId, claim.entry));
@@ -307,6 +309,7 @@ function buildClaimExecution(
   // retryable backlog — never side-filed, never counted as processed.
   const executionDrain = new ExtractionDrain(
     {
+      shouldYield,
       config: {
         extractionMinUserTurns: config.extractionMinUserTurns,
         extractionMinChars: config.extractionMinChars,
@@ -433,6 +436,7 @@ async function drainScopeGroups(
       break;
     }
     groupOutcomes.push({ turns: group.turns.length, result: settled.result });
+    if (settled.result?.reason === "maintenance_yield") break;
   }
   return { groupOutcomes, groupError };
 }
@@ -646,7 +650,7 @@ export class BufferDrainRunner {
       this.orchestrator,
       claims,
       key,
-      options.ownerId,
+      options,
       claim
     );
     await claimBuffer.load();

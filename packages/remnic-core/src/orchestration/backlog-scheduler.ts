@@ -33,7 +33,7 @@ import { log } from "../logger.js";
 import type { Orchestrator } from "../orchestrator.js";
 import type { BufferDrainClaims, DrainLease } from "../storage/buffer-drain-claims.js";
 import { BufferDrainRunner } from "./buffer-drain-runner.js";
-import type { DrainRunnerEvent, DrainSessionOutcome } from "./buffer-drain-runner.js";
+import type { BufferDrainRunnerOptions, DrainSessionOutcome } from "./buffer-drain-runner.js";
 import type { ExtractionQueueCoordinator } from "./extraction-queue-coordinator.js";
 import type { MaintenanceScheduler } from "./maintenance.js";
 import type { ProviderBreakerSnapshot } from "./provider-breaker.js";
@@ -60,7 +60,7 @@ export interface BacklogSchedulerDeps {
   /** Drain one key to quiescence (BufferDrainRunner.drainSession). */
   drainKey(
     key: string,
-    options: { ownerId: string; signal: AbortSignal; onEvent?: (event: DrainRunnerEvent) => void }
+    options: BufferDrainRunnerOptions & { signal: AbortSignal }
   ): Promise<DrainSessionOutcome>;
   /** Shared provider circuit-breaker snapshot (the same instance the run
    *  coordinator gates attempts on). While OPEN inside its cooldown window
@@ -152,7 +152,7 @@ export class BacklogScheduler {
   private timer: ReturnType<typeof setInterval> | undefined;
   private ticking = false;
   private stopped = true;
-  private maintenance?: { prepared: boolean };
+  private maintenance?: { prepared: boolean; release?: (stopping: boolean) => void };
 
   constructor(deps: BacklogSchedulerDeps, options: BacklogSchedulerOptions = {}) {
     this.deps = deps;
@@ -176,12 +176,13 @@ export class BacklogScheduler {
     void this.tick();
   }
 
-  /** Let submitted claims finish without aborting. Success returns a rollback
+  /** Finish the active chunk and any split turn it started. Success returns a rollback
    * scoped to this attempt in case the operator response cannot be delivered. */
   async prepareStop(signal: AbortSignal): Promise<false | (() => void)> {
     const controls = this.deps.maintenance;
     if (!controls || this.stopped || this.maintenance || signal.aborted) return false;
-    const attempt = { prepared: false };
+    // Keep the consolidation fence across the last claim's exit until resume or shutdown.
+    const attempt = { prepared: false, release: this.deps.consolidation?.beginBacklogDrain() };
     this.maintenance = attempt;
     const cancelled = Promise.withResolvers<true>();
     const cancel = () => {
@@ -217,6 +218,7 @@ export class BacklogScheduler {
 
   resumeAfterMaintenance(): void {
     if (!this.maintenance) return;
+    this.maintenance.release?.(this.stopped);
     this.maintenance = undefined;
     this.deps.maintenance?.resume();
   }
@@ -229,6 +231,10 @@ export class BacklogScheduler {
   async stop(): Promise<void> {
     if (this.stopped) return;
     this.stopped = true;
+    if (this.maintenance?.release) {
+      this.maintenance.release(true);
+      this.maintenance.release = undefined;
+    }
     if (this.timer) {
       clearInterval(this.timer);
       this.timer = undefined;
@@ -473,6 +479,7 @@ export class BacklogScheduler {
       const outcome = await this.deps.drainKey(key, {
         ownerId,
         signal,
+        shouldYield: () => this.maintenance !== undefined,
       });
       this.applyOutcome(key, outcome);
     } catch (err) {
@@ -502,7 +509,9 @@ export class BacklogScheduler {
     }
     this.recordNonDrainedCounters(previous, outcome, deniedTurns);
     const denied = deniedTurns > 0 && outcome.turnsRemaining > 0;
-    this.keys.set(key, this.nextKeyState(previous, outcome, denied, progressed));
+    // Maintenance is not a failed extraction. The next normal poll may resume immediately.
+    if (!denied && outcome.status === "deferred" && outcome.reason === "maintenance_yield") this.keys.delete(key);
+    else this.keys.set(key, this.nextKeyState(previous, outcome, denied, progressed));
     log.info(
       `backlog drain: ${key} ${outcome.status} (${outcome.turnsRemaining} turn(s) remaining` +
         `${denied ? `, denied: ${deniedTurns}` : ""}${outcome.reason ? `, ${outcome.reason}` : ""})`
@@ -581,7 +590,7 @@ export function wireBacklogScheduler(
       claims,
       consolidation: orchestrator.maintenanceScheduler,
       maintenance: {
-        pauseIfIdle: () => !orchestrator.maintenanceScheduler.isConsolidationInFlight() && queue.pauseIfIdle(),
+        pauseIfIdle: () => !orchestrator.maintenanceScheduler.isConsolidationRunning() && queue.pauseIfIdle(),
         resume: () => queue.resumeAfterMaintenance(),
         hasLeaseFiles: () => claims.hasLeaseFiles(),
       },
