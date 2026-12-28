@@ -1,10 +1,9 @@
 /**
  * Stale-while-revalidate cache for the slow probes behind `/health`.
  *
- * The first call for a key waits for the probe. Every later call returns the
- * last value immediately; once it is older than the TTL, one background refresh
- * is started. A failed or hung refresh drops the entry, so the next call waits
- * again and sees the failure instead of an old success.
+ * Serve fresh results for one TTL, then allow one more TTL of stale reads
+ * during refresh. After that, even the first poll after a long idle period
+ * must wait for the shared probe. Failed or hung refreshes drop the entry.
  */
 
 import { log } from "./logger.js";
@@ -23,12 +22,11 @@ export class HealthSwrCache<T> {
 
   get(key: string, compute: () => Promise<T>): Promise<T> {
     const cached = this.entries.get(key);
-    const now = (this.options.clock ?? Date.now)();
-    if (cached && now - cached.atMs < (this.options.ttlMs ?? HEALTH_CACHE_TTL_MS)) {
-      return Promise.resolve(cached.value);
-    }
+    const ttl = this.options.ttlMs ?? HEALTH_CACHE_TTL_MS;
+    const age = cached ? (this.options.clock ?? Date.now)() - cached.atMs : Infinity;
+    if (cached && age >= 0 && age < ttl) return Promise.resolve(cached.value);
     const refresh = this.inFlight.get(key) ?? this.refresh(key, compute);
-    if (!cached) return refresh;
+    if (!cached || age < 0 || age >= 2 * ttl) return refresh;
     refresh.catch((error: Error) => log.debug(`health refresh failed for ${key}: ${error.message}`));
     return Promise.resolve(cached.value);
   }

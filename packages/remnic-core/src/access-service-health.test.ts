@@ -157,13 +157,15 @@ test("health treats qmdEmbeddingBacklogThreshold 0 as backlog degradation disabl
   assert.equal(health.qmd?.embeddingBacklogThreshold, 0);
 });
 
-test("health marks QMD degraded when pending embeddings exceed a positive threshold", async () => {
+test("health marks QMD degraded above threshold and reports recovery on the first poll after idle", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  let pendingEmbeddings = 42;
   const config = parseConfig({ qmdEnabled: true, qmdEmbeddingBacklogThreshold: 10 });
   const qmd = makeQmd({
     probe: async () => true,
     isAvailable: () => true,
     checkCollection: async () => "present",
-    status: async () => ({ pendingEmbeddings: 42, oldestPendingAgeMs: 90_000, totalFiles: 100, embeddedFiles: 58 }),
+    status: async () => ({ pendingEmbeddings, oldestPendingAgeMs: 90_000, totalFiles: 100, embeddedFiles: 100 - pendingEmbeddings }),
   });
   const service = new EngramAccessService({
     config,
@@ -178,6 +180,13 @@ test("health marks QMD degraded when pending embeddings exceed a positive thresh
   assert.match(health.qmd?.degradedReason ?? "", /embedding-backlog/);
   assert.equal(health.qmd?.pendingEmbeddings, 42);
   assert.equal(health.qmd?.embeddingBacklogThreshold, 10);
+
+  pendingEmbeddings = 3;
+  t.mock.timers.tick(3_600_000);
+  const recovered = await service.health();
+  assert.equal(recovered.qmd?.pendingEmbeddings, 3);
+  assert.equal(recovered.qmd?.degraded, false);
+  assert.equal(recovered.qmd?.degradedReason, undefined);
 });
 
 test("health marks QMD as degraded when configured search falls back to noop", async () => {
