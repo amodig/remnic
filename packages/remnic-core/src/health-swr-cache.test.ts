@@ -27,6 +27,28 @@ test("a stale value is served at once while one refresh runs", async () => {
   assert.equal(await cache.get("k", probe), 7);
 });
 
+test("at two TTLs callers join the background refresh instead of trusting an expired result", async () => {
+  let now = 0;
+  const cache = new HealthSwrCache<string>({ ttlMs: 10, clock: () => now });
+  await cache.get("k", async () => "healthy");
+  const slow = Promise.withResolvers<string>();
+  now = 19;
+  assert.equal(await cache.get("k", () => slow.promise), "healthy");
+  now = 20;
+  const expired = cache.get("k", async () => "duplicate");
+  slow.resolve("degraded");
+  assert.equal(await expired, "degraded");
+});
+
+test("a failed probe after idle cannot mask failure with a cached success", async () => {
+  let now = 0;
+  const cache = new HealthSwrCache<string>({ ttlMs: 10, clock: () => now });
+  await cache.get("k", async () => "healthy");
+  now = 100;
+  await assert.rejects(cache.get("k", async () => { throw new Error("offline"); }), /offline/);
+  assert.equal(await cache.get("k", async () => "recovered"), "recovered");
+});
+
 test("a failed refresh drops the old value instead of repeating it forever", async () => {
   let now = 0;
   const cache = new HealthSwrCache<string>({ ttlMs: 10, clock: () => now });
