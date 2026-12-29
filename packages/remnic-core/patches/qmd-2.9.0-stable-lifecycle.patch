@@ -55,10 +55,10 @@ index 8c1012b..9c2c5d3 100644
 +
  /**
 diff --git a/test/store.test.ts b/test/store.test.ts
-index 89b759b..90b533b 100644
+index 0208266..7502c13 100644
 --- a/test/store.test.ts
 +++ b/test/store.test.ts
-@@ -5626,2 +5626,74 @@ describe("Embedding batching", () => {
+@@ -5628,2 +5628,76 @@ describe("Embedding batching", () => {
 
 +  test("Remnic bookkeeping edits keep embeddings, not stale permissions or content", async () => {
 +    const store = await createTestStore();
@@ -72,15 +72,16 @@ index 89b759b..90b533b 100644
 +    const fake = createFakeEmbedLlm();
 +    store.llm = fake as any;
 +    setDefaultLlamaCpp(createFakeTokenizer() as any);
++    const previous = process.env.REMNIC_QMD_STABLE_LIFECYCLE;
 +    try {
-+      vi.stubEnv("REMNIC_QMD_STABLE_LIFECYCLE", "0");
++      process.env.REMNIC_QMD_STABLE_LIFECYCLE = "0";
 +      await writeFile(file, raw);
 +      await scan();
 +      expect((await embed()).docsProcessed).toBe(1);
 +      expect(store.searchFTS("Heading")[0]?.body).toBe(raw);
 +      fake.embedBatchCalls.length = fake.embedCalls.length = 0;
 +      // Do not relabel an old full-file vector when a touched file first migrates.
-+      vi.stubEnv("REMNIC_QMD_STABLE_LIFECYCLE", "1");
++      process.env.REMNIC_QMD_STABLE_LIFECYCLE = "1";
 +      await writeFile(file, raw.replace("0.1", "0.12"));
 +      expect((await scan()).updated).toBe(1);
 +      expect(store.getHashesNeedingEmbedding()).toBe(1);
@@ -125,7 +126,8 @@ index 89b759b..90b533b 100644
 +        expect(store.searchFTS("Heading")[0]?.body).toBe(other);
 +      }
 +    } finally {
-+      vi.unstubAllEnvs();
++      if (previous === undefined) delete process.env.REMNIC_QMD_STABLE_LIFECYCLE;
++      else process.env.REMNIC_QMD_STABLE_LIFECYCLE = previous;
 +      setDefaultLlamaCpp(null);
 +      await rm(dir, { recursive: true, force: true });
 +      await cleanupTestDb(store);
