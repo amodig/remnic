@@ -10,7 +10,7 @@ binary this tree expects. The install is the `v2.9.0` tag of
 | Tag `v2.9.0` | `aa247d0ee2e5dc3b83e1270714c0f06ca94e2514` — the commit the autopatcher checks out; the shipped patches were verified to apply cleanly on it |
 | Release commit | `2ca179db532c7e73071efda43aebab511b328ac5` (`release: v2.9.0`); the tag adds four test-only commits on top, none of which touch `src/llm.ts` patch context |
 | `package.json` version | `2.9.0` |
-| Patches | `docs/patches/qmd-2.9.0-stdio-stdout.patch`, `docs/patches/qmd-2.9.0-vram-padding.patch`, `docs/patches/qmd-2.9.0-mcp-cancel.patch` (includes the test-mock updates), `docs/patches/qmd-2.9.0-question-archives.patch`, `docs/patches/qmd-2.9.0-stable-lifecycle.patch`, `docs/patches/qmd-2.9.0-lexical-join.patch` |
+| Patches | `docs/patches/qmd-2.9.0-stdio-stdout.patch`, `docs/patches/qmd-2.9.0-vram-padding.patch`, `docs/patches/qmd-2.9.0-mcp-cancel.patch` (includes the test-mock updates), `docs/patches/qmd-2.9.0-question-archives.patch`, `docs/patches/qmd-2.9.0-stable-lifecycle.patch`, `docs/patches/qmd-2.9.0-lexical-join.patch`, `docs/patches/qmd-2.9.0-fresh-first.patch` |
 
 Do not track floating `main`. Do not open a pull request or issue on tobi/qmd
 for these patches from this tree; the patches are written so they can be
@@ -129,13 +129,31 @@ Earlier builds also report 2.9.0. Check `remnic qmd status` for
 `lexical-join=true`, which requires both changes. Run `remnic qmd upgrade`
 for an older npm-managed build, then restart the host to reload QMD.
 
+## Fresh-first embedding
+
+Check `remnic qmd status` for `fresh-first=true` before enabling a paired build.
+The daemon requests `REMNIC_QMD_EMBED_SLICE=fresh` after a write and
+`background` during maintenance. Each invocation embeds at most 32 chunks.
+Between invocations the writer yields to reads, updates and fresh work.
+Ordinary pending hashes precede proven projection-only migrations. Unfinished
+large documents resume from private SQLite staging rows; these are not
+searchable and do not count as complete. Direct `qmd embed` remains a full pass.
+
+New indexing records priority automatically. Existing unclassified hashes
+remain ordinary work. To classify an existing backlog, stop writers first,
+back up the index, and use the patched `dist/store.js` export
+`seedRemnicEmbedPriority(current.db, previous)` with a **trusted pre-projection
+backup of the same index** opened read-only with `PRAGMA query_only=ON`.
+The operation only writes scheduling hints to the current database. Without
+that backup, skip seeding. Never force a rebuild to initialize the queue.
+
 ## Automatic patching
 
 Remnic ships an idempotent autopatcher (`qmd-patched-build`) so every user
 reaches this build without the manual steps above. It probes the `qmd`
 binary on `PATH`, reads the installed package's `dist/` bundles for the
-six patch markers (VRAM padding, JSON-RPC stdout, rerank cancellation,
-archived questions, stable lifecycle and lexical join). Only when a marker
+seven patch markers (VRAM padding, JSON-RPC stdout, rerank cancellation,
+archived questions, stable lifecycle, lexical join and fresh-first embedding). Only when a marker
 is missing does it clone
 the pinned tag, apply `patches/qmd-2.9.0-*.patch` (shipped inside
 `@remnic/core`), `npm pack`, and `npm install -g` the tarball. A build
@@ -196,6 +214,7 @@ git apply /path/to/remnic/docs/patches/qmd-2.9.0-mcp-cancel.patch
 git apply /path/to/remnic/docs/patches/qmd-2.9.0-question-archives.patch
 git apply /path/to/remnic/docs/patches/qmd-2.9.0-stable-lifecycle.patch
 git apply /path/to/remnic/docs/patches/qmd-2.9.0-lexical-join.patch
+git apply /path/to/remnic/docs/patches/qmd-2.9.0-fresh-first.patch
 npm install
 npm run build
 npm pack
@@ -203,7 +222,7 @@ npm install -g ./tobilu-qmd-2.9.0.tgz   # a copy; `npm install -g .` would only 
 qmd --version   # prints 2.9.0
 ```
 
-Apply all six patches in the order shown. Remnic sets `REMNIC_QMD_SKIP_QUESTION_ARCHIVES=1`
+Apply all seven patches in the order shown. Remnic sets `REMNIC_QMD_SKIP_QUESTION_ARCHIVES=1`
 and `REMNIC_QMD_STABLE_LIFECYCLE=1`. Use both for manual maintenance on the same
 index. Without them, standalone QMD uses stock inputs for files it reads.
 

@@ -5,6 +5,22 @@
  * Issue #2019: expose embedding backlog metrics in health and CLI surfaces.
  */
 
+import { z } from "zod";
+
+const sliceCount = z.number().int().min(0).max(32);
+const embedSlice = z.object({ completed: sliceCount, chunks: sliceCount, more: z.boolean() });
+
+export function moreEmbedWork(stdout: string, continuing: boolean): boolean {
+  const prefix = "QMD_EMBED_SLICE ";
+  const reports = stdout.split("\n").filter(line => line.startsWith(prefix));
+  // Earlier QMD builds ignore the environment variable and perform a full pass.
+  if (!reports.length && !continuing) return false;
+  if (reports.length !== 1) throw new Error("Expected one QMD embedding slice report");
+  const { completed, chunks, more } = embedSlice.parse(JSON.parse(reports[0].slice(prefix.length)));
+  if (more && !completed && !chunks) throw new Error("Stalled QMD embedding slice");
+  return more;
+}
+
 export interface QmdStatusReport {
   totalFiles: number | null;
   embeddedFiles: number | null;
@@ -178,7 +194,7 @@ export function isQmdCommandTimeout(error: Error): boolean {
 /**
  * Trigger a collection-level embed run via `qmd embed -c <collection>`.
  * The QMD CLI does not support per-file embed targeting; this triggers
- * embedding for all pending files in the collection. The prioritized-embed
+ * embedding for fresh hashes in the collection on a paired daemon. The prioritized-embed
  * module debounces and batches these triggers so fresh writes become
  * searchable within minutes without hammering the CLI on every write.
  * Returns `{ ok: false }` on failure so callers can reschedule without crashing.

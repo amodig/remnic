@@ -4,8 +4,21 @@ import type { CommandChildProcess } from "./runtime/child-process.js";
 
 type WriterStatus = { state: "running" | "draining" | "drained"; active: number };
 let paused = false;
+let freshWrites = 0;
+
+// A child closes before the next await resumes. Keep background writers out of that gap.
+export async function withFreshQmdWrite<T>(run: () => Promise<T>): Promise<T> {
+  freshWrites++;
+  try {
+    return await run();
+  } finally {
+    freshWrites--;
+    dispatch();
+  }
+}
+
 let current: "reader" | "writer" | undefined;
-const queue = new Set<{ writer: boolean; start(): void }>();
+const queue = new Set<{ writer: boolean; background: boolean; start(): void }>();
 
 export function qmdWriterStatus(): WriterStatus {
   const active = current === "writer" ? 1 : 0;
@@ -25,11 +38,15 @@ export function resumeQmdWriters(): WriterStatus {
 
 function dispatch(): void {
   if (current) return;
-  for (const job of queue) {
-    if (paused && job.writer) continue;
-    queue.delete(job);
-    job.start();
-    return;
+  // An embed continuation must not get ahead of a queued update, fresh write or read.
+  for (const background of [false, true]) {
+    if (background && freshWrites) return;
+    for (const job of queue) {
+      if (job.background !== background || (paused && job.writer)) continue;
+      queue.delete(job);
+      job.start();
+      return;
+    }
   }
 }
 
@@ -43,6 +60,7 @@ export function scheduleQmdCommand<T>(
   writer: boolean,
   signal: AbortSignal | undefined,
   spawn: () => { child: CommandChildProcess; result: Promise<T> },
+  background = false,
 ): Promise<T> {
   const start = () => {
     current = writer ? "writer" : "reader";
@@ -61,10 +79,10 @@ export function scheduleQmdCommand<T>(
       return Promise.reject(error);
     }
   };
-  if (!current && (!writer || !paused)) return start();
+  if (!current && (!writer || !paused) && (!background || !freshWrites)) return start();
 
   const { promise, resolve, reject } = Promise.withResolvers<T>();
-  const job = { writer, start: () => {
+  const job = { writer, background, start: () => {
     signal?.removeEventListener("abort", cancel);
     resolve(start());
   } };

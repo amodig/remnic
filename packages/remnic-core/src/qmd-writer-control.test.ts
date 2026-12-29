@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import test, { type TestContext } from "node:test";
 import { QmdClient, qmdIndexMutationForTest } from "./qmd.js";
 import { pauseQmdWriters, qmdWriterStatus, resumeQmdWriters } from "./qmd-writer-control.js";
@@ -19,6 +20,17 @@ if [ "$1" = --index ]; then shift 2; fi
 printf '%s\\n' "$*" >> "$0.calls"
 case "$*" in
   --version) echo 'qmd 2.8.3' ;;
+  'embed -c broken') echo 'QMD_EMBED_SLICE {"completed":0,"chunks":0,"more":true}' ;;
+  'embed -c malformed') echo 'QMD_EMBED_SLICE {"completed":1,"chunks":33,"more":true}' ;;
+  'embed -c legacy') echo 'full pass' ;;
+  'embed -c '* )
+    echo "mode=$REMNIC_QMD_EMBED_SLICE" >> "$0.calls"
+    if [ "$REMNIC_QMD_EMBED_SLICE" = background ] && [ ! -e "$0.first" ]; then
+      touch "$0.first"
+      echo 'QMD_EMBED_SLICE {"completed":0,"chunks":32,"more":true}'
+    elif [ "$3" != lost ]; then
+      echo 'QMD_EMBED_SLICE {"completed":1,"chunks":1,"more":false}'
+    fi ;;
   'update -c hold') exec sleep 15 ;;
   'collection list') echo 'main (qmd://main/)' ;;
   'collection show main') echo 'Path: /main' ;;
@@ -96,3 +108,47 @@ test("caller cancellation and daemon shutdown remove parked writes without resum
   assert.equal(await client.collectionRoot("main"), "/main");
   assert.doesNotMatch(await calls(), /aborted|embed/);
 });
+
+test("priority updates and reads pass a parked background slice, strict callers share completion", posix, async t => {
+  const { client, calls } = await fixture(t);
+  assert.deepEqual(pauseQmdWriters(), drained);
+  const first = client.embedCollectionStrict("backlog");
+  const second = client.embedCollectionStrict("backlog");
+  const fresh = client.embedFiles(["new.md"]);
+  assert.equal(await client.collectionRoot("main"), "/main");
+  resumeQmdWriters();
+  assert.equal(await fresh, true);
+  await Promise.all([first, second]);
+  const log = await calls();
+  assert.deepEqual(log.trim().split("\n").slice(-7), [
+    "update -c main", "embed -c main", "mode=fresh",
+    "embed -c backlog", "mode=background", "embed -c backlog", "mode=background",
+  ]);
+});
+
+test("scheduled embedding returns between slices, respects pause and continues only after resume", posix, async t => {
+  const { client, calls } = await fixture(t);
+  await client.embedCollection("debt");
+  assert.deepEqual(pauseQmdWriters(), drained);
+  await delay(1150);
+  assert.equal((await calls()).match(/embed -c debt/g)?.length, 1);
+  resumeQmdWriters();
+  await client.collectionRoot("main");
+  assert.equal((await calls()).match(/embed -c debt/g)?.length, 2);
+});
+
+test("shutdown prevents a scheduled continuation and unpatched QMD runs only once", posix, async t => {
+  const { client, calls, shutdown } = await fixture(t);
+  await client.embedCollectionStrict("legacy");
+  await client.embedCollection("pending");
+  shutdown.abort();
+  await delay(1150);
+  assert.equal((await calls()).match(/embed -c /g)?.length, 2);
+});
+
+for (const name of ["broken", "malformed", "lost"]) {
+  test(`strict embedding rejects ${name} progress instead of spinning`, posix, async t => {
+    const { client } = await fixture(t);
+    await assert.rejects(client.embedCollectionStrict(name), /slice|32/i);
+  });
+}
