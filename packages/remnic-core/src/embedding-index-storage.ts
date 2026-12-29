@@ -559,18 +559,8 @@ export class EmbeddingIndexFileStore {
     }
   }
 
-  /**
-   * Warm-cache stamp. A completed generation marker alone would freeze the
-   * stamp for a pre-marker writer in a rolling deployment (it publishes
-   * shard/index changes without updating the marker), so the marker is
-   * combined with the watched path's stat: the marker keeps consecutive
-   * publications distinct on coarse-tick filesystems, the stat keeps
-   * legacy writers visible. In-flight never repeats, forcing revalidation
-   * until a publication completes. Stores never published through this
-   * module keep the plain stat stamp — a directory stat alone aliases
-   * consecutive publications on coarse-tick filesystems and across inode
-   * reuse.
-   */
+  // Markers distinguish rapid publications on coarse filesystems. Include file identity
+  // and ctime for legacy writers that don't update the marker or preserve mtime.
   async identityStamp(): Promise<string> {
     const layout = await this.detectLayout();
     if (layout === "empty") return "empty";
