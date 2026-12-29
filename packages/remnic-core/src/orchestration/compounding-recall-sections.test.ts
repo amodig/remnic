@@ -342,6 +342,22 @@ test("a failed shared corpus read rejects every waiter and the next recall start
   assert.equal(store.reads, 2);
 });
 
+test("the next recall picks up a preference added during the first corpus read", async () => {
+  const store = {
+    ...fakeStore("/prefs-first-addition", [memory("The user likes React for dashboards.")]),
+    getMemoryCorpusVersion() { return this.corpus.length; },
+  };
+  const gate = Promise.withResolvers<void>();
+  store.gate = gate.promise;
+  const first = readConsolidatedPreferences([store], {});
+  await yieldToEventLoop();
+  assert.equal(store.reads, 1);
+  store.corpus = [...store.corpus, memory("The user likes Vim for quick edits.")];
+  gate.resolve();
+  await first;
+  assert.match(statements(await readConsolidatedPreferences([store], {})).join("\n"), /Vim/);
+});
+
 test("recalls that wait for a first read a deletion overtook all see the deletion", async () => {
   const store = fakeStore("/prefs-singleflight-status", [memory("The user likes React for dashboards.")]);
   const gate = Promise.withResolvers<void>();

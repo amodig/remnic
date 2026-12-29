@@ -44,6 +44,7 @@ interface DrainOptions {
   turns: BufferTurn[];
   results: ExtractionRunResult[];
   runs?: number;
+  yieldAfterCalls?: number;
   budgetChars?: number;
   maxTurnChars?: number;
   dropAfter?: number;
@@ -59,6 +60,7 @@ interface DrainOptions {
 async function withDrain(opts: DrainOptions): Promise<{
   calls: BufferTurn[][];
   buffer: SmartBuffer;
+  lastResult: ExtractionRunResult | undefined;
 }> {
   const root = await mkdtemp(path.join(os.tmpdir(), "remnic-parts-drain-"));
   const calls: BufferTurn[][] = [];
@@ -71,6 +73,7 @@ async function withDrain(opts: DrainOptions): Promise<{
     else for (const entry of opts.turns) await buffer.addTurn("s1", entry);
     await buffer.flushPendingSave();
     const drain = new ExtractionDrain({
+      shouldYield: () => opts.yieldAfterCalls !== undefined && calls.length >= opts.yieldAfterCalls,
       config: {
         extractionMinUserTurns: 1,
         extractionMinChars: 0,
@@ -112,10 +115,11 @@ async function withDrain(opts: DrainOptions): Promise<{
       failOnExtractionFailure: false,
       forceExtractionAttempt: false,
     };
+    let lastResult: ExtractionRunResult | undefined;
     for (let runIndex = 0; runIndex < (opts.runs ?? 1); runIndex += 1) {
-      await drain.run(opts.turns, options);
+      lastResult = await drain.run(opts.turns, options);
     }
-    return { calls, buffer };
+    return { calls, buffer, lastResult };
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -378,6 +382,33 @@ test("retained turns of a skipped chunk survive the chunks that drain behind it"
 
 /** Six parts, one per chunk. */
 const SIX_PARTS = makeTurn(Array.from({ length: 6 }, (_, index) => `${index}${"x".repeat(57)}.`).join(" "));
+
+test("maintenance yields before resuming a different turn's open parts", async () => {
+  const [ordinary] = oneChunkTurns(1);
+  let ticks = 0;
+  const { calls, buffer, lastResult } = await withDrain({
+    turns: [ordinary!, SIX_PARTS],
+    // The first pass fails the ordinary chunk and finishes part 1 before its slice ends.
+    results: [FAILED, DONE, DONE],
+    runs: 2,
+    yieldAfterCalls: 3,
+    stuckChunks: { ...STUCK_POLICY, sliceEndMs: 2, finishedParts: new Set(), now: () => ++ticks },
+  });
+  assert.deepEqual(calls.flat().map((turn) => turn.extractionPartOf?.part ?? turn.content), [ordinary!.content, 1, ordinary!.content]);
+  assert.equal(lastResult?.reason, "maintenance_yield");
+  assert.deepEqual(buffer.getTurns("s1").map((turn) => turn.content), [SIX_PARTS.content]);
+});
+
+test("maintenance finishes the split turn started in this pass even after the slice expires", async () => {
+  const { calls, buffer } = await withDrain({
+    turns: [SIX_PARTS],
+    results: [],
+    yieldAfterCalls: 1,
+    stuckChunks: { ...STUCK_POLICY, sliceEndMs: 0, finishedParts: new Set() },
+  });
+  assert.equal(allExtractedText(calls), SIX_PARTS.content);
+  assert.deepEqual(buffer.getTurns("s1"), []);
+});
 
 test("a split turn that outlasts the time slice goes on with its open parts", async () => {
   let nowMs = 0;

@@ -374,7 +374,8 @@ export async function readConsolidatedPreferences(
     served = await withUnchangedSources(before);
     if (!keyIsCurrent() || statusVersion !== statusOf() || corpusVersion !== corpusOf()) return [];
     // A rebuild may have replaced the result meanwhile. That one was not checked here.
-    if (entry.sourced === before) {
+    // Source checks cannot discover additions. Keep a corpus-only mismatch for the next recall.
+    if (entry.sourced === before && entry.statusVersion !== statusVersion) {
       entry.sourced = served;
       entry.statusVersion = statusVersion;
       entry.corpusVersion = corpusVersion;

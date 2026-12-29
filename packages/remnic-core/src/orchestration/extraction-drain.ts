@@ -416,9 +416,11 @@ export class ExtractionDrain {
     const sliceEndMs = this.stuckChunks?.sliceEndMs ?? Number.POSITIVE_INFINITY;
     for (const [position, chunk] of chunks.entries()) {
       if (position > 0 && this.deps.shouldYield?.()) {
-        // Maintenance finishes a split turn it has started, even if the ordinary slice expires.
-        const first = chunk[0]!;
-        if (!partParents?.has(first) || first.extractionPartOf?.part === 1) return maintenanceYield(aggregate ?? undefined);
+        // A later part may be the first one attempted for its parent in this pass.
+        const parent = partParents?.get(chunk[0]!);
+        if (parent === undefined || parent !== partParents?.get(chunks[position - 1]!.at(-1)!)) {
+          return maintenanceYield(aggregate ?? undefined);
+        }
       } else if (position > 0 && now() >= sliceEndMs) {
         return mergeDrainResults(aggregate, {
           status: "skipped",
