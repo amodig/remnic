@@ -581,6 +581,24 @@ test("duplicate memory snippets with conflicting origins remain fenced on replay
   assert.doesNotMatch(restored ?? "", /> The west light glows purple/);
 });
 
+test("replay does not keep a duplicate snippet's higher confidence after its source is removed", async t => {
+  const { memoryDir, workspaceDir, config, storage } = await buildHarness("remnic-delta-confidence");
+  t.after(() => removeHarness(memoryDir, workspaceDir));
+  const entityRef = await storage.writeEntity("Cedar Lattice", "project", ["Cedar Lattice watches the pier."]);
+  const content = "The west light glows purple.";
+  await storage.writeMemory("preference", content, { entityRef, confidence: 0.1 });
+  const reliable = await storage.writeMemory("fact", content, { entityRef, confidence: 0.9 });
+  const gated = { ...config, recallConfidenceGateEnabled: true };
+  assert.match(await recall(gated, storage, QUERY) ?? "", /The west light glows purple/);
+
+  await rm(reliable.memory.path);
+  entityMentionEpoch.bump(memoryDir);
+  resetEntityMentionIndexMemoryForTest();
+  const section = await recall(gated, storage, QUERY);
+  assert.match(section ?? "", /not reliable enough/);
+  assert.doesNotMatch(section ?? "", /The west light glows purple/);
+});
+
 test("a broken category does not block recall from a healthy category during replay", async (t) => {
   const { memoryDir, workspaceDir, config, storage } = await buildHarness("remnic-delta-category");
   t.after(() => removeHarness(memoryDir, workspaceDir));

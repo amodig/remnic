@@ -11,11 +11,13 @@ import {
   readProjectedEntityMentions,
   readProjectedGovernanceRecord,
   readProjectedNativeKnowledgeChunks,
+  releaseProjectionRead,
   type MemoryProjectionGovernanceAppliedActionRow,
   type MemoryProjectionGovernanceReviewQueueRow,
   type ProjectedEntityMentionRow,
   type ProjectedNativeKnowledgeChunkRow,
 } from "../memory-projection-store.js";
+import { readProjectionBuildId } from "../memory-projection-stamp.js";
 import {
   isFrontmatterDerivedLifecycleEventType,
   memoryLifecycleEventProjectionIdentity,
@@ -37,6 +39,19 @@ export function readProjectionFreshness(memoryDir: string) {
       SELECT value AS rebuiltAt, (SELECT value FROM meta WHERE key = 'recallCorpusVersion') AS version
       FROM meta WHERE key = 'rebuiltAt' AND typeof(value) = 'text' AND value <> ''
     `).get() ?? null;
+  } catch {
+    return null;
+  } finally {
+    db.close();
+  }
+}
+
+/** The id of the published projection build, for caches of what was read from it. Null when it has none. */
+export function readPublishedProjectionBuildId(memoryDir: string): string | null {
+  const db = openProjectionReadonly(memoryDir);
+  if (!db) return null;
+  try {
+    return readProjectionBuildId(db);
   } catch {
     return null;
   } finally {
@@ -111,6 +126,8 @@ export function openProjectionLifecycleLedgerLagTracker(
       db.close();
       return null;
     }
+    // The caller reads a whole ledger while this is open.
+    releaseProjectionRead(db);
     db.pragma("temp_store = FILE");
     db.exec(`
       CREATE TEMP TABLE projection_lag_current_identity (

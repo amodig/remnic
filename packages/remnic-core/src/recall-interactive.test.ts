@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, symlink, unlink, writeFile } from "node:fs/promises";
 import { request, type IncomingMessage } from "node:http";
 import { json } from "node:stream/consumers";
 import { tmpdir } from "node:os";
@@ -12,9 +12,12 @@ import { parseConfig } from "./config.js";
 import { rebuildMemoryProjection, verifyMemoryProjection } from "./maintenance/rebuild-memory-projection.js";
 import { createProjectionRebuildScheduleState, maybeRebuildMemoryProjectionScheduled, terminateScheduledProjectionRebuilds } from "./orchestration/projection-rebuild-schedule.js";
 import { beginRecallReplay } from "./maintenance/recall-fts-replay.js";
-import { getMemoryProjectionPath } from "./memory-projection-store.js";
-import { Orchestrator } from "./orchestrator.js";
 import { indexMemoriesBatchAsync } from "./temporal-index.js";
+import { getMemoryProjectionPath, initializeMemoryProjectionDb } from "./memory-projection-store.js";
+import { searchProjection } from "./orchestration/recall-interactive.js";
+import { Orchestrator } from "./orchestrator.js";
+import { ensureRecallFtsProjection } from "./recall-fts-projection.js";
+import { parseRecallSearchQuery } from "./recall-tokenization.js";
 import { openBetterSqlite3 } from "./runtime/better-sqlite.js";
 import { StorageManager } from "./storage.js";
 
@@ -78,7 +81,11 @@ test("HTTP cold recall cancels a stalled QMD, serves scoped lexical results and 
   assert.equal(result.results[0]?.scope, orchestrator.config.defaultNamespace);
   assert.equal(result.fallbackUsed, true);
   assert.ok(result.sourcesUsed.includes("local_lexical"));
-  assert.ok(elapsed < 150, `cold recall took ${elapsed} ms`);
+  // The bound proves the stall was cancelled, not the host's speed: a recall
+  // that waited out the stalled QMD would blow the 1000 ms client timeout
+  // long before the 4000 ms deadline. Healthy hosts land under 150 ms; a
+  // loaded CI host has measured 213-320 ms with a correct result.
+  assert.ok(elapsed < 1000, `cold recall took ${elapsed} ms`);
   const repeat = await recall("Citrine launch port");
   assert.equal(repeat.cache, "hit");
   assert.deepEqual(repeat.result.memoryIds, [id]);
@@ -166,7 +173,33 @@ test("HTTP recall can serve a cached hybrid hit with no lexical overlap when QMD
   assert.equal(stale.cache, "miss");
   assert.deepEqual(stale.result.memoryIds, [id]);
   assert.ok(stale.result.sourcesUsed.includes("qmd_cache"));
-  assert.ok(stale.elapsed < 500, `cached hybrid fallback took ${stale.elapsed} ms`);
+  // Same contract as the cold-recall bound above: the stall is infinite, so a
+  // stale-cache serve that triggered a fresh search would hit the client
+  // timeout. Loaded hosts have measured ~560 ms on a correct serve.
+  assert.ok(stale.elapsed < 1000, `cached hybrid fallback took ${stale.elapsed} ms`);
+});
+
+test("interactive recall does not admit stale hybrid rows after the retrieval ceiling", async (t) => {
+  const { id, orchestrator } = await fixture(t);
+  orchestrator.config.qmdSearchStrategy = "lex-vec";
+  orchestrator.config.qmdRecallCacheTtlMs = 0;
+  const memory = await orchestrator.storage.getMemoryById(id);
+  assert.ok(memory);
+  const query = "deployment socket";
+  const options = { interactiveRecall: true, mode: "full" as const, topK: 1, ensureMinimumRetrieval: true };
+  orchestrator.qmd.search = async () => [{ path: memory.path, docid: id, score: 1, snippet: memory.content }];
+  assert.match(await orchestrator.recall(query, "stale-ceiling", options), /8312/);
+
+  const realNow = Date.now;
+  let elapsedOffset = 1;
+  t.mock.method(Date, "now", () => realNow() + elapsedOffset);
+  orchestrator.qmd.search = async () => {
+    // The cache lookup happens first, so it can see the stale entry. Model
+    // QMD returning with the retrieval window already exhausted.
+    elapsedOffset = 10_000;
+    return [];
+  };
+  assert.doesNotMatch(await orchestrator.recall(query, "stale-ceiling", options), /8312/);
 });
 
 test("a stale hybrid entry cannot hide a current local match when QMD stalls", async (t) => {
@@ -198,6 +231,23 @@ test("partial QMD rows are kept when local search finds no token overlap", async
   assert.ok(result.sourcesUsed.includes("hot_qmd"));
 });
 
+test("interactive recall rechecks the tag prefilter against hydrated cached and live QMD hits", async t => {
+  const { id, otherId, memoryDir, orchestrator } = await fixture(t);
+  const scoped = await orchestrator.storage.getMemoryById(id);
+  const outside = await orchestrator.storage.getMemoryById(otherId);
+  assert.ok(scoped && outside);
+  await indexMemoriesBatchAsync(memoryDir, [{ path: scoped.path, tags: ["launch"], createdAt: scoped.frontmatter.created }]);
+  orchestrator.config.queryAwareIndexingEnabled = false;
+  orchestrator.config.recallConfidenceGateEnabled = true;
+  orchestrator.config.recallConfidenceGateThreshold = 0.9;
+  orchestrator.qmd.search = async () => [{ path: outside.path, docid: otherId, score: 1, snippet: outside.content }];
+  const options = { interactiveRecall: true, mode: "full" as const, topK: 1, ensureMinimumRetrieval: true };
+  const query = "badgers deployment socket #launch";
+  assert.match(await orchestrator.recall(query, "prefilter", options), /badgers/);
+  orchestrator.config.queryAwareIndexingEnabled = true;
+  assert.doesNotMatch(await orchestrator.recall(query, "prefilter", options), /badgers/);
+});
+
 test("a superseded projection hit cannot hide a new fact or a match beyond the indexed preview", async (t) => {
   const { id, memoryDir, orchestrator, recall } = await fixture(t);
   const { storage } = orchestrator;
@@ -218,7 +268,9 @@ test("a superseded projection hit cannot hide a new fact or a match beyond the i
   assert.ok(fresh.result.sourcesUsed.includes("local_lexical"));
 });
 
-test("HTTP recall uses the FTS5 projection and skips an exclusive converge lock without waiting", async (t) => {
+// A lock that keeps readers out exists only outside WAL mode. In WAL mode the index answers while a writer holds it.
+for (const [mode, source] of [["wal", "local_fts5"], ["delete", "local_lexical"]] as const) {
+test(`HTTP recall uses the FTS5 projection and does not wait for an exclusive lock (journal_mode ${mode})`, async (t) => {
   const { id, memoryDir, orchestrator, recall } = await fixture(t);
   await orchestrator.storage.writeMemory("preference", "Magnolia headset preference.", {
     source: "conversation", tags: ["support-passport-card"],
@@ -230,13 +282,17 @@ test("HTTP recall uses the FTS5 projection and skips an exclusive converge lock 
   assert.ok(indexed.result.sourcesUsed.includes("local_fts5"));
   const writer = openBetterSqlite3(getMemoryProjectionPath(memoryDir));
   try {
+    assert.equal(writer.pragma(`journal_mode = ${mode}`, { simple: true }), mode);
     writer.exec("BEGIN EXCLUSIVE");
     orchestrator.qmd.isAvailable = () => false;
     orchestrator.qmd.probe = async () => new Promise<never>(() => {});
     const locked = await recall("Citrine port");
     assert.deepEqual(locked.result.memoryIds, [id]);
-    assert.ok(locked.result.sourcesUsed.includes("local_lexical"));
-    assert.ok(locked.elapsed < 150, `busy recall took ${locked.elapsed} ms`);
+    assert.ok(locked.result.sourcesUsed.includes(source));
+    // The bound proves the busy projection lock did not block the recall: a
+    // regression that waited on the lock would blow the 1000 ms client
+    // timeout. Healthy hosts land under 150 ms; loaded hosts run slower.
+    assert.ok(locked.elapsed < 1000, `busy recall took ${locked.elapsed} ms`);
     const privateMatch = await recall("Magnolia headset");
     assert.equal(privateMatch.result.count, 0);
     assert.doesNotMatch(privateMatch.result.context, /Magnolia/);
@@ -244,6 +300,7 @@ test("HTTP recall uses the FTS5 projection and skips an exclusive converge lock 
     writer.close();
   }
 });
+}
 
 // The whole point is a search slower than the old 30 ms abort: a real clock is
 // the system under test here, so a genuine 120 ms delay is deliberate (rule
@@ -263,6 +320,73 @@ test("a 120 ms QMD hybrid search succeeds under the live QMD budget", async (t) 
   assert.deepEqual(result.memoryIds, [id]);
   assert.ok(result.sourcesUsed.includes("hot_qmd"));
   assert.ok(!result.fallbackUsed, "a 120 ms QMD search must not degrade to fallback");
+});
+
+test("FTS recall keeps phrase priority and validates each candidate under a symlinked memory root", async (t) => {
+  const dir = await mkdtemp(path.join(tmpdir(), "remnic-interactive-paths-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const root = path.join(dir, "memories");
+  const memoryDir = path.join(dir, "memory-link");
+  const outside = path.join(dir, "outside");
+  const dbPath = getMemoryProjectionPath(root);
+  await mkdir(path.dirname(dbPath), { recursive: true });
+  await mkdir(path.join(root, "facts"));
+  await mkdir(outside);
+  await symlink(root, memoryDir);
+  for (const file of ["phrase.md", "prose.md", "private.md", "invalid.md"]) {
+    await writeFile(path.join(root, "facts", file), file);
+  }
+  const secret = path.join(outside, "secret.md");
+  await writeFile(secret, "outside");
+  await symlink(secret, path.join(root, "facts", "escape.md"));
+  await symlink(outside, path.join(root, "escape"));
+  const linkedFolder = path.join(root, "linked");
+  await symlink(path.join(root, "facts"), linkedFolder);
+
+  const db = openBetterSqlite3(dbPath);
+  try {
+    initializeMemoryProjectionDb(db);
+    ensureRecallFtsProjection(db);
+    const insert = db.prepare(`
+      INSERT INTO memory_current (
+        memory_id, category, status, path_rel, path_valid, created_at, updated_at, source,
+        confidence, confidence_tier, private_record, preview_text
+      ) VALUES (?, 'fact', 'active', ?, ?, '2026-01-01', '2026-01-01', 'conversation', 1, 'high', ?, ?)
+    `);
+    const index = db.prepare("INSERT INTO recall_fts(rowid, preview_text, tags_json) VALUES (?, ?, '[]')");
+    const rows = [
+      ["facts/prose.md", "ballast", 1, 0],
+      ["facts/phrase.md", "launch checklist", 1, 0],
+      ["linked/prose.md", "ballast", 1, 0],
+      ["facts/missing.md", "ballast", 1, 0],
+      ["facts/phrase.md", "launch checklist", 1, 0],
+      ["facts/escape.md", "launch checklist", 1, 0],
+      ["escape/secret.md", "launch checklist", 1, 0],
+      ["../outside/secret.md", "launch checklist", 1, 0],
+      [secret, "launch checklist", 1, 0],
+      ["facts/private.md", "launch checklist", 1, 1],
+      ["facts/invalid.md", "launch checklist", 0, 0],
+    ] as const;
+    db.transaction(() => {
+      for (const [row, [relative, text, valid, privateRecord]] of rows.entries()) {
+        const { lastInsertRowid } = insert.run(String(row), relative, valid, privateRecord, text);
+        index.run(lastInsertRowid, text);
+      }
+    })();
+  } finally {
+    db.close();
+  }
+
+  const query = parseRecallSearchQuery('"launch checklist" ballast');
+  const [phrase, prose, alias, missing] = ["facts/phrase.md", "facts/prose.md", "linked/prose.md", "facts/missing.md"]
+    .map(relative => path.join(memoryDir, relative));
+  assert.deepEqual(searchProjection(memoryDir, query), [phrase, prose, alias, missing]);
+  assert.deepEqual(searchProjection(memoryDir, query, 1), [], "an unstamped projection cannot replace the live window");
+
+  await writeFile(path.join(outside, "prose.md"), "outside");
+  await unlink(linkedFolder);
+  await symlink(outside, linkedFolder);
+  assert.deepEqual(searchProjection(memoryDir, query), [phrase, prose, missing]);
 });
 
 test("a legacy projection without recall_fts still returns real memories", async (t) => {
@@ -325,6 +449,48 @@ test("a late QMD backend error still serves local memories in the same request",
   assert.deepEqual(result.memoryIds, [id]);
   assert.match(result.context, /8312/);
   assert.equal(result.fallbackUsed, true);
+});
+
+test("an empty QMD answer still serves local memories when the parallel local read ran out of time", async (t) => {
+  const { id, orchestrator, recall } = await fixture(t);
+  liftRecallCeiling(t);
+  const storage = await orchestrator.getStorage(orchestrator.config.defaultNamespace);
+  const readWindow = storage.readMemoriesWindow.bind(storage);
+  let reads = 0;
+  t.mock.method(storage, "readMemoriesWindow", (options: Parameters<typeof readWindow>[0]) => {
+    reads += 1;
+    // Only the first, parallel local read hangs until its own budget aborts it.
+    return reads === 1 ? new Promise<never>(() => {}) : readWindow(options);
+  });
+  // The lexical plan needs every query word in one memory, so a healthy QMD can answer with nothing.
+  orchestrator.qmd.search = async () => [];
+  const { result } = await recall("Citrine launch port", undefined, undefined, 1, 60_000);
+  assert.deepEqual(result.memoryIds, [id]);
+  assert.match(result.context, /8312/);
+});
+
+test("interactive recall does not start a second local read after its retrieval ceiling", async (t) => {
+  const { orchestrator } = await fixture(t);
+  orchestrator.qmd.search = async () => [];
+  const storage = await orchestrator.getStorage(orchestrator.config.defaultNamespace);
+  const readWindow = storage.readMemoriesWindow.bind(storage);
+  const realNow = Date.now;
+  let elapsedOffset = 0;
+  let reads = 0;
+  t.mock.method(Date, "now", () => realNow() + elapsedOffset);
+  t.mock.method(storage, "readMemoriesWindow", (options: Parameters<typeof readWindow>[0]) => {
+    if (++reads !== 1) return readWindow(options);
+    options?.abortSignal?.addEventListener("abort", () => {
+      // Model an overdue callback without sleeping past the full request ceiling.
+      elapsedOffset = 10_000;
+    }, { once: true });
+    return new Promise<never>(() => {});
+  });
+
+  await orchestrator.recall("Citrine launch port", "expired-retry", {
+    interactiveRecall: true, mode: "full", topK: 1, ensureMinimumRetrieval: true,
+  });
+  assert.equal(reads, 1, "a timed-out first read must not renew an exhausted budget");
 });
 
 test("a slow QMD search is dropped once local memory already has an answer", async (t) => {
@@ -593,9 +759,11 @@ test("an empty QMD response cannot cache a local deadline, read error or incompl
   const limited = await storage.readMemoriesWindow({ maxMemories: 1 });
   assert.equal(limited.truncated, true);
   const window = t.mock.method(storage, "readMemoriesWindow");
+  // Both the initial local read and the retry after an empty QMD response time out.
   window.mock.mockImplementationOnce(() => new Promise<never>(() => {}));
-  window.mock.mockImplementationOnce(async () => { throw new Error("local unavailable"); }, 1);
-  window.mock.mockImplementationOnce(async () => ({ ...limited, memories: [] }), 2);
+  window.mock.mockImplementationOnce(() => new Promise<never>(() => {}), 1);
+  window.mock.mockImplementationOnce(async () => { throw new Error("local unavailable"); }, 2);
+  window.mock.mockImplementationOnce(async () => ({ ...limited, memories: [] }), 3);
   for (const code of ["deadline_exceeded", "backend_error", "candidate_limit"]) {
     const { result, cache } = await recall("Citrine");
     assert.equal(cache, "miss");

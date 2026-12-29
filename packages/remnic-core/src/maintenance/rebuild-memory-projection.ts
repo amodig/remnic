@@ -1,5 +1,5 @@
 import path from "node:path";
-import { mkdir, rm, stat } from "node:fs/promises";
+import { mkdir, stat } from "node:fs/promises";
 import { StorageManager } from "../storage.js";
 import { log } from "../logger.js";
 import {
@@ -7,6 +7,7 @@ import {
   readMemoryGovernanceRunArtifact,
 } from "./memory-governance.js";
 import { loadPersistedNativeKnowledgeChunks } from "../native-knowledge.js";
+import { projectionBackupRoot, pruneProjectionBackups } from "./backup-retention.js";
 import { toBackupStamp } from "./backup-stamp.js";
 import { yieldToEventLoop } from "../recall-qos.js";
 import type {
@@ -15,6 +16,7 @@ import type {
   MemoryProjectionCurrentState,
   MemoryStatus,
 } from "../types.js";
+import { toProjectedConfidence } from "./projection-confidence.js";
 import {
   inferMemoryStatus,
   MEMORY_LIFECYCLE_EVENT_SORT_ORDER,
@@ -46,8 +48,10 @@ import {
   normalizeProjectionTags,
 } from "../memory-projection-format.js";
 import { openBetterSqlite3 } from "../runtime/better-sqlite.js";
-import { commitPreparedFileAtomically } from "./atomic-file.js";
 import { settleProjectionJournal } from "./projection-journal.js";
+import { noteProjectionRebuildStart } from "../memory-projection-row-changes.js";
+import { backUpAndPublishProjection } from "./projection-publish.js";
+import { stampProjectionBuild } from "../memory-projection-stamp.js";
 import { throwIfProjectionRebuildAborted } from "./projection-rebuild-abort.js";
 import { isSupportPassportPrivateMemory } from "../support-passport/card-projection.js";
 
@@ -179,9 +183,7 @@ export async function backupExistingProjection(
   }
 
   const backupPath = path.join(
-    memoryDir,
-    "archive",
-    "memory-projection",
+    projectionBackupRoot(memoryDir),
     toBackupStamp(now),
     "state",
     "memory-projection.sqlite",
@@ -192,6 +194,7 @@ export async function backupExistingProjection(
 function inferProjectedStatus(pathRel: string, memory: MemoryFile): MemoryStatus {
   return inferMemoryStatus(memory.frontmatter, pathRel);
 }
+
 
 function toCurrentStateRow(memoryDir: string, memory: MemoryFile): MemoryProjectionCurrentState {
   const pathRel = toMemoryPathRel(memoryDir, memory.path);
@@ -208,8 +211,7 @@ function toCurrentStateRow(memoryDir: string, memory: MemoryFile): MemoryProject
     supersededAt: memory.frontmatter.supersededAt,
     entityRef: memory.frontmatter.entityRef,
     source: memory.frontmatter.source,
-    confidence: memory.frontmatter.confidence,
-    confidenceTier: memory.frontmatter.confidenceTier,
+    ...toProjectedConfidence(memory),
     memoryKind: memory.frontmatter.memoryKind,
     accessCount: memory.frontmatter.accessCount,
     lastAccessed: memory.frontmatter.lastAccessed,
@@ -812,8 +814,8 @@ async function writeProjectionDb(
     `);
 
     // Chunked per-1000 transactions + yield: this staged file only becomes
-    // live at commitPreparedFileAtomically, so consistency lives at the
-    // atomic install, not at one giant transaction (checks 133-135 stall).
+    // live at publishProjection, so consistency lives at that one
+    // transaction, not at a giant one here (checks 133-135 stall).
     const insertChunked = async <T>(rows: readonly T[], insert: (row: T) => void): Promise<void> => {
       for (let i = 0; i < rows.length; i += 1000) {
         if (i === projectionWriteFaultForTests.chunkIndex * 1000 && projectionWriteFaultForTests.chunkIndex >= 0) {
@@ -935,6 +937,7 @@ async function writeProjectionDb(
           governance.report,
         );
       }
+      stampProjectionBuild(db);
     })();
   } finally {
     db.close();
@@ -996,6 +999,7 @@ async function rebuildProjection(
   const dryRun = options.dryRun !== false;
   const now = options.now ?? new Date();
   const outputPath = getMemoryProjectionPath(options.memoryDir);
+  const start = dryRun ? undefined : noteProjectionRebuildStart(outputPath, now.toISOString());
   // A write rebuild also reconciles direct Markdown edits for warm peers.
   if (!dryRun) options.storage.invalidateAllMemoriesCacheForDir({ indexedText: false });
   const snapshot = await loadAuthoritativeProjectionSnapshot(dryRun ? { ...options, retainRaw: false } : options);
@@ -1079,45 +1083,32 @@ async function rebuildProjection(
         snapshot.sourceLifecycleLedgerEventCount,
         hasScopedProjectionFilter(snapshot.scope) ? null : snapshot.corpusVersion,
       );
-    } catch (err) {
-      // A mid-write failure must not leave the staging db + SQLite sidecars.
-      await removeProjectionTemp(tempPath);
-      throw err;
-    }
-    try {
-      await throwIfProjectionRebuildAborted(options.signal);
       backupPath = await backupExistingProjection(options.memoryDir, outputPath, now);
       await throwIfProjectionRebuildAborted(options.signal);
-      backupPath = await commitPreparedFileAtomically(
-        tempPath,
-        outputPath,
-        backupPath,
-        async () => {
-          if (replay) {
-            // Catch writes during the walk and SQLite transaction. Continuous churn leaves FTS version-rejected.
-            let version = snapshot.corpusVersion;
-            for (let pass = 0; pass < 3; pass++) {
-              const delta = await replay.changes(options.storage, version, options.signal);
-              if (!delta) break;
-              if (options.storage.getMemoryCorpusVersion() !== delta.version) continue;
-              const rows = delta.memories.map(memory => toCurrentStateRow(options.memoryDir, memory));
-              try {
-                applyRecallPatch(tempPath, options.memoryDir, version, delta.version, rows);
-              } catch (error) {
-                // Duplicate IDs roll back the entire delta, including its version advance.
-                if (isErrnoCode(error, "SQLITE_CONSTRAINT_PRIMARYKEY")) break;
-                throw error;
-              }
-              version = delta.version;
-            }
+      if (replay) {
+        // Catch writes during the walk and SQLite transaction. Continuous churn leaves FTS version-rejected.
+        let version = snapshot.corpusVersion;
+        for (let pass = 0; pass < 3; pass++) {
+          const delta = await replay.changes(options.storage, version, options.signal);
+          if (!delta) break;
+          if (options.storage.getMemoryCorpusVersion() !== delta.version) continue;
+          const rows = delta.memories.map(memory => toCurrentStateRow(options.memoryDir, memory));
+          try {
+            applyRecallPatch(tempPath, options.memoryDir, version, delta.version, rows);
+          } catch (error) {
+            // Duplicate IDs roll back the entire delta, including its version advance.
+            if (isErrnoCode(error, "SQLITE_CONSTRAINT_PRIMARYKEY")) break;
+            throw error;
           }
-          await throwIfProjectionRebuildAborted(options.signal);
-        },
-      );
-    } catch (err) {
-      if (options.signal?.aborted) await removeProjectionTemp(tempPath);
-      throw err;
+          version = delta.version;
+        }
+      }
+      backupPath = await backUpAndPublishProjection(tempPath, outputPath, backupPath, options.signal, start);
+    } finally {
+      // Also after a publish, which copies the staged file and does not move it. The first error is the one to report.
+      await removeProjectionTemp(tempPath).catch(() => undefined);
     }
+    await pruneProjectionBackups(options.memoryDir, backupPath);
   }
 
   return {

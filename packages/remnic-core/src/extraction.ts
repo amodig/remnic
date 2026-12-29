@@ -1,8 +1,10 @@
 import OpenAI from "openai";
 import { isAbortError } from "./abort-error.js";
+import { isAbortedAsrTurn } from "./buffer-turn-helpers.js";
 import { log } from "./logger.js";
 import { delinearize } from "./delinearize.js";
 import { LocalLlmClient } from "./local-llm.js";
+import { extractionModelFor } from "./local-llm-extraction-lane.js";
 import { shouldRunProactivePass } from "./proactive-contention.js";
 import { FallbackLlmClient, fallbackLlmRuntimeContextFromConfig, gatewayTaskChainOptions } from "./fallback-llm.js";
 import { revalidateDependentsViaLlm, type RevalidationFastChatCompletion } from "./orchestration/dependency-revalidation.js";
@@ -169,7 +171,6 @@ export class ExtractionEngine {
       });
     } else {
       this.client = null;
-      log.warn("no OpenAI API key — direct OpenAI client disabled; local and gateway fallback paths remain available");
     }
     this.localLlm = localLlm ?? new LocalLlmClient(config, modelRegistry);
     this.fallbackLlm = new FallbackLlmClient(
@@ -1054,11 +1055,13 @@ export class ExtractionEngine {
   private finalizeExtractionResult(
     result: ExtractionResult,
     turns: ReadonlyArray<{
+      role?: BufferTurn["role"];
       content: string;
       sessionKey?: string;
       logicalSessionKey?: string;
       timestamp: string;
       turnFingerprint?: string;
+      capturedFrom?: BufferTurn["capturedFrom"];
     }>,
     sourceConnector?: string,
     ambientCapture = false,
@@ -1079,7 +1082,12 @@ export class ExtractionEngine {
     const resolveEntities = memoizeExistingEntities(existingEntities);
 
     // Guard: skip if buffer is empty or all turns are whitespace-only
-    const substantiveTurns = turns.filter((t) => t.content.trim().length > 0);
+    // Aborted speech-to-text turns (Workbooks #272): a partial hypothesis or an
+    // interrupted utterance is real text but not committed speech, so it never
+    // reaches the model — and an all-aborted buffer skips extraction entirely.
+    const substantiveTurns = turns.filter(
+      (t) => t.content.trim().length > 0 && !isAbortedAsrTurn(t),
+    );
     if (substantiveTurns.length === 0) {
       log.debug("extraction skipped — no substantive turns in buffer");
       return { facts: [], profileUpdates: [], entities: [], questions: [] };
@@ -1199,13 +1207,13 @@ export class ExtractionEngine {
         if (localResult) {
           const durationMs = Date.now() - startTime;
           this.profiler.endSpan("local-llm", extractionTraceId);
-          this.emit({ kind: "llm_end", traceId, model: this.config.localLlmModel, operation: "extraction", durationMs });
+          this.emit({ kind: "llm_end", traceId, model: extractionModelFor(this.config), operation: "extraction", durationMs });
           log.debug(`extraction: used local LLM — ${localResult.facts.length} facts, ${localResult.entities.length} entities`);
           const localSpanTurns = bindLocalExtractionPrompt(
             conversation,
             boundedTurns,
             this.modelRegistry.calculateContextSizes(
-              this.config.localLlmModel,
+              extractionModelFor(this.config),
               this.config.localLlmMaxContext,
             ).maxInputChars,
             renderedConversation,
@@ -1368,13 +1376,16 @@ export class ExtractionEngine {
         detailed.result === null
           ? detailed
           : { failureReason: "empty" as const, attemptedModel: undefined, httpStatus: undefined, errorClass: "empty" };
-      const failureLog = formatExtractionParseFailureLog({
+      let failureLog = formatExtractionParseFailureLog({
         failureReason: parseFailure.failureReason,
         attemptedModel: parseFailure.attemptedModel,
         httpStatus: parseFailure.httpStatus,
         errorClass: parseFailure.errorClass,
         traceId: fallbackTraceId,
       });
+      if (parseFailure.failureReason === "no_models" && !primaryExtractorAttempted && !this.useGatewayModelSource) {
+        failureLog += " — set OPENAI_API_KEY for direct OpenAI extraction or configure a local or gateway model";
+      }
       this.emit({
         kind: "llm_error",
         traceId: fallbackTraceId,
@@ -1442,12 +1453,12 @@ export class ExtractionEngine {
   ): Promise<ExtractionResult | null> {
     const lifecycleCaps = resolveMemoryLifecycleCapabilities(this.config);
     log.debug(
-      `extractWithLocalLlm: starting extraction, localLlmEnabled=${this.shouldUseLocalLlm}, model=${this.config.localLlmModel}`,
+      `extractWithLocalLlm: starting extraction, localLlmEnabled=${this.shouldUseLocalLlm}, model=${extractionModelFor(this.config)}`,
     );
 
     // Get dynamic context sizes based on model capabilities (with optional user override)
     const contextSizes = this.modelRegistry.calculateContextSizes(
-      this.config.localLlmModel,
+      extractionModelFor(this.config),
       this.config.localLlmMaxContext
     );
     log.debug(`Model context: ${contextSizes.description}`);
@@ -1935,7 +1946,7 @@ ${CONSOLIDATION_RESPONSE_SCHEMA}`;
 
     // Fall back to OpenAI API
     if (!this.client) {
-      log.warn("profile consolidation skipped — no OpenAI API key and local LLM failed/disabled");
+      log.warn("profile consolidation skipped — no OPENAI_API_KEY and local LLM failed/disabled");
       return null;
     }
 
@@ -2130,7 +2141,7 @@ The goal is to reduce a bloated file to a compact, high-signal set of learned pa
 
     // Fall back to OpenAI API
     if (!this.client) {
-      log.warn("identity consolidation skipped — no OpenAI API key and local LLM failed/disabled");
+      log.warn("identity consolidation skipped — no OPENAI_API_KEY and local LLM failed/disabled");
       return null;
     }
 
@@ -2376,7 +2387,7 @@ Respond with valid JSON matching this schema:
           );
           return normalized;
         }
-        log.warn("contradiction verification skipped — no OpenAI API key and fallback unavailable");
+        log.warn("contradiction verification skipped — no OPENAI_API_KEY and fallback unavailable");
         return null;
       }
 
@@ -2552,7 +2563,7 @@ Respond with valid JSON matching this schema:
           log.debug(`suggested ${normalized.links.length} links via fallback`);
           return normalized;
         }
-        log.warn("link suggestion skipped — no OpenAI API key and fallback unavailable");
+        log.warn("link suggestion skipped — no OPENAI_API_KEY and fallback unavailable");
         return null;
       }
 
@@ -2772,7 +2783,7 @@ Respond with valid JSON matching this schema:
           log.debug(`summarized ${memories.length} memories into ${normalized.keyFacts.length} key facts via fallback`);
           return normalized;
         }
-        log.warn("summarization skipped — no OpenAI API key and fallback unavailable");
+        log.warn("summarization skipped — no OPENAI_API_KEY and fallback unavailable");
         return null;
       }
 

@@ -50,6 +50,8 @@ export const QMD_PATCHED_RELEASES: QmdPatchReleaseMap = {
       "qmd-2.9.0-lexical-join.patch",
       "qmd-2.9.0-fresh-first.patch",
       "qmd-2.9.0-bounded-cleanup.patch",
+      "qmd-2.9.0-search-plan.patch",
+      "qmd-2.9.0-mmap.patch",
     ],
   },
 };
@@ -77,6 +79,10 @@ export interface QmdPatchMarkers {
   freshFirst: boolean;
   /** Updates batch stale vectors and defer content cleanup across collections. */
   boundedCleanup: boolean;
+  /** dist/store.js searches without reading every document or vector row of the collection. */
+  searchPlan: boolean;
+  /** dist/db.js maps the database file into memory. */
+  memoryMap: boolean;
 }
 
 export interface QmdInstallProbe {
@@ -109,6 +115,8 @@ const MARKER_STRINGS = {
   freshFirst: { file: "dist/store.js", needle: "remnic_embed_priority" },
   boundedCleanup: { file: "dist/store.js", needle: "INDEXED BY idx_documents_hash" },
   lexicalJoin: { file: "dist/store.js", needle: 'scoped ? "CROSS JOIN" : "JOIN"' },
+  searchPlan: { file: "dist/store.js", needle: "WHERE model GLOB 'remote-openai:*' LIMIT 1" },
+  memoryMap: { file: "dist/db.js", needle: "PRAGMA mmap_size = " },
 } satisfies Record<keyof QmdPatchMarkers, { file: string; needle: string }>;
 const DOCTOR_MARKER = { file: "dist/cli/qmd.js", needle: "QMD_VRAM_PADDING_MB" };
 const METADATA_MARKER = { file: "dist/metadata-store.js", needle: "(d.collection, d.path) IN (" };
@@ -231,6 +239,7 @@ async function readMarkers(packageDir: string): Promise<QmdPatchMarkers | null> 
   }
   const cliJs = await readFile(cliJsPath, "utf8").catch(() => "");
   const storeJs = await readFile(path.join(packageDir, MARKER_STRINGS.questionArchives.file), "utf8").catch(() => "");
+  const dbJs = await readFile(path.join(packageDir, MARKER_STRINGS.memoryMap.file), "utf8").catch(() => "");
   const markers: QmdPatchMarkers = {
     vramPadding: llmJs.includes(MARKER_STRINGS.vramPadding.needle),
     stdoutJsonRpc: llmJs.includes(MARKER_STRINGS.stdoutJsonRpc.needle),
@@ -241,6 +250,8 @@ async function readMarkers(packageDir: string): Promise<QmdPatchMarkers | null> 
     boundedCleanup: storeJs.includes(MARKER_STRINGS.boundedCleanup.needle) && cliJs.includes("remnicCleanupRows"),
     lexicalJoin: storeJs.includes(MARKER_STRINGS.lexicalJoin.needle) &&
       (await readFile(path.join(packageDir, METADATA_MARKER.file), "utf8").catch(() => "")).includes(METADATA_MARKER.needle),
+    searchPlan: storeJs.includes(MARKER_STRINGS.searchPlan.needle),
+    memoryMap: dbJs.includes(MARKER_STRINGS.memoryMap.needle),
   };
   // The doctor env listing is part of the vram-padding patch; require it too
   // when the CLI bundle is present so a half-applied tree never reads as patched.

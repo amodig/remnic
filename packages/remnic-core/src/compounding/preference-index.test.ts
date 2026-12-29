@@ -86,6 +86,19 @@ test("deduplication and option changes match full consolidation without crossing
   assert.doesNotMatch(await readFile(a.index, "utf8"), /grapefruits/);
 });
 
+test("the index ranks full statements and fills the limit after rejected or private evidence", async t => {
+  const { store } = await fixture(t);
+  const common = "The user likes to review a proposed deployment with the whole engineering team before applying ";
+  const first = await store.writeMemory("preference", common + "schema changes.", { confidence: 0.8 });
+  const second = await store.writeMemory("preference", common + "service changes.", { confidence: 0.7 });
+  await store.writeMemory("preference", "The user prefers private cards.", { confidence: 1, tags: ["support-passport-card"] });
+  for (let i = 0; i < 4; i++) {
+    await store.writeMemory("fact", `The user doesn't dislike answer number ${i}.`, { confidence: 0.95 });
+  }
+  assert.deepEqual((await indexedPreferences([store], { maxPreferences: 1 })).map(p => p.sourceIds), [[first.id]]);
+  assert.deepEqual((await indexedPreferences([store], { maxPreferences: 2 })).map(p => p.sourceIds), [[first.id], [second.id]]);
+});
+
 test("secure-store migration protects preferences; locking cannot reuse an unlocked result", async t => {
   const { store, dir, index } = await fixture(t);
   const key = Buffer.alloc(32, 7);

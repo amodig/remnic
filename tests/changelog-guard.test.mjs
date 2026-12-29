@@ -77,6 +77,7 @@ test("changelog guard runs read-only on ordinary pull requests", async () => {
   const { on, permissions } = parse(workflow);
   assert.deepEqual(Object.keys(on), ["pull_request"]);
   assert.deepEqual(permissions, { contents: "read", "pull-requests": "read" });
+  assert.doesNotMatch(workflow, /: write\b/);
   assert.doesNotMatch(workflow, /actions\/checkout/);
 });
 

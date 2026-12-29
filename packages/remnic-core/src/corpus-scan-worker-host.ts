@@ -31,6 +31,7 @@ import { log } from "./logger.js";
 import {
   collectContainedMarkdownPaths,
   collectMentionStamps,
+  type CorpusScanWindow,
   fingerprintEntityEntries,
   type MentionStamp,
   statMtimes,
@@ -41,7 +42,7 @@ export type CorpusScanJobKind = CorpusScanPayload["kind"];
 
 /** Job payloads, one per kind. */
 export type CorpusScanPayload =
-  | { kind: "walk"; baseDir: string; startDirs: string[]; propagateReadErrors: boolean }
+  | { kind: "walk"; baseDir: string; startDirs: string[]; propagateReadErrors: boolean; window?: CorpusScanWindow }
   | { kind: "entity-entries-fingerprint"; entitiesDir: string }
   | { kind: "mention-stamps"; dir: string; paths: string[] }
   | { kind: "stat-mtimes"; paths: string[] };
@@ -123,6 +124,7 @@ async function runInline(payload: CorpusScanPayload, checkCancelled?: () => void
         baseDir: payload.baseDir,
         startDirs: payload.startDirs,
         propagateReadErrors: payload.propagateReadErrors,
+        window: payload.window,
         checkCancelled,
       });
     case "entity-entries-fingerprint":

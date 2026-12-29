@@ -20,11 +20,12 @@ const PATCHED_LLM_JS = [
   "function isJsonRpcStdoutChunk(line) { return true; }",
   'log.warn("qmd rerank aborted");',
 ].join("\n");
-const STOCK_MARKERS = { vramPadding: false, stdoutJsonRpc: false, cancelCursor: false, questionArchives: false, stableLifecycle: false, lexicalJoin: false, freshFirst: false, boundedCleanup: false };
+const STOCK_MARKERS = { vramPadding: false, stdoutJsonRpc: false, cancelCursor: false, questionArchives: false, stableLifecycle: false, lexicalJoin: false, freshFirst: false, boundedCleanup: false, searchPlan: false, memoryMap: false };
 const PREVIOUS_STORE_JS = "process.env.REMNIC_QMD_SKIP_QUESTION_ARCHIVES\nprocess.env.REMNIC_QMD_STABLE_LIFECYCLE";
 const LEXICAL_STORE_JS = PREVIOUS_STORE_JS + '\nscoped ? "CROSS JOIN" : "JOIN"';
 const FRESH_STORE_JS = LEXICAL_STORE_JS + "\nremnic_embed_priority";
-const PATCHED_STORE_JS = FRESH_STORE_JS + "\nINDEXED BY idx_documents_hash";
+const BOUNDED_STORE_JS = FRESH_STORE_JS + "\nINDEXED BY idx_documents_hash";
+const PATCHED_STORE_JS = BOUNDED_STORE_JS + "\nWHERE model GLOB 'remote-openai:*' LIMIT 1";
 const RELEASE_PATCHES = [
   "qmd-2.9.0-stdio-stdout.patch",
   "qmd-2.9.0-vram-padding.patch",
@@ -34,11 +35,15 @@ const RELEASE_PATCHES = [
   "qmd-2.9.0-lexical-join.patch",
   "qmd-2.9.0-fresh-first.patch",
   "qmd-2.9.0-bounded-cleanup.patch",
+  "qmd-2.9.0-search-plan.patch",
+  "qmd-2.9.0-mmap.patch",
 ];
 const STOCK_LLM_JS = "export async function getLlama() { return null; }\n";
 const PREVIOUS_CLI_JS = "// QMD_VRAM_PADDING_MB documented\nprocess.env.REMNIC_QMD_STABLE_LIFECYCLE\n";
 const FRESH_CLI_JS = PREVIOUS_CLI_JS + "QMD_EMBED_SLICE ";
 const CLI_JS_PATCHED = FRESH_CLI_JS + "\nremnicCleanupRows";
+const PATCHED_DB_JS = "db.exec(`PRAGMA mmap_size = ${mmapBytes()}`);\n";
+const STOCK_DB_JS = "enableWal(db, busyTimeoutMs);\n";
 const CLI_JS_STOCK = "// cli bundle\n";
 
 async function makeQmdPackage(options: {
@@ -47,6 +52,7 @@ async function makeQmdPackage(options: {
   cliJs?: string;
   storeJs?: string;
   metadataJs?: string;
+  dbJs?: string;
   includeDist?: boolean;
 }): Promise<{ root: string; pkg: string; bin: string }> {
   const root = await mkdtemp(path.join(os.tmpdir(), "qmd-pkg-"));
@@ -64,6 +70,7 @@ async function makeQmdPackage(options: {
     await writeFile(path.join(distDir, "metadata-store.js"), options.metadataJs ?? "(d.collection, d.path) IN (");
     await writeFile(path.join(distDir, "llm.js"), options.llmJs ?? PATCHED_LLM_JS);
     await writeFile(path.join(distDir, "cli", "qmd.js"), options.cliJs ?? CLI_JS_PATCHED);
+    await writeFile(path.join(distDir, "db.js"), options.dbJs ?? PATCHED_DB_JS);
   }
   return { root, pkg, bin };
 }
@@ -84,7 +91,7 @@ function probeWith(overrides: Partial<QmdInstallProbe>): QmdInstallProbe {
     versionTuple: parseQmdVersion("2.9.0"),
     binaryPath: "/usr/local/bin/qmd",
     packageDir: "/usr/local/lib/node_modules/@tobilu/qmd",
-    markers: { vramPadding: true, stdoutJsonRpc: true, cancelCursor: true, questionArchives: true, stableLifecycle: true, lexicalJoin: true, freshFirst: true, boundedCleanup: true },
+    markers: { vramPadding: true, stdoutJsonRpc: true, cancelCursor: true, questionArchives: true, stableLifecycle: true, lexicalJoin: true, freshFirst: true, boundedCleanup: true, searchPlan: true, memoryMap: true },
     patched: true,
     ...overrides,
   };
@@ -116,11 +123,13 @@ test("probeQmdInstall reports patched markers for a patched package", async () =
     lexicalJoin: true,
     freshFirst: true,
     boundedCleanup: true,
+    searchPlan: true,
+    memoryMap: true,
   });
 });
 
 test("probeQmdInstall reports patched=false for a stock package", async () => {
-  const { bin } = await makeQmdPackage({ llmJs: STOCK_LLM_JS, cliJs: CLI_JS_STOCK, storeJs: "", metadataJs: "" });
+  const { bin } = await makeQmdPackage({ llmJs: STOCK_LLM_JS, cliJs: CLI_JS_STOCK, storeJs: "", metadataJs: "", dbJs: STOCK_DB_JS });
   const probe = await probeQmdInstall({
     qmdPath: bin,
     run: versionRunner("qmd 2.9.0\n"),
@@ -129,6 +138,8 @@ test("probeQmdInstall reports patched=false for a stock package", async () => {
   assert.equal(probe.markers?.vramPadding, false);
   assert.equal(probe.markers?.stdoutJsonRpc, false);
   assert.equal(probe.markers?.cancelCursor, false);
+  assert.equal(probe.markers?.searchPlan, false);
+  assert.equal(probe.markers?.memoryMap, false);
 });
 
 test("the seven-patch build and either half of bounded cleanup need an upgrade", async t => {
@@ -190,6 +201,26 @@ test("probeQmdInstall treats a half-applied tree as unpatched", async () => {
   });
   assert.equal(probe.markers?.vramPadding, false);
   assert.equal(probe.patched, false);
+});
+
+test("a build with all fork patches but no search-plan patch is rebuilt", async t => {
+  const { root, bin } = await makeQmdPackage({ storeJs: BOUNDED_STORE_JS });
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const probe = await probeQmdInstall({ qmdPath: bin, run: versionRunner("qmd 2.9.0") });
+  assert.equal(probe.markers?.cancelCursor, true);
+  assert.equal(probe.markers?.searchPlan, false);
+  assert.equal(probe.patched, false);
+  assert.equal(planQmdPatch(probe).action, "build");
+});
+
+test("a build without the memory map is rebuilt", async t => {
+  const { root, bin } = await makeQmdPackage({ dbJs: STOCK_DB_JS });
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const probe = await probeQmdInstall({ qmdPath: bin, run: versionRunner("qmd 2.9.0") });
+  assert.equal(probe.markers?.searchPlan, true);
+  assert.equal(probe.markers?.memoryMap, false);
+  assert.equal(probe.patched, false);
+  assert.equal(planQmdPatch(probe).action, "build");
 });
 
 test("probeQmdInstall resolves the package dir through a wrapper script", async () => {

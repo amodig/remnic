@@ -10,7 +10,7 @@ binary this tree expects. The install is the `v2.9.0` tag of
 | Tag `v2.9.0` | `aa247d0ee2e5dc3b83e1270714c0f06ca94e2514` — the commit the autopatcher checks out; the shipped patches were verified to apply cleanly on it |
 | Release commit | `2ca179db532c7e73071efda43aebab511b328ac5` (`release: v2.9.0`); the tag adds four test-only commits on top, none of which touch `src/llm.ts` patch context |
 | `package.json` version | `2.9.0` |
-| Patches | `docs/patches/qmd-2.9.0-stdio-stdout.patch`, `docs/patches/qmd-2.9.0-vram-padding.patch`, `docs/patches/qmd-2.9.0-mcp-cancel.patch` (includes the test-mock updates), `docs/patches/qmd-2.9.0-question-archives.patch`, `docs/patches/qmd-2.9.0-stable-lifecycle.patch`, `docs/patches/qmd-2.9.0-lexical-join.patch`, `docs/patches/qmd-2.9.0-fresh-first.patch`, `docs/patches/qmd-2.9.0-bounded-cleanup.patch` |
+| Patches | `docs/patches/qmd-2.9.0-stdio-stdout.patch`, `docs/patches/qmd-2.9.0-vram-padding.patch`, `docs/patches/qmd-2.9.0-mcp-cancel.patch` (includes the test-mock updates), `docs/patches/qmd-2.9.0-question-archives.patch`, `docs/patches/qmd-2.9.0-stable-lifecycle.patch`, `docs/patches/qmd-2.9.0-lexical-join.patch`, `docs/patches/qmd-2.9.0-fresh-first.patch`, `docs/patches/qmd-2.9.0-bounded-cleanup.patch`, `docs/patches/qmd-2.9.0-search-plan.patch`, `docs/patches/qmd-2.9.0-mmap.patch` |
 
 Do not track floating `main`. Do not open a pull request or issue on tobi/qmd
 for these patches from this tree; the patches are written so they can be
@@ -112,6 +112,14 @@ ignores an invalid value, and lists the variable in `qmd doctor`'s
 environment report. The production host sets `QMD_VRAM_PADDING_MB=512`
 beside `QMD_LLAMA_GPU=cuda` and `QMD_RERANK_CONTEXT_SIZE=1024`.
 
+`qmd-2.9.0-mmap.patch` makes every QMD connection map up to 2 GB of the database
+file into memory, which is SQLite's limit; the rest of a larger file is read as
+before. The map shares the system's file cache, so the process shows more resident
+memory while its own memory stays the same. Set `QMD_SQLITE_MMAP_SIZE=0` to turn
+it off, or to a number of bytes to map less. Turn it off when the index is on a
+disk that can disappear: a read error on a mapped file ends the process, where a
+normal read returns an error. It is off by default on Windows.
+
 #938's idle-unload race is fixed upstream in this tag, so the local
 workaround the 2.8.3 host build carried is no longer needed. A Mac Studio
 running `qmd mcp` on Metal should be re-checked on this build; no
@@ -158,8 +166,9 @@ transaction. Later updates resume from the remaining rows. Explicit
 Remnic ships an idempotent autopatcher (`qmd-patched-build`) so every user
 reaches this build without the manual steps above. It probes the `qmd`
 binary on `PATH`, reads the installed package's `dist/` bundles for the
-eight patch markers (VRAM padding, JSON-RPC stdout, rerank cancellation,
-archived questions, stable lifecycle, lexical join, fresh-first embedding and bounded cleanup). Only when a marker
+ten patch markers (VRAM padding, JSON-RPC stdout, rerank cancellation,
+archived questions, stable lifecycle, lexical joins, fresh-first embedding,
+bounded cleanup, search plans and SQLite memory mapping). Only when a marker
 is missing does it clone
 the pinned tag, apply `patches/qmd-2.9.0-*.patch` (shipped inside
 `@remnic/core`), `npm pack`, and `npm install -g` the tarball. A build
@@ -222,6 +231,8 @@ git apply /path/to/remnic/docs/patches/qmd-2.9.0-stable-lifecycle.patch
 git apply /path/to/remnic/docs/patches/qmd-2.9.0-lexical-join.patch
 git apply /path/to/remnic/docs/patches/qmd-2.9.0-fresh-first.patch
 git apply /path/to/remnic/docs/patches/qmd-2.9.0-bounded-cleanup.patch
+git apply /path/to/remnic/docs/patches/qmd-2.9.0-search-plan.patch
+git apply /path/to/remnic/docs/patches/qmd-2.9.0-mmap.patch
 npm install
 npm run build
 npm pack
@@ -229,7 +240,8 @@ npm install -g ./tobilu-qmd-2.9.0.tgz   # a copy; `npm install -g .` would only 
 qmd --version   # prints 2.9.0
 ```
 
-Apply all eight patches in the order shown. Remnic sets `REMNIC_QMD_SKIP_QUESTION_ARCHIVES=1`
+Apply all ten patches in the order shown; search-plan builds on lexical-join.
+ Remnic sets `REMNIC_QMD_SKIP_QUESTION_ARCHIVES=1`
 and `REMNIC_QMD_STABLE_LIFECYCLE=1`. Use both for manual maintenance on the same
 index. Without them, standalone QMD uses stock inputs for files it reads.
 
@@ -295,6 +307,6 @@ after.
   QMD_RERANK_CONTEXT_SIZE=1024` on the RTX 3090.
 - MCP HTTP `POST /mcp` `tools/call query` → HTTP 200 with the same result
   shape (sessionless mode; `mcp-session-id` was not required).
-- The three patches were also applied in order to a pristine `v2.9.0`
+- The first three patches were also applied in order to a pristine `v2.9.0`
   worktree and the resulting `src/` and `test/` trees are byte-identical to
   the built tree.
