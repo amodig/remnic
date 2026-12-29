@@ -24,8 +24,7 @@ const STOCK_MARKERS = { vramPadding: false, stdoutJsonRpc: false, cancelCursor: 
 const PREVIOUS_STORE_JS = "process.env.REMNIC_QMD_SKIP_QUESTION_ARCHIVES\nprocess.env.REMNIC_QMD_STABLE_LIFECYCLE";
 const LEXICAL_STORE_JS = PREVIOUS_STORE_JS + '\nscoped ? "CROSS JOIN" : "JOIN"';
 const FRESH_STORE_JS = LEXICAL_STORE_JS + "\nremnic_embed_priority";
-const BOUNDED_STORE_JS = FRESH_STORE_JS + "\nINDEXED BY idx_documents_hash";
-const PATCHED_STORE_JS = BOUNDED_STORE_JS + "\nWHERE model GLOB 'remote-openai:*' LIMIT 1";
+const PATCHED_STORE_JS = FRESH_STORE_JS + "\nINDEXED BY idx_documents_hash";
 const RELEASE_PATCHES = [
   "qmd-2.9.0-stdio-stdout.patch",
   "qmd-2.9.0-vram-padding.patch",
@@ -42,6 +41,7 @@ const STOCK_LLM_JS = "export async function getLlama() { return null; }\n";
 const PREVIOUS_CLI_JS = "// QMD_VRAM_PADDING_MB documented\nprocess.env.REMNIC_QMD_STABLE_LIFECYCLE\n";
 const FRESH_CLI_JS = PREVIOUS_CLI_JS + "QMD_EMBED_SLICE ";
 const CLI_JS_PATCHED = FRESH_CLI_JS + "\nremnicCleanupRows";
+const SEARCH_PLAN_JS = "\nWHERE model GLOB 'remote-openai:*' LIMIT 1";
 const PATCHED_DB_JS = "db.exec(`PRAGMA mmap_size = ${mmapBytes()}`);\n";
 const STOCK_DB_JS = "enableWal(db, busyTimeoutMs);\n";
 const CLI_JS_STOCK = "// cli bundle\n";
@@ -66,7 +66,7 @@ async function makeQmdPackage(options: {
   if (options.includeDist !== false) {
     const distDir = path.join(pkg, "dist");
     await mkdir(path.join(distDir, "cli"), { recursive: true });
-    await writeFile(path.join(distDir, "store.js"), options.storeJs ?? PATCHED_STORE_JS);
+    await writeFile(path.join(distDir, "store.js"), options.storeJs ?? PATCHED_STORE_JS + SEARCH_PLAN_JS);
     await writeFile(path.join(distDir, "metadata-store.js"), options.metadataJs ?? "(d.collection, d.path) IN (");
     await writeFile(path.join(distDir, "llm.js"), options.llmJs ?? PATCHED_LLM_JS);
     await writeFile(path.join(distDir, "cli", "qmd.js"), options.cliJs ?? CLI_JS_PATCHED);
@@ -204,7 +204,7 @@ test("probeQmdInstall treats a half-applied tree as unpatched", async () => {
 });
 
 test("a build with all fork patches but no search-plan patch is rebuilt", async t => {
-  const { root, bin } = await makeQmdPackage({ storeJs: BOUNDED_STORE_JS });
+  const { root, bin } = await makeQmdPackage({ storeJs: PATCHED_STORE_JS });
   t.after(() => rm(root, { recursive: true, force: true }));
   const probe = await probeQmdInstall({ qmdPath: bin, run: versionRunner("qmd 2.9.0") });
   assert.equal(probe.markers?.cancelCursor, true);
