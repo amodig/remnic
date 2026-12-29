@@ -1,7 +1,7 @@
 // Issue #3182: the chunk-level pull path must advance the node-local
 // generation marker around direct shard writes; partial chunks and no-ops
-// must not disturb a valid completed stamp. Stat pinning emulates a
-// coarse-tick filesystem so only a marker advance can move the stamp.
+// must not disturb a valid completed stamp. Never re-pin an untouched
+// directory: even setting its mtime to the same value changes ctime.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { lstat, mkdir, mkdtemp, readFile, rm, utimes, writeFile } from "node:fs/promises";
@@ -17,9 +17,7 @@ import {
 } from "./embedding-index-storage.js";
 import { applyOfflineSyncFileContentChunk } from "./offline-sync.js";
 
-// Pin the shard dir to one whole-millisecond tick, emulating a coarse-tick
-// filesystem where the pre- and post-write directory stats alias (same
-// technique as embedding-fallback-cross-process.test.ts).
+// Pin mtime to emulate a coarse-tick filesystem.
 const TICK_SEC = 1_700_000_000.5;
 const MODEL = "text-embedding-3-small";
 
@@ -104,7 +102,7 @@ test("a completed offline-sync chunk write to a published shard moves the genera
     });
     assert.equal(result.applied, true, "precondition: the shard write applied");
 
-    // Force the exact stat the stamp reads so only a marker advance can move it.
+    // Restore mtime after the real write and verify the marker independently.
     await utimes(shardDirOf(memoryDir), TICK_SEC, TICK_SEC);
     await assertInoUnchanged(memoryDir, inoBefore);
 
@@ -156,7 +154,6 @@ test("a partial chunk (staging only) must not invalidate a valid completed stamp
       "precondition: a partial chunk spools to staging, never to the generation",
     );
 
-    await utimes(shardDirOf(memoryDir), TICK_SEC, TICK_SEC);
     await assertInoUnchanged(memoryDir, inoBefore);
 
     assert.equal(await readMarker(memoryDir), markerBefore, "a staging-only write must not touch the generation marker");
@@ -193,7 +190,6 @@ test("a skipped no-op chunk (content already identical) must not invalidate the 
     });
     assert.equal(result.skipped, true, "precondition: identical content is a no-op");
 
-    await utimes(shardDirOf(memoryDir), TICK_SEC, TICK_SEC);
     await assertInoUnchanged(memoryDir, inoBefore);
 
     assert.equal(await readMarker(memoryDir), markerBefore, "a no-op must not touch the generation marker");
