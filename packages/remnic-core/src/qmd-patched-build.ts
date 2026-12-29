@@ -49,6 +49,7 @@ export const QMD_PATCHED_RELEASES: QmdPatchReleaseMap = {
       "qmd-2.9.0-stable-lifecycle.patch",
       "qmd-2.9.0-lexical-join.patch",
       "qmd-2.9.0-fresh-first.patch",
+      "qmd-2.9.0-bounded-cleanup.patch",
     ],
   },
 };
@@ -74,6 +75,8 @@ export interface QmdPatchMarkers {
   lexicalJoin: boolean;
   /** Both the queue and CLI slice protocol are present. */
   freshFirst: boolean;
+  /** Updates batch stale vectors and defer content cleanup across collections. */
+  boundedCleanup: boolean;
 }
 
 export interface QmdInstallProbe {
@@ -104,6 +107,7 @@ const MARKER_STRINGS = {
   questionArchives: { file: "dist/store.js", needle: "REMNIC_QMD_SKIP_QUESTION_ARCHIVES" },
   stableLifecycle: { file: "dist/store.js", needle: "REMNIC_QMD_STABLE_LIFECYCLE" },
   freshFirst: { file: "dist/store.js", needle: "remnic_embed_priority" },
+  boundedCleanup: { file: "dist/store.js", needle: "INDEXED BY idx_documents_hash" },
   lexicalJoin: { file: "dist/store.js", needle: 'scoped ? "CROSS JOIN" : "JOIN"' },
 } satisfies Record<keyof QmdPatchMarkers, { file: string; needle: string }>;
 const DOCTOR_MARKER = { file: "dist/cli/qmd.js", needle: "QMD_VRAM_PADDING_MB" };
@@ -234,6 +238,7 @@ async function readMarkers(packageDir: string): Promise<QmdPatchMarkers | null> 
     questionArchives: storeJs.includes(MARKER_STRINGS.questionArchives.needle),
     stableLifecycle: storeJs.includes(MARKER_STRINGS.stableLifecycle.needle) && cliJs.includes(MARKER_STRINGS.stableLifecycle.needle),
     freshFirst: storeJs.includes(MARKER_STRINGS.freshFirst.needle) && cliJs.includes("QMD_EMBED_SLICE "),
+    boundedCleanup: storeJs.includes(MARKER_STRINGS.boundedCleanup.needle) && cliJs.includes("remnicCleanupRows"),
     lexicalJoin: storeJs.includes(MARKER_STRINGS.lexicalJoin.needle) &&
       (await readFile(path.join(packageDir, METADATA_MARKER.file), "utf8").catch(() => "")).includes(METADATA_MARKER.needle),
   };
