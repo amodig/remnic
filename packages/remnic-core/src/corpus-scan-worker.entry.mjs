@@ -161,7 +161,7 @@ async function collectContainedMarkdownPaths(options) {
     return contained;
   };
   if (window && !propagateReadErrors && startDirs.includes(window.correctionsDir) && !pathOrderIgnoresSeparators) {
-    const storeDir = path.dirname(window.correctionsDir);
+    const storeDir = path2.dirname(window.correctionsDir);
     const others = startDirs.filter((dir) => dir !== window.correctionsDir);
     for (const dirs of [[window.correctionsDir], others]) {
       const candidates = [];
@@ -186,10 +186,10 @@ async function collectAllPaths(dir, readDir, into) {
 var DAY_DIR = /^\d{4}-\d{2}-\d{2}$/;
 var CREATED_IN_NAME = /^[a-z_]+-(\d{13})-/;
 function datePath(filePath, storeDir) {
-  const dayStart = filePath.indexOf(path.sep, storeDir.length + 1) + 1;
-  const day = filePath.slice(dayStart, filePath.indexOf(path.sep, dayStart));
+  const dayStart = filePath.indexOf(path2.sep, storeDir.length + 1) + 1;
+  const day = filePath.slice(dayStart, filePath.indexOf(path2.sep, dayStart));
   if (dayStart === 0 || !DAY_DIR.test(day)) return { path: filePath, day: "", createdMs: 0 };
-  const created = CREATED_IN_NAME.exec(path.basename(filePath));
+  const created = CREATED_IN_NAME.exec(path2.basename(filePath));
   return { path: filePath, day, createdMs: created ? Number(created[1]) : 0 };
 }
 function newestFirst(left, right) {
@@ -212,7 +212,7 @@ function newestMemories(filePaths, storeDir, limit = Number.POSITIVE_INFINITY) {
 }
 async function collectNewestInCategory(categoryDir, storeDir, limit, readDir, into) {
   const { files, subdirs } = await readDir(categoryDir);
-  const isDay = (dir) => DAY_DIR.test(path.basename(dir));
+  const isDay = (dir) => DAY_DIR.test(path2.basename(dir));
   const found = [];
   for (const day of subdirs.filter(isDay).sort().reverse()) {
     if (found.length >= limit) break;
@@ -229,7 +229,7 @@ var pathOrderIgnoresSeparators = letterOrder.resolvedOptions().ignorePunctuation
 async function collectNewestPaths(root, limit, readDir) {
   const entries = [
     ...root.files.map((file) => ({ key: file, dir: void 0 })),
-    ...root.subdirs.map((dir) => ({ key: `${dir}${path.sep}`, dir }))
+    ...root.subdirs.map((dir) => ({ key: `${dir}${path2.sep}`, dir }))
   ].sort((left, right) => right.key.localeCompare(left.key));
   const newest = [];
   for (let start = 0; start < entries.length && newest.length < limit; ) {
