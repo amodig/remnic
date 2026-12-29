@@ -743,8 +743,9 @@ test("recall and memory_outcome carry the holdout and the watercooler through th
   const isWithheld = (sessionKey: string, result: { id: string; namespace?: string }) =>
     recallHoldoutBucket(sessionKey, result.id, result.namespace) < RATE;
   const sessionKey = Array.from({ length: 2000 }, (_, i) => `mixed-${i}`).find((candidate) => {
-    const withheld = base.results.filter((result) => isWithheld(candidate, result)).length;
-    return withheld > 0 && withheld < base.results.length;
+    const withheld = base.results.filter((result) => isWithheld(candidate, result));
+    return withheld.length < base.results.length &&
+      withheld.some(({ id, namespace }) => recallHoldoutBucket(candidate, id, namespace) >= 0.1);
   });
   assert.ok(sessionKey);
   const expectWithheld = base.results.filter((result) => isWithheld(sessionKey, result));
@@ -760,11 +761,14 @@ test("recall and memory_outcome carry the holdout and the watercooler through th
     held.results.map(({ id }) => id)
   );
   assert.equal(held.count, expectKept.length);
+  const lower = await service.recall({ query, sessionKey, mode: "full", holdoutRate: 0.1 });
+  assert.deepEqual(lower.memoryIds, held.memoryIds, "a rate change cannot expose a previously withheld fact");
   for (const result of expectKept) assert.ok(held.context.includes(subjectOf(result.preview) ?? "?"), result.preview);
   for (const result of expectWithheld) {
     const subject = subjectOf(result.preview);
     assert.ok(subject, result.preview);
     assert.ok(!held.context.includes(subject), `${subject} is withheld but still in the context`);
+    assert.ok(!lower.context.includes(subject));
   }
 
   // The same recall without the field withholds nothing, and an out-of-range rate is refused.

@@ -305,9 +305,13 @@ export async function assembleRecallResponse(
       // counted: the rest was not going to reach the model either way.
       const renderedKeys = new Set(renderedMemories.rows.flatMap(({ reference }) =>
         reference ? [recallMemoryKey(reference)] : []));
+      const ledger = recallHoldoutLedgerFor(deps.orchestrator.config.memoryDir);
+      const scope = { authenticatedPrincipal, namespace: effectiveNamespace };
+      await ledger.load();
       const holdout = planRecallHoldout(results, {
         sessionKey: trimmedSessionKey,
         rate: holdoutRate,
+        priorArms: ledger.priorArms(trimmedSessionKey, scope),
         isInjectable: (result) => {
           const included = includedByResult.get(result);
           if (result.namespace !== undefined && result.namespace !== effectiveNamespace) return false;
@@ -331,11 +335,11 @@ export async function assembleRecallResponse(
       const applied = held !== effectiveComposition;
       if (applied) results = holdout.kept;
       effectiveComposition = applied ? held : reconciled;
-      // Bookkeeping must never fail or delay the recall.
-      void recallHoldoutLedgerFor(deps.orchestrator.config.memoryDir)
+      // Persistence stays off the response path.
+      void ledger
         .recordAssignment({
           sessionKey: trimmedSessionKey,
-          scope: { authenticatedPrincipal, namespace: effectiveNamespace },
+          scope,
           injected: applied ? holdout.injected : [...holdout.injected, ...holdout.withheld],
           withheld: applied ? holdout.withheld : [],
         })

@@ -11,8 +11,8 @@
  * Off unless a recall asks for it: with no `holdoutRate` nothing is withheld,
  * nothing is recorded, and so nothing is ever demoted.
  *
- * - The arm of a memory is a pure function of (session, memory), so a session
- *   either has a memory for all of its recalls or for none of them.
+ * - A rate change applies to new memories only. Pending assignments keep
+ *   the arm the session actually received.
  * - Only `fact` memories take part. Corrections, preferences, procedures,
  *   decisions, principles and commitments are never withheld.
  * - Demotion writes `lifecycleState: "stale"` and nothing else. A protected
@@ -100,6 +100,7 @@ export function planRecallHoldout<T extends RecallHoldoutCandidate>(
   options: {
     sessionKey: string | undefined;
     rate: number | undefined;
+    priorArms?: ReadonlyMap<string, RecallHoldoutArm>;
     isInjectable: (result: T) => boolean;
   }
 ): RecallHoldoutPlan<T> {
@@ -115,7 +116,8 @@ export function planRecallHoldout<T extends RecallHoldoutCandidate>(
       plan.kept.push(result);
       continue;
     }
-    if (recallHoldoutBucket(sessionKey, result.id, result.namespace) < rate) {
+    const prior = options.priorArms?.get(memoryKey(result.id, result.namespace));
+    if (prior ? prior === "withheld" : recallHoldoutBucket(sessionKey, result.id, result.namespace) < rate) {
       plan.withheld.push(result);
     } else {
       plan.kept.push(result);
@@ -328,6 +330,7 @@ export class RecallHoldoutLedger {
   private stats = new Map<string, RecallHoldoutMemoryStats>();
   private demotions: RecallHoldoutDemotionRecord[] = [];
   private loading: Promise<void> | null = null;
+  private loaded = false;
   private writeChain: Promise<void> = Promise.resolve();
 
   constructor(
@@ -344,7 +347,7 @@ export class RecallHoldoutLedger {
       });
   }
 
-  private load(): Promise<void> {
+  load(): Promise<void> {
     this.loading ??= (async () => {
       let state: z.infer<typeof ledgerStateSchema>;
       try {
@@ -391,8 +394,13 @@ export class RecallHoldoutLedger {
         if (namespace) record.namespace = namespace;
         this.demotions.push(record);
       }
-    })();
+    })().then(() => { this.loaded = true; });
     return this.loading;
+  }
+
+  priorArms(sessionKey: string, scope: HoldoutScope): ReadonlyMap<string, RecallHoldoutArm> {
+    const session = this.pending.get(sessionDigest(sessionKey, scope));
+    return new Map(session?.assignments.map(a => [memoryKey(a.id, a.namespace), a.arm]));
   }
 
   private flush(): Promise<void> {
@@ -426,7 +434,8 @@ export class RecallHoldoutLedger {
   }): Promise<void> {
     if (!input.sessionKey.trim() || (input.injected.length === 0 && input.withheld.length === 0)) return;
     const key = sessionDigest(input.sessionKey, input.scope);
-    await this.load();
+    // Once loaded, publish assignments synchronously so overlapping recalls see the first arm.
+    if (!this.loaded) await this.load();
     if (this.settled.has(key)) return;
     const session = this.pending.get(key) ?? { sessionDigest: key, at: "", assignments: [] };
     const seen = new Set(session.assignments.map((a) => memoryKey(a.id, a.namespace)));
