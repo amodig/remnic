@@ -4935,7 +4935,7 @@ export class EngramAccessService extends SupportPassportAccessServiceBase {
     const promotedRuleId = request.outcome === "failure" ? await tryPromoteInstantRuleFromSignal({ correctionEnabled: resolveRecallAuxiliaryCapabilities(this.orchestrator.config).correction, text: request.lesson ?? request.reason, kind: "outcome", tag: "outcome-failure", origin: "task-outcome", sourceMemoryId: memoryId, sessionKey: request.sessionKey, resolveStorage: async () => storage }) : undefined;
     // PAWL holdout (Workbook #363): the first outcome of a session that opted in on recall settles both arms and
     // may demote a fact to `stale`. A session with no holdout record is untouched; a failure here never fails the outcome.
-    await settleRecallHoldoutOutcome({ ledger: recallHoldoutLedgerFor(this.orchestrator.config.memoryDir), sessionKey: request.sessionKey, outcome: request.outcome, namespace, storage })
+    await settleRecallHoldoutOutcome({ ledger: recallHoldoutLedgerFor(this.orchestrator.config.memoryDir), sessionKey: request.sessionKey, outcome: request.outcome, namespace, authenticatedPrincipal: request.principal, storage })
       .then((settled) => { if (settled.demoted.length > 0) log.info(`recall holdout demoted to stale: ${settled.demoted.join(", ")}`); }, (err) => log.debug(`recall holdout settle failed: ${err}`));
     if (!memoryId) return promotedRuleId ? { ok: true, recorded: false, promotedRuleId } : { ok: false, reason: "invalid_path", message: "memoryId is required unless a failure lesson is provided" };
     const base = await recordMemoryOutcome(storage, { memoryPath: `${memoryId}.md`, outcome: request.outcome, timestamp: request.timestamp });

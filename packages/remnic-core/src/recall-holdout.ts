@@ -214,8 +214,20 @@ interface PendingAssignment {
   arm: RecallHoldoutArm;
 }
 
+interface HoldoutScope {
+  namespace: string;
+  authenticatedPrincipal?: string;
+}
+
+// A legacy session has no owner. Never let a scoped outcome claim its assignments.
+function sessionDigest(sessionKey: string, scope?: HoldoutScope): string {
+  return createHash("sha256")
+    .update(JSON.stringify([scope?.authenticatedPrincipal?.trim() || null, scope?.namespace ?? null, sessionKey.trim()]))
+    .digest("base64url");
+}
+
 interface PendingSession {
-  sessionKey: string;
+  sessionDigest: string;
   at: string;
   assignments: PendingAssignment[];
 }
@@ -250,6 +262,7 @@ export interface RecallHoldoutRetirementLogEntry {
 interface LedgerState {
   version: 1;
   pending: PendingSession[];
+  settled: string[];
   stats: RecallHoldoutMemoryStats[];
   demotions: RecallHoldoutDemotionRecord[];
 }
@@ -266,7 +279,8 @@ const assignmentSchema = z.object({
   arm: z.enum(["injected", "withheld"]),
 });
 const pendingSessionSchema = z.object({
-  sessionKey: z.string().min(1),
+  sessionKey: z.string().min(1).optional(),
+  sessionDigest: z.string().length(43).optional(),
   at: z.string().catch(""),
   assignments: z.array(z.unknown()),
 });
@@ -288,6 +302,7 @@ const demotionRecordSchema = z.object({
 const ledgerStateSchema = z.object({
   version: z.literal(1),
   pending: z.array(z.unknown()).catch([]),
+  settled: z.array(z.string().length(43).catch("")).catch([]),
   stats: z.array(z.unknown()).catch([]),
   demotions: z.array(z.unknown()).catch([]),
 });
@@ -309,6 +324,7 @@ export class RecallHoldoutLedger {
   private readonly now: () => Date;
   private readonly writeStateFile: (filePath: string, content: string) => Promise<void>;
   private pending = new Map<string, PendingSession>();
+  private settled = new Set<string>();
   private stats = new Map<string, RecallHoldoutMemoryStats>();
   private demotions: RecallHoldoutDemotionRecord[] = [];
   private loading: Promise<void> | null = null;
@@ -339,6 +355,7 @@ export class RecallHoldoutLedger {
         // No file yet, or not JSON: the ledger starts empty.
         return;
       }
+      this.settled = new Set(state.settled.filter(Boolean));
       for (const row of state.pending) {
         const session = pendingSessionSchema.safeParse(row);
         if (!session.success) continue;
@@ -350,8 +367,10 @@ export class RecallHoldoutLedger {
           if (assignment.data.namespace) entry.namespace = assignment.data.namespace;
           assignments.push(entry);
         }
-        this.pending.set(session.data.sessionKey, {
-          sessionKey: session.data.sessionKey,
+        const key = session.data.sessionDigest ?? (session.data.sessionKey && sessionDigest(session.data.sessionKey));
+        if (!key || this.settled.has(key)) continue;
+        this.pending.set(key, {
+          sessionDigest: key,
           at: session.data.at,
           assignments,
         });
@@ -380,6 +399,7 @@ export class RecallHoldoutLedger {
     const state: LedgerState = {
       version: 1,
       pending: [...this.pending.values()],
+      settled: [...this.settled],
       stats: [...this.stats.values()],
       demotions: this.demotions,
     };
@@ -400,13 +420,15 @@ export class RecallHoldoutLedger {
    */
   async recordAssignment(input: {
     sessionKey: string;
+    scope?: HoldoutScope;
     injected: readonly Pick<RecallHoldoutCandidate, "id" | "namespace">[];
     withheld: readonly Pick<RecallHoldoutCandidate, "id" | "namespace">[];
   }): Promise<void> {
-    const sessionKey = input.sessionKey.trim();
-    if (!sessionKey || (input.injected.length === 0 && input.withheld.length === 0)) return;
+    if (!input.sessionKey.trim() || (input.injected.length === 0 && input.withheld.length === 0)) return;
+    const key = sessionDigest(input.sessionKey, input.scope);
     await this.load();
-    const session = this.pending.get(sessionKey) ?? { sessionKey, at: "", assignments: [] };
+    if (this.settled.has(key)) return;
+    const session = this.pending.get(key) ?? { sessionDigest: key, at: "", assignments: [] };
     const seen = new Set(session.assignments.map((a) => memoryKey(a.id, a.namespace)));
     const add = (items: readonly Pick<RecallHoldoutCandidate, "id" | "namespace">[], arm: RecallHoldoutArm) => {
       for (const item of items) {
@@ -424,8 +446,8 @@ export class RecallHoldoutLedger {
     add(input.injected, "injected");
     session.at = this.now().toISOString();
     // Re-insert so the map stays ordered oldest first.
-    this.pending.delete(sessionKey);
-    this.pending.set(sessionKey, session);
+    this.pending.delete(key);
+    this.pending.set(key, session);
     while (this.pending.size > MAX_PENDING_SESSIONS) {
       const oldest = this.pending.keys().next().value;
       if (oldest === undefined) break;
@@ -435,18 +457,19 @@ export class RecallHoldoutLedger {
   }
 
   /**
-   * Credit one outcome to every memory assigned in the session, then forget
-   * the session. Returns the memories it touched; a session with no holdout
+   * Credit both arms once, retaining only the digest alongside the updated counts.
+   * Returns the memories it touched; a session with no holdout
    * record, or one already settled, returns none and writes nothing.
    */
-  async settleSession(sessionKey: string, outcome: RecallHoldoutOutcome): Promise<RecallHoldoutMemoryStats[]> {
+  async settleSession(sessionKey: string, outcome: RecallHoldoutOutcome, scope?: HoldoutScope): Promise<RecallHoldoutMemoryStats[]> {
     if (outcome !== "success" && outcome !== "failure") return [];
-    const key = sessionKey.trim();
-    if (!key) return [];
+    if (!sessionKey.trim()) return [];
+    const key = sessionDigest(sessionKey, scope);
     await this.load();
     const session = this.pending.get(key);
     if (!session) return [];
     this.pending.delete(key);
+    this.settled.add(key);
     const touched: RecallHoldoutMemoryStats[] = [];
     const updatedAt = this.now().toISOString();
     for (const assignment of session.assignments) {
@@ -586,12 +609,13 @@ export async function settleRecallHoldoutOutcome(options: {
   sessionKey: string | undefined;
   outcome: RecallHoldoutOutcome;
   namespace: string;
+  authenticatedPrincipal?: string;
   storage: RecallHoldoutStorage;
   now?: () => Date;
 }): Promise<RecallHoldoutSettlement> {
   const settlement: RecallHoldoutSettlement = { settled: 0, demoted: [] };
   if (!options.sessionKey?.trim()) return settlement;
-  const touched = await options.ledger.settleSession(options.sessionKey, options.outcome);
+  const touched = await options.ledger.settleSession(options.sessionKey, options.outcome, options);
   settlement.settled = touched.length;
   const appendRetirement = async (stats: RecallHoldoutMemoryStats, lift: number, at: string) => {
     const retirement: RecallHoldoutRetirementLogEntry = {

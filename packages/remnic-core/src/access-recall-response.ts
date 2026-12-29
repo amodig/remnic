@@ -310,6 +310,7 @@ export async function assembleRecallResponse(
         rate: holdoutRate,
         isInjectable: (result) => {
           const included = includedByResult.get(result);
+          if (result.namespace !== undefined && result.namespace !== effectiveNamespace) return false;
           return included !== undefined && renderedKeys.has(recallMemoryKey(included));
         },
       });
@@ -334,6 +335,7 @@ export async function assembleRecallResponse(
       void recallHoldoutLedgerFor(deps.orchestrator.config.memoryDir)
         .recordAssignment({
           sessionKey: trimmedSessionKey,
+          scope: { authenticatedPrincipal, namespace: effectiveNamespace },
           injected: applied ? holdout.injected : [...holdout.injected, ...holdout.withheld],
           withheld: applied ? holdout.withheld : [],
         })

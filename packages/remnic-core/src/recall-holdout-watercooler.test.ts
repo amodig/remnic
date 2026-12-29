@@ -70,7 +70,7 @@ function sessionInArm(
 ): string {
   let found = 0;
   for (let i = 0; i < 100_000; i += 1) {
-    const sessionKey = `${arm}-session-${i}`;
+    const sessionKey = `${memory.id}-${arm}-session-${i}`;
     const withheld = recallHoldoutBucket(sessionKey, memory.id, memory.namespace) < RATE;
     if (withheld !== (arm === "withheld")) continue;
     if (found === index) return sessionKey;
@@ -258,6 +258,29 @@ test("one outcome is credited once to every memory of both arms", async () => {
   });
 });
 
+test("holdout outcomes settle only the caller's namespace and cannot reenroll after restart", async () => {
+  await withMemoryDir(async (dir) => {
+    const first = new RecallHoldoutLedger(dir);
+    const alice = { authenticatedPrincipal: "alice", namespace: "team" };
+    const bob = { authenticatedPrincipal: "bob", namespace: "team" };
+    const other = { authenticatedPrincipal: "alice", namespace: "private" };
+    const sessionKey = "shared";
+    for (const [scope, id] of [[alice, "a"], [bob, "b"], [other, "c"]] as const) {
+      await first.recordAssignment({ sessionKey, scope, injected: [fact(id, scope.namespace)], withheld: [] });
+    }
+    const ledger = new RecallHoldoutLedger(dir);
+    assert.deepEqual((await ledger.settleSession(sessionKey, "success", alice)).map(s => s.memoryId), ["a"]);
+    assert.equal(await ledger.statsFor("b", "team"), null);
+    assert.equal(await ledger.statsFor("c", "private"), null);
+    const restarted = new RecallHoldoutLedger(dir);
+    await restarted.recordAssignment({ sessionKey, scope: alice, injected: [fact("a", "team")], withheld: [] });
+    assert.deepEqual(await restarted.settleSession(sessionKey, "failure", alice), []);
+    assert.deepEqual((await restarted.statsFor("a", "team"))?.injected, { success: 1, failure: 0 });
+    assert.deepEqual((await restarted.settleSession(sessionKey, "failure", bob)).map(s => s.memoryId), ["b"]);
+    assert.deepEqual((await restarted.settleSession(sessionKey, "success", other)).map(s => s.memoryId), ["c"]);
+  });
+});
+
 test("a memory keeps its first arm in a session, and an empty assignment writes nothing", async () => {
   await withMemoryDir(async (dir) => {
     const ledger = new RecallHoldoutLedger(dir);
@@ -293,6 +316,7 @@ test("the ledger survives a restart and drops rows that do not parse", async () 
     const statePath = path.join(dir, "state", "recall_holdout.json");
     const state = JSON.parse(await readFile(statePath, "utf-8"));
     assert.equal(state.version, 1);
+    state.settled.push(null, "invalid");
     state.stats.push({
       memoryId: "bad-count",
       injected: { success: -1, failure: 0 },
@@ -309,6 +333,8 @@ test("the ledger survives a restart and drops rows that do not parse", async () 
     });
     await writeFile(statePath, JSON.stringify(state));
     const third = new RecallHoldoutLedger(dir);
+    await third.recordAssignment({ sessionKey: "session-a", injected: [fact("fact-1")], withheld: [] });
+    assert.deepEqual(await third.settleSession("session-a", "failure"), []);
     assert.equal(await third.statsFor("bad-count"), null);
     assert.equal(await third.statsFor("bad-shape"), null);
     assert.deepEqual(
@@ -388,12 +414,14 @@ async function runSessions(options: {
   outcome: "success" | "failure";
   sessions: number;
 }): Promise<string[]> {
+  const counts = (await options.ledger.statsFor(options.memory.id, options.memory.namespace))?.[options.arm];
+  const previous = counts ? counts.success + counts.failure : 0;
   const demoted: string[] = [];
   for (let i = 0; i < options.sessions; i += 1) {
-    const sessionKey = sessionInArm(options.memory, options.arm, i);
+    const sessionKey = sessionInArm(options.memory, options.arm, previous + i);
     const plan = planRecallHoldout([options.memory], { sessionKey, rate: RATE, isInjectable: () => true });
     assert.equal(plan[options.arm].length, 1, `${sessionKey} landed in the wrong arm`);
-    await options.ledger.recordAssignment({ sessionKey, injected: plan.injected, withheld: plan.withheld });
+    await options.ledger.recordAssignment({ sessionKey, scope: { namespace: "default" }, injected: plan.injected, withheld: plan.withheld });
     const settlement = await settleRecallHoldoutOutcome({
       ledger: options.ledger,
       sessionKey,
@@ -565,7 +593,7 @@ test("a failed history flush still attempts the retirement log append", async ()
     await runSessions({ ledger, storage, memory, arm: "withheld", outcome: "success", sessions: n - 1 });
     const sessionKey = sessionInArm(memory, "withheld", n - 1);
     const plan = planRecallHoldout([memory], { sessionKey, rate: RATE, isInjectable: () => true });
-    await ledger.recordAssignment({ sessionKey, injected: plan.injected, withheld: plan.withheld });
+    await ledger.recordAssignment({ sessionKey, scope: { namespace: "default" }, injected: plan.injected, withheld: plan.withheld });
     const settlement = settleRecallHoldoutOutcome({
       ledger,
       sessionKey,
@@ -752,7 +780,10 @@ test("recall and memory_outcome carry the holdout and the watercooler through th
 
   // The session's outcome is credited to both arms, once.
   const ledger = recallHoldoutLedgerFor(memoryDir);
+  await service.memoryOutcome({ memoryId: "", outcome: "failure", sessionKey, principal: "foreign" });
+  for (const row of base.results) assert.equal(await ledger.statsFor(row.id, row.namespace), null);
   await service.memoryOutcome({ memoryId: "", outcome: "success", sessionKey });
+  await service.recall({ query, sessionKey, mode: "full", holdoutRate: RATE });
   await service.memoryOutcome({ memoryId: "", outcome: "failure", sessionKey });
   for (const result of expectWithheld) {
     const stats = await ledger.statsFor(result.id, result.namespace);
