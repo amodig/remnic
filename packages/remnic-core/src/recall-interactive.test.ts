@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtemp, readdir, rm } from "node:fs/promises";
+import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { request, type IncomingMessage } from "node:http";
 import { json } from "node:stream/consumers";
 import { tmpdir } from "node:os";
@@ -10,7 +10,7 @@ import { EngramAccessHttpServer } from "./access-http.js";
 import { EngramAccessService, type EngramAccessRecallResponse } from "./access-service.js";
 import { parseConfig } from "./config.js";
 import { rebuildMemoryProjection, verifyMemoryProjection } from "./maintenance/rebuild-memory-projection.js";
-import { createProjectionRebuildScheduleState, maybeRebuildMemoryProjectionScheduled } from "./orchestration/projection-rebuild-schedule.js";
+import { createProjectionRebuildScheduleState, maybeRebuildMemoryProjectionScheduled, terminateScheduledProjectionRebuilds } from "./orchestration/projection-rebuild-schedule.js";
 import { beginRecallReplay } from "./maintenance/recall-fts-replay.js";
 import { getMemoryProjectionPath } from "./memory-projection-store.js";
 import { Orchestrator } from "./orchestrator.js";
@@ -388,12 +388,42 @@ test("verification and dry runs do not invalidate a current recall projection", 
   const version = storage.getMemoryCorpusVersion();
   await verifyMemoryProjection({ memoryDir });
   await rebuildMemoryProjection({ memoryDir, storage, dryRun: true });
+  await rebuildMemoryProjection({ memoryDir, storage, dryRun: true, retainRaw: true });
   assert.equal(storage.getMemoryCorpusVersion(), version);
   assert.ok((await recall("Citrine")).result.sourcesUsed.includes("local_fts5"));
 });
 
+test("a write rebuild invalidates a warm peer after a direct Markdown edit", async t => {
+  const { memoryDir, id } = await fixture(t);
+  const peer = new StorageManager(memoryDir);
+  const file = (await peer.readAllMemories()).find(m => m.frontmatter.id === id)!.path;
+  await writeFile(file, (await readFile(file, "utf8")).replace("Citrine", "Beryl"));
+  await rebuildMemoryProjection({ memoryDir, dryRun: false });
+  assert.ok((await peer.readAllMemories()).some(m => m.content.includes("Beryl")));
+});
+
+test("a replay ID collision rolls back just the delta and leaves FTS version-rejected", async t => {
+  const { memoryDir, orchestrator, id, otherId, recall } = await fixture(t);
+  const { storage } = orchestrator;
+  orchestrator.qmd.search = async () => [];
+  const cold = storage.readAllColdMemories.bind(storage);
+  const read = storage.readMemoryByPath.bind(storage);
+  t.mock.method(storage, "readAllColdMemories", async () => {
+    assert.ok(await new StorageManager(memoryDir).updateMemory(id, "Aquamarine launch port"));
+    t.mock.method(storage, "readMemoryByPath", async (file: string) => {
+      const row = await read(file);
+      if (row?.frontmatter.id === id) row.frontmatter.id = otherId;
+      return row;
+    });
+    return cold();
+  });
+  await rebuildMemoryProjection({ memoryDir, storage, dryRun: false });
+  t.mock.restoreAll();
+  assert.ok((await recall("Aquamarine")).result.sourcesUsed.includes("local_lexical"));
+});
+
 test("rebuild catches the tail of peer writes arriving during replay", async t => {
-  const { memoryDir, orchestrator, id, recall } = await fixture(t);
+  const { memoryDir, orchestrator, id, otherId, recall } = await fixture(t);
   const { storage } = orchestrator;
   const peer = new StorageManager(memoryDir);
   orchestrator.qmd.search = async () => [];
@@ -407,6 +437,7 @@ test("rebuild catches the tail of peer writes arriving during replay", async t =
       if (!raced && row?.frontmatter.id === id) {
         raced = true;
         assert.ok(await peer.updateMemory(id, "Rhodolite launch port"));
+        row.frontmatter.id = otherId; // Never apply a row read across a version change.
       }
       return row;
     });
@@ -483,6 +514,36 @@ test("interactive FTS tracks creations and replacements but never bridges a miss
   }
   await storage.writeMemory("fact", "Untracked edits invalidate the snapshot");
   assert.ok((await recall("Aquamarine")).result.sourcesUsed.includes("local_lexical"));
+});
+
+test("a last request during cooldown schedules one repair and disposal cancels it", async t => {
+  const { memoryDir, orchestrator } = await fixture(t);
+  const { storage, config } = orchestrator;
+  await rebuildMemoryProjection({ memoryDir, storage, dryRun: false });
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+  const state = createProjectionRebuildScheduleState();
+  let forks = 0;
+  const tick = () => maybeRebuildMemoryProjectionScheduled({
+    config, state, getStorage: () => storage,
+    heapStatistics: () => ({ used_heap_size: 1, heap_size_limit: 100 }),
+    forkRebuild: async () => {
+      forks++;
+      return { currentRows: 2, timelineRows: 0, entityMentionRows: 0 };
+    },
+  });
+  await tick();
+  storage.invalidateAllMemoriesCacheForDir();
+  await tick();
+  await tick();
+  assert.equal(forks, 0);
+  t.mock.timers.tick(6 * 60_000);
+  assert.equal(forks, 1);
+  await Promise.resolve();
+  await tick();
+  terminateScheduledProjectionRebuilds(state);
+  t.mock.timers.tick(15 * 60_000);
+  assert.equal(forks, 1);
+  t.mock.timers.reset();
 });
 
 test("scheduled maintenance repairs a missed FTS version before the normal rebuild interval", async t => {

@@ -56,6 +56,7 @@ export interface ProjectionRebuildScheduleState {
   lastRebuildAtMs: number;
   nextCheckAtMs?: number;
   repairDelayMs?: number;
+  followUp?: NodeJS.Timeout;
   /** Timestamp of the most recent FAILURE; gates a short retry backoff that is
    * separate from the success interval so a transient cause (e.g. a locked
    * secure store) retries promptly once cleared instead of waiting a full
@@ -134,6 +135,10 @@ function rememberProjectionRebuildChild(
 export function terminateScheduledProjectionRebuilds(
   owner?: ProjectionRebuildScheduleState,
 ): void {
+  if (owner?.followUp) {
+    clearTimeout(owner.followUp);
+    owner.followUp = undefined;
+  }
   const groups = owner
     ? [projectionRebuildChildren.get(owner)]
     : [...projectionRebuildChildren.values()];
@@ -314,8 +319,24 @@ export async function maybeRebuildMemoryProjectionScheduled(opts: {
   const intervalMs = config.projectionRebuildIntervalMs;
   const now = Date.now();
   const recent = now - state.lastRebuildAtMs < intervalMs;
-  if (recent && now < (state.nextCheckAtMs ?? 0)) return;
-  if (now - state.lastFailureAtMs < FAILURE_RETRY_BACKOFF_MS) return;
+  // Maintenance is write-driven. The last write in a burst may be the one that missed FTS.
+  const checkAfter = (delay: number) => {
+    if (state.followUp) return;
+    state.followUp = setTimeout(() => {
+      state.followUp = undefined;
+      void maybeRebuildMemoryProjectionScheduled(opts).catch(err =>
+        log.debug(`memory projection follow-up failed (non-fatal): ${err}`),
+      );
+    }, delay);
+    state.followUp.unref?.();
+  };
+  const checkAt = Math.max(
+    recent ? Math.min(state.nextCheckAtMs ?? 0, state.lastRebuildAtMs + intervalMs) : 0,
+    state.lastFailureAtMs + FAILURE_RETRY_BACKOFF_MS,
+  );
+  if (now < checkAt) return checkAfter(checkAt - now);
+  clearTimeout(state.followUp);
+  state.followUp = undefined;
 
   const rootStorage = opts.getStorage?.();
   const memoryDir = rootStorage ? rootStorage.dir : config.memoryDir;
@@ -331,6 +352,7 @@ export async function maybeRebuildMemoryProjectionScheduled(opts: {
       || now - rebuiltAtMs < FAILURE_RETRY_BACKOFF_MS)) {
     state.repairDelayMs = undefined;
     state.lastRebuildAtMs = rebuiltAtMs;
+    if (version !== undefined && meta?.version !== String(version)) checkAfter(FAILURE_RETRY_BACKOFF_MS);
     return;
   }
 

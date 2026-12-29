@@ -518,8 +518,6 @@ async function loadAuthoritativeProjectionSnapshot(options: {
   skippedBlankIdTimelineEvents: SkippedBlankIdTimelineEvent[];
 }> {
   const storage = assertInjectedStorageRooted("rebuildMemoryProjection", options.memoryDir, options.storage) ?? new StorageManager(options.memoryDir);
-  // Raw-free reads already bypass the caches. Verification must not invalidate the index it checks.
-  if (options.retainRaw) storage.invalidateAllMemoriesCacheForDir({ indexedText: false });
   const corpusVersion = storage.getMemoryCorpusVersion();
   const corpusRead = { retainRaw: options.retainRaw === true, abortSignal: options.signal };
   const hot = await storage.readAllMemories(corpusRead);
@@ -998,7 +996,9 @@ async function rebuildProjection(
   const dryRun = options.dryRun !== false;
   const now = options.now ?? new Date();
   const outputPath = getMemoryProjectionPath(options.memoryDir);
-  const snapshot = await loadAuthoritativeProjectionSnapshot(options);
+  // A write rebuild also reconciles direct Markdown edits for warm peers.
+  if (!dryRun) options.storage.invalidateAllMemoriesCacheForDir({ indexedText: false });
+  const snapshot = await loadAuthoritativeProjectionSnapshot(dryRun ? { ...options, retainRaw: false } : options);
   await throwIfProjectionRebuildAborted(options.signal);
 
   let backupPath: string | undefined;
@@ -1099,8 +1099,15 @@ async function rebuildProjection(
             for (let pass = 0; pass < 3; pass++) {
               const delta = await replay.changes(options.storage, version, options.signal);
               if (!delta) break;
+              if (options.storage.getMemoryCorpusVersion() !== delta.version) continue;
               const rows = delta.memories.map(memory => toCurrentStateRow(options.memoryDir, memory));
-              applyRecallPatch(tempPath, options.memoryDir, version, delta.version, rows);
+              try {
+                applyRecallPatch(tempPath, options.memoryDir, version, delta.version, rows);
+              } catch (error) {
+                // Duplicate IDs roll back the entire delta, including its version advance.
+                if (isErrnoCode(error, "SQLITE_CONSTRAINT_PRIMARYKEY")) break;
+                throw error;
+              }
               version = delta.version;
             }
           }
