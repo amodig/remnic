@@ -10,7 +10,7 @@ binary this tree expects. The install is the `v2.9.0` tag of
 | Tag `v2.9.0` | `aa247d0ee2e5dc3b83e1270714c0f06ca94e2514` — the commit the autopatcher checks out; the shipped patches were verified to apply cleanly on it |
 | Release commit | `2ca179db532c7e73071efda43aebab511b328ac5` (`release: v2.9.0`); the tag adds four test-only commits on top, none of which touch `src/llm.ts` patch context |
 | `package.json` version | `2.9.0` |
-| Patches | `docs/patches/qmd-2.9.0-stdio-stdout.patch`, `docs/patches/qmd-2.9.0-vram-padding.patch`, `docs/patches/qmd-2.9.0-mcp-cancel.patch` (includes the test-mock updates), `docs/patches/qmd-2.9.0-question-archives.patch`, `docs/patches/qmd-2.9.0-stable-lifecycle.patch` |
+| Patches | `docs/patches/qmd-2.9.0-stdio-stdout.patch`, `docs/patches/qmd-2.9.0-vram-padding.patch`, `docs/patches/qmd-2.9.0-mcp-cancel.patch` (includes the test-mock updates), `docs/patches/qmd-2.9.0-question-archives.patch`, `docs/patches/qmd-2.9.0-stable-lifecycle.patch`, `docs/patches/qmd-2.9.0-lexical-join.patch` |
 
 Do not track floating `main`. Do not open a pull request or issue on tobi/qmd
 for these patches from this tree; the patches are written so they can be
@@ -117,13 +117,26 @@ workaround the 2.8.3 host build carried is no longer needed. A Mac Studio
 running `qmd mcp` on Metal should be re-checked on this build; no
 `QMD_FORCE_CPU` default ships either way.
 
+## Scoped keyword search and result metadata
+
+With `qmd-2.9.0-lexical-join.patch`, SQLite looks up documents by the rowids
+that matched the keyword query instead of visiting the whole collection first.
+Collection and metadata filters still see every match before the result limit.
+Unscoped keyword search keeps its existing query. Final metadata is fetched
+in one batch using the existing collection/path index. No reindex is needed.
+
+Earlier builds also report 2.9.0. Check `remnic qmd status` for
+`lexical-join=true`, which requires both changes. Run `remnic qmd upgrade`
+for an older npm-managed build, then restart the host to reload QMD.
+
 ## Automatic patching
 
 Remnic ships an idempotent autopatcher (`qmd-patched-build`) so every user
 reaches this build without the manual steps above. It probes the `qmd`
 binary on `PATH`, reads the installed package's `dist/` bundles for the
-five patch markers (`QMD_VRAM_PADDING_MB`, `isJsonRpcStdoutChunk`,
-the rerank abort path, `REMNIC_QMD_SKIP_QUESTION_ARCHIVES` and `REMNIC_QMD_STABLE_LIFECYCLE`), and only when a marker is missing does it clone
+six patch markers (VRAM padding, JSON-RPC stdout, rerank cancellation,
+archived questions, stable lifecycle and lexical join). Only when a marker
+is missing does it clone
 the pinned tag, apply `patches/qmd-2.9.0-*.patch` (shipped inside
 `@remnic/core`), `npm pack`, and `npm install -g` the tarball. A build
 that already carries every marker is a no-op, so fresh installs and
@@ -182,6 +195,7 @@ git apply /path/to/remnic/docs/patches/qmd-2.9.0-vram-padding.patch
 git apply /path/to/remnic/docs/patches/qmd-2.9.0-mcp-cancel.patch
 git apply /path/to/remnic/docs/patches/qmd-2.9.0-question-archives.patch
 git apply /path/to/remnic/docs/patches/qmd-2.9.0-stable-lifecycle.patch
+git apply /path/to/remnic/docs/patches/qmd-2.9.0-lexical-join.patch
 npm install
 npm run build
 npm pack
@@ -189,7 +203,7 @@ npm install -g ./tobilu-qmd-2.9.0.tgz   # a copy; `npm install -g .` would only 
 qmd --version   # prints 2.9.0
 ```
 
-Apply all five patches in the order shown. Remnic sets `REMNIC_QMD_SKIP_QUESTION_ARCHIVES=1`
+Apply all six patches in the order shown. Remnic sets `REMNIC_QMD_SKIP_QUESTION_ARCHIVES=1`
 and `REMNIC_QMD_STABLE_LIFECYCLE=1`. Use both for manual maintenance on the same
 index. Without them, standalone QMD uses stock inputs for files it reads.
 

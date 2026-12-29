@@ -19,8 +19,8 @@ import {
  * QMD patched-build autopatcher (Remnic #15514).
  *
  * Stock `npm install -g @tobilu/qmd@>=2.8.3` prints the same version string as
- * the pinned, patched build but lacks the cancel / stdout / VRAM-padding
- * patches. This module detects the installed build's patch markers and, when
+ * the pinned, patched build but lacks Remnic's patches. This module detects
+ * the installed build's patch markers and, when
  * they are missing, builds the pinned tag plus `patches/qmd-<version>-*.patch`
  * (shipped inside this package) into a tarball and installs it globally.
  * Idempotent: an install that already carries every marker is a no-op.
@@ -47,6 +47,7 @@ export const QMD_PATCHED_RELEASES: QmdPatchReleaseMap = {
       "qmd-2.9.0-mcp-cancel.patch",
       "qmd-2.9.0-question-archives.patch",
       "qmd-2.9.0-stable-lifecycle.patch",
+      "qmd-2.9.0-lexical-join.patch",
     ],
   },
 };
@@ -68,6 +69,8 @@ export interface QmdPatchMarkers {
   questionArchives: boolean;
   /** Collection add and update share the Remnic search projection. */
   stableLifecycle: boolean;
+  /** Scoped FTS probes matching rowids and result metadata uses collection/path keys. */
+  lexicalJoin: boolean;
 }
 
 export interface QmdInstallProbe {
@@ -97,8 +100,10 @@ const MARKER_STRINGS = {
   cancelCursor: { file: "dist/llm.js", needle: "qmd rerank aborted" },
   questionArchives: { file: "dist/store.js", needle: "REMNIC_QMD_SKIP_QUESTION_ARCHIVES" },
   stableLifecycle: { file: "dist/store.js", needle: "REMNIC_QMD_STABLE_LIFECYCLE" },
+  lexicalJoin: { file: "dist/store.js", needle: 'scoped ? "CROSS JOIN" : "JOIN"' },
 } satisfies Record<keyof QmdPatchMarkers, { file: string; needle: string }>;
 const DOCTOR_MARKER = { file: "dist/cli/qmd.js", needle: "QMD_VRAM_PADDING_MB" };
+const METADATA_MARKER = { file: "dist/metadata-store.js", needle: "(d.collection, d.path) IN (" };
 
 async function pathExists(target: string): Promise<boolean> {
   try {
@@ -224,6 +229,8 @@ async function readMarkers(packageDir: string): Promise<QmdPatchMarkers | null> 
     cancelCursor: llmJs.includes(MARKER_STRINGS.cancelCursor.needle),
     questionArchives: storeJs.includes(MARKER_STRINGS.questionArchives.needle),
     stableLifecycle: storeJs.includes(MARKER_STRINGS.stableLifecycle.needle) && cliJs.includes(MARKER_STRINGS.stableLifecycle.needle),
+    lexicalJoin: storeJs.includes(MARKER_STRINGS.lexicalJoin.needle) &&
+      (await readFile(path.join(packageDir, METADATA_MARKER.file), "utf8").catch(() => "")).includes(METADATA_MARKER.needle),
   };
   // The doctor env listing is part of the vram-padding patch; require it too
   // when the CLI bundle is present so a half-applied tree never reads as patched.
@@ -650,6 +657,8 @@ export async function ensureQmdPatchedBuild(
         packed[0].version !== previousVersion || !Array.isArray(packed[0].files) ||
         !packed[0].files.some((f: { path: string }) => f.path === MARKER_STRINGS.vramPadding.file) ||
         !packed[0].files.some((f: { path: string }) => f.path === MARKER_STRINGS.questionArchives.file) ||
+        (!packed[0].files.some((f: { path: string }) => f.path === METADATA_MARKER.file) &&
+          await pathExists(path.join(pkg, METADATA_MARKER.file))) ||
         !packed[0].files.some((f: { path: string }) => f.path === DOCTOR_MARKER.file)
       ) {
         throw new Error("rollback tarball does not contain the previous QMD build");
