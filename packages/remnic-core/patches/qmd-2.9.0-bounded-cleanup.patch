@@ -1,0 +1,193 @@
+diff --git a/src/cli/qmd.ts b/src/cli/qmd.ts
+index 86bc1a5..c3c2e85 100644
+--- a/src/cli/qmd.ts
++++ b/src/cli/qmd.ts
+@@ -1054,4 +1054,5 @@ async function updateCollections(): Promise<void> {
+
+     const result = await reindexCollection(storeInstance, col.pwd, col.glob_pattern, col.name, {
++      deferContentCleanup: true,
+       ignorePatterns: yamlCol?.ignore,
+       processor,
+@@ -1070,9 +1071,8 @@ async function updateCollections(): Promise<void> {
+     reportSkippedReads(result.skippedFiles);
+     reportMetadataErrors(result.metadataErrors);
+-    if (result.orphanedCleaned > 0) {
+-      console.log(`Cleaned up ${result.orphanedCleaned} orphaned content hash(es)`);
+-    }
+     console.log("");
+   }
++  const orphaned = cleanupOrphanedContent(db);
++  if (orphaned > 0) console.log(`Cleaned up ${orphaned} orphaned content hash(es)`);
+
+   // The pending count below only sees content_vectors, so a hash that joined
+@@ -1086,5 +1086,7 @@ async function updateCollections(): Promise<void> {
+   // filter cannot see documents.active, so those rows would take k slots
+   // from a scoped search until they are removed.
+-  const staleVectors = cleanupOrphanedVectors(db);
++  // Remnic runs updates repeatedly under a deadline. Explicit cleanup remains exhaustive.
++  const remnicCleanupRows = process.env.REMNIC_QMD_STABLE_LIFECYCLE === "1" ? 8192 : undefined;
++  const staleVectors = cleanupOrphanedVectors(db, remnicCleanupRows);
+
+   // Check if any documents need embedding (show once at end)
+diff --git a/src/index.ts b/src/index.ts
+index 0b08ba2..4a3dd32 100644
+--- a/src/index.ts
++++ b/src/index.ts
+@@ -918,4 +918,5 @@ export async function createStore(options: StoreOptions): Promise<QMDStore> {
+       for (const { col, processor } of prepared) {
+         const result = await reindexCollection(internal, col.path, col.pattern || "**/*.md", col.name, {
++          deferContentCleanup: true,
+           ignorePatterns: col.ignore,
+           processor,
+@@ -938,4 +939,5 @@ export async function createStore(options: StoreOptions): Promise<QMDStore> {
+       // the cleanup deletes the partition rows it copies from, so a document
+       // moved between collections would otherwise need a fresh embed.
++      if (prepared.length) cleanupOrphanedContent(db);
+       const vectorsCopied = copyVectorsToNewCollections(db).copied;
+       const staleVectorsRemoved = cleanupOrphanedVectors(db);
+diff --git a/src/processor-store.ts b/src/processor-store.ts
+index 95bb678..0f90844 100644
+--- a/src/processor-store.ts
++++ b/src/processor-store.ts
+@@ -287,5 +287,5 @@ export async function reindexProcessedFiles(
+   db: Database, batch: ReturnType<typeof scanWriteBatch>, root: string, collection: string,
+   files: string[], processor: DocumentProcessor,
+-  options?: { signal?: AbortSignal; onProgress?: (info: ReindexProgress) => void },
++  options?: { deferContentCleanup?: boolean; signal?: AbortSignal; onProgress?: (info: ReindexProgress) => void },
+ ): Promise<ReindexResult> {
+   const owned = snapshotProcessor(processor);
+@@ -359,5 +359,5 @@ export async function reindexProcessedFiles(
+   }
+   batch.commit();
+-  result.orphanedCleaned = cleanupOrphanedContent(db);
++  if (!options?.deferContentCleanup) result.orphanedCleaned = cleanupOrphanedContent(db);
+   return result;
+ }
+diff --git a/src/store.ts b/src/store.ts
+index 6e7c085..e7f03e7 100644
+--- a/src/store.ts
++++ b/src/store.ts
+@@ -2140,4 +2140,5 @@ export async function reindexCollection(
+   options?: {
+     ignorePatterns?: string[];
++    deferContentCleanup?: boolean;
+     processor?: DocumentProcessor;
+     signal?: AbortSignal;
+@@ -2181,4 +2182,5 @@ async function reindexCollectionIn(
+   options?: {
+     ignorePatterns?: string[];
++    deferContentCleanup?: boolean;
+     processor?: DocumentProcessor;
+     signal?: AbortSignal;
+@@ -2409,5 +2411,5 @@ async function reindexCollectionIn(
+   batch.commit();
+
+-  const orphanedCleaned = cleanupOrphanedContent(db);
++  const orphanedCleaned = options?.deferContentCleanup ? 0 : cleanupOrphanedContent(db);
+
+   return { indexed, updated, unchanged, removed, orphanedCleaned, skipped: skippedFiles.length, skippedFiles, metadataErrors };
+@@ -3863,5 +3865,5 @@ export function countOrphanedVectors(db: Database): number {
+  * all. Returns the number of orphaned chunks deleted.
+  */
+-export function cleanupOrphanedVectors(db: Database): number {
++export function cleanupOrphanedVectors(db: Database, batchRows?: number): number {
+   // sqlite-vec may not be loaded (e.g. Bun's bun:sqlite lacks loadExtension).
+   // The vec0 table can appear in sqlite_master from a prior session, but
+@@ -3884,24 +3886,30 @@ export function cleanupOrphanedVectors(db: Database): number {
+     // timeout. Nested callers still get a savepoint.
+     const cleanup = db.transaction(() => {
+-      const orphanRows = db.prepare(`
+-        SELECT vr.id FROM ${VEC_ROWS_TABLE} vr
++      // Without statistics SQLite otherwise scans the whole collection for every vector.
++      const stale = `
++        SELECT vr.id, vr.hash FROM ${VEC_ROWS_TABLE} vr
+         JOIN ${VEC_COLLECTION_IDS_TABLE} ci ON ci.id = vr.collection_id
+         WHERE NOT EXISTS (
+-          SELECT 1 FROM documents d WHERE d.hash = vr.hash AND d.collection = ci.name AND d.active = 1
++          SELECT 1 FROM documents d INDEXED BY idx_documents_hash
++          WHERE d.hash = vr.hash AND d.collection = ci.name AND d.active = 1
++        )`;
++      const rows = db.prepare(`${stale} LIMIT ?`).all(batchRows ?? -1) as { id: number; hash: string }[];
++      // Finish every selected hash, even across a batch boundary. A revived hash
++      // must never see metadata for a partial embedding. Unselected rows are the retry queue.
++      const partial = rows.length === batchRows;
++      const params = partial ? [JSON.stringify([...new Set(rows.map(row => row.hash))])] : [];
++      const selected = "hash IN (SELECT value FROM json_each(?))";
++      const victims = partial
++        ? db.prepare(`${stale} AND vr.${selected}`).all(...params) as { id: number }[]
++        : rows;
++      deletePartitionRows(db, victims.map(row => row.id));
++      // The final pass also collects metadata with no remaining partition row.
++      const removed = db.prepare(`
++        DELETE FROM content_vectors WHERE ${partial ? selected + " AND" : ""} NOT EXISTS (
++          SELECT 1 FROM documents d INDEXED BY idx_documents_hash
++          WHERE d.hash = content_vectors.hash AND d.active = 1
+         )
+-      `).all() as { id: number }[];
+-      const orphanedChunks = (db.prepare(ORPHANED_VECTOR_COUNT_SQL).get() as { c: number }).c;
+-      if (orphanRows.length === 0 && orphanedChunks === 0) {
+-        return 0;
+-      }
+-
+-      deletePartitionRows(db, orphanRows.map((row) => row.id));
+-      db.exec(`
+-        DELETE FROM content_vectors WHERE hash NOT IN (
+-          SELECT hash FROM documents WHERE active = 1
+-        )
+-      `);
+-
+-      return Math.max(orphanRows.length, orphanedChunks);
++      `).run(...params);
++      return Math.max(victims.length, removed.changes);
+     });
+
+diff --git a/test/store.test.ts b/test/store.test.ts
+index 97fb44d..1af502f 100644
+--- a/test/store.test.ts
++++ b/test/store.test.ts
+@@ -3976,4 +3976,45 @@ describe("cleanupOrphanedVectors atomicity", () => {
+     return failingDb(db, "DELETE FROM content_vectors", "injected failure between deletes");
+   }
++  test("bounded cleanup commits whole hashes, retries failures and keeps shared vectors", async () => {
++    const store = await createTestStore();
++    const db = store.db;
++    try {
++      await seedOrphanFixture(store);
++      const now = new Date().toISOString();
++      await insertTestDocument(db, "other", { name: "also-kept", hash: "keephash" });
++      copyVectorsToNewCollections(db);
++      db.prepare("UPDATE documents SET active=0 WHERE collection='other'").run();
++      expect(vecCounts(db)).toEqual({ vec: 4, meta: 3 });
++      expect(() => cleanupOrphanedVectors(makeFailingDb(db), 1)).toThrow("injected failure between deletes");
++      expect(vecCounts(db)).toEqual({ vec: 4, meta: 3 });
++      const first = cleanupOrphanedVectors(db, 1);
++      expect([1, 2]).toContain(first);
++      expect(vecCounts(db)).toEqual({ vec: 4 - first, meta: first === 2 ? 1 : 3 });
++      expect(cleanupOrphanedVectors(db, 1)).toBe(3 - first);
++      expect(cleanupOrphanedVectors(db, 1)).toBe(0);
++      expect(vecCounts(db)).toEqual({ vec: 1, meta: 1 });
++      expect(vectorRowCount(store, "other")).toBe(0);
++    } finally {
++      await cleanupTestDb(store);
++    }
++  });
++
++  test("a multi-collection update defers content cleanup until every scan is done", async () => {
++    const store = await createTestStore();
++    const dir = await mkdtemp(join(testDir, "defer-"));
++    try {
++      insertContent(store.db, "unused", "body", new Date().toISOString());
++      for (const name of ["one", "two"]) {
++        expect((await reindexCollection(store, dir, "**/*.md", name, { deferContentCleanup: true })).orphanedCleaned).toBe(0);
++      }
++      expect(store.cleanupOrphanedContent()).toBe(1);
++      insertContent(store.db, "unused", "body", new Date().toISOString());
++      expect((await reindexCollection(store, dir, "**/*.md", "standalone")).orphanedCleaned).toBe(1);
++    } finally {
++      await rm(dir, { recursive: true, force: true });
++      await cleanupTestDb(store);
++    }
++  });
++
+
+   test("removes orphaned chunks from both tables and returns the count", async () => {

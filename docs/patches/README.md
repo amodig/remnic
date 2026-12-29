@@ -4,7 +4,7 @@
 
 The supported install is tag `v2.9.0` =
 `aa247d0ee2e5dc3b83e1270714c0f06ca94e2514` of tobi/qmd plus these patches.
-Apply all seven in the order below:
+Apply all eight in the order below:
 
 - `qmd-2.9.0-stdio-stdout.patch` — keep JSON-RPC on stdout while llama
   initializes (#971). A chunk that starts with `{"jsonrpc":` stays on the
@@ -28,10 +28,12 @@ Apply all seven in the order below:
   Neither change requires reindexing.
 - `qmd-2.9.0-fresh-first.patch` — opt-in, resumable embedding slices. Apply
   after stable lifecycle; the queue uses the same byte projection.
+- `qmd-2.9.0-bounded-cleanup.patch` — use hash lookups for stale vectors,
+  batch their removal on Remnic updates and collect unused content once per update.
 
 Install, backup, and rollback steps are in `docs/qmd-2.9.0.md`.
 
-The same seven files are mirrored at `packages/remnic-core/patches/` —
+The same eight files are mirrored at `packages/remnic-core/patches/` —
 that copy ships inside `@remnic/core` and is what the autopatcher
 (`openclaw engram qmd patch`, doctor, setup, postinstall) applies. Keep
 the two directories byte-identical when a patch changes.

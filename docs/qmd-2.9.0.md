@@ -10,7 +10,7 @@ binary this tree expects. The install is the `v2.9.0` tag of
 | Tag `v2.9.0` | `aa247d0ee2e5dc3b83e1270714c0f06ca94e2514` — the commit the autopatcher checks out; the shipped patches were verified to apply cleanly on it |
 | Release commit | `2ca179db532c7e73071efda43aebab511b328ac5` (`release: v2.9.0`); the tag adds four test-only commits on top, none of which touch `src/llm.ts` patch context |
 | `package.json` version | `2.9.0` |
-| Patches | `docs/patches/qmd-2.9.0-stdio-stdout.patch`, `docs/patches/qmd-2.9.0-vram-padding.patch`, `docs/patches/qmd-2.9.0-mcp-cancel.patch` (includes the test-mock updates), `docs/patches/qmd-2.9.0-question-archives.patch`, `docs/patches/qmd-2.9.0-stable-lifecycle.patch`, `docs/patches/qmd-2.9.0-lexical-join.patch`, `docs/patches/qmd-2.9.0-fresh-first.patch` |
+| Patches | `docs/patches/qmd-2.9.0-stdio-stdout.patch`, `docs/patches/qmd-2.9.0-vram-padding.patch`, `docs/patches/qmd-2.9.0-mcp-cancel.patch` (includes the test-mock updates), `docs/patches/qmd-2.9.0-question-archives.patch`, `docs/patches/qmd-2.9.0-stable-lifecycle.patch`, `docs/patches/qmd-2.9.0-lexical-join.patch`, `docs/patches/qmd-2.9.0-fresh-first.patch`, `docs/patches/qmd-2.9.0-bounded-cleanup.patch` |
 
 Do not track floating `main`. Do not open a pull request or issue on tobi/qmd
 for these patches from this tree; the patches are written so they can be
@@ -147,13 +147,19 @@ backup of the same index** opened read-only with `PRAGMA query_only=ON`.
 The operation only writes scheduling hints to the current database. Without
 that backup, skip seeding. Never force a rebuild to initialize the queue.
 
+With `bounded-cleanup=true` in `remnic qmd status`, Remnic updates collect
+unused content once after scanning all collections. Vector cleanup starts
+with 8,192 stale rows per update and finishes each selected hash in the same
+transaction. Later updates resume from the remaining rows. Explicit
+`qmd cleanup` still runs a full pass. No reindex is needed.
+
 ## Automatic patching
 
 Remnic ships an idempotent autopatcher (`qmd-patched-build`) so every user
 reaches this build without the manual steps above. It probes the `qmd`
 binary on `PATH`, reads the installed package's `dist/` bundles for the
-seven patch markers (VRAM padding, JSON-RPC stdout, rerank cancellation,
-archived questions, stable lifecycle, lexical join and fresh-first embedding). Only when a marker
+eight patch markers (VRAM padding, JSON-RPC stdout, rerank cancellation,
+archived questions, stable lifecycle, lexical join, fresh-first embedding and bounded cleanup). Only when a marker
 is missing does it clone
 the pinned tag, apply `patches/qmd-2.9.0-*.patch` (shipped inside
 `@remnic/core`), `npm pack`, and `npm install -g` the tarball. A build
@@ -215,6 +221,7 @@ git apply /path/to/remnic/docs/patches/qmd-2.9.0-question-archives.patch
 git apply /path/to/remnic/docs/patches/qmd-2.9.0-stable-lifecycle.patch
 git apply /path/to/remnic/docs/patches/qmd-2.9.0-lexical-join.patch
 git apply /path/to/remnic/docs/patches/qmd-2.9.0-fresh-first.patch
+git apply /path/to/remnic/docs/patches/qmd-2.9.0-bounded-cleanup.patch
 npm install
 npm run build
 npm pack
@@ -222,7 +229,7 @@ npm install -g ./tobilu-qmd-2.9.0.tgz   # a copy; `npm install -g .` would only 
 qmd --version   # prints 2.9.0
 ```
 
-Apply all seven patches in the order shown. Remnic sets `REMNIC_QMD_SKIP_QUESTION_ARCHIVES=1`
+Apply all eight patches in the order shown. Remnic sets `REMNIC_QMD_SKIP_QUESTION_ARCHIVES=1`
 and `REMNIC_QMD_STABLE_LIFECYCLE=1`. Use both for manual maintenance on the same
 index. Without them, standalone QMD uses stock inputs for files it reads.
 

@@ -17,7 +17,8 @@ COPY docs/patches/qmd-2.9.0-stdio-stdout.patch \
      docs/patches/qmd-2.9.0-question-archives.patch \
      docs/patches/qmd-2.9.0-stable-lifecycle.patch \
      docs/patches/qmd-2.9.0-lexical-join.patch \
-     docs/patches/qmd-2.9.0-fresh-first.patch /tmp/qmd-patches/
+     docs/patches/qmd-2.9.0-fresh-first.patch \
+     docs/patches/qmd-2.9.0-bounded-cleanup.patch /tmp/qmd-patches/
 # Opt in with --build-arg QMD_EXPLICIT_BUILD=true; prepare already builds by default.
 ARG QMD_EXPLICIT_BUILD=false
 RUN git init /tmp/qmd \
@@ -31,6 +32,7 @@ RUN git init /tmp/qmd \
   && git -C /tmp/qmd apply /tmp/qmd-patches/qmd-2.9.0-stable-lifecycle.patch \
   && git -C /tmp/qmd apply /tmp/qmd-patches/qmd-2.9.0-lexical-join.patch \
   && git -C /tmp/qmd apply /tmp/qmd-patches/qmd-2.9.0-fresh-first.patch \
+  && git -C /tmp/qmd apply /tmp/qmd-patches/qmd-2.9.0-bounded-cleanup.patch \
   && npm install --prefix /tmp/qmd \
   && mkdir /tmp/qmd-pack \
   && case "$QMD_EXPLICIT_BUILD" in true) npm --prefix /tmp/qmd run build ;; false) ;; *) echo "QMD_EXPLICIT_BUILD must be true or false" >&2; exit 1 ;; esac \
