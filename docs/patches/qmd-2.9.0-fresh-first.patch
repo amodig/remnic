@@ -30,7 +30,7 @@ index 56970c2..86bc1a5 100644
      progress.clear();
      cursor.show();
 diff --git a/src/store.ts b/src/store.ts
-index 462b3b8..6e7c085 100644
+index 462b3b8..2696a30 100644
 --- a/src/store.ts
 +++ b/src/store.ts
 @@ -2246,4 +2246,5 @@ async function reindexCollectionIn(
@@ -65,7 +65,7 @@ index 462b3b8..6e7c085 100644
 +  tier?: number;
    hash: string;
    path: string;
-@@ -2627,8 +2634,93 @@ function questionArchiveFilter(): string {
+@@ -2627,8 +2634,110 @@ function questionArchiveFilter(): string {
  }
 
 -function getPendingEmbeddingDocs(db: Database, collection?: string, model: string = DEFAULT_EMBED_MODEL): PendingEmbeddingDoc[] {
@@ -142,25 +142,42 @@ index 462b3b8..6e7c085 100644
    return withLazyContentVectorMigration(db, () => {
 +    if (slice) {
 +      ensureRemnicQueue(db);
++      // Each slice runs in a new process. Alternate short work with the least recently
++      // served checkpoint; each saved chunk advances its document's last rowid.
++      const turnKey = `remnic_resume_turn:${JSON.stringify(collection || null)}`;
++      const resume = db.prepare("SELECT 1 FROM store_config WHERE key=? AND value='resume'").get(turnKey);
++      const order = resume
++        ? "tier, lastPart IS NULL, lastPart, firstId"
++        : "tier, lastPart IS NOT NULL, lastPart, freshBytes, firstId";
 +      // Any foreground reference wins. Finish a single tier per invocation and release the lock.
 +      const rows = db.prepare(`WITH pending AS (
-+        SELECT d.hash, min(d.path) path, min(CASE WHEN p.document_id IS NULL THEN 1
++        SELECT d.hash, min(d.path) path, min(d.id) firstId,
++          (SELECT max(s.rowid) FROM remnic_embed_parts s WHERE s.hash=d.hash) lastPart,
++          min(CASE WHEN p.document_id IS NOT NULL AND p.legacy_model IS NULL THEN coalesce(
++            (SELECT size FROM file_sync_state f WHERE f.collection=d.collection AND f.relative_path=d.path
++              AND f.document_id=d.id AND f.content_hash=d.hash),
++            (SELECT length(CAST(doc AS BLOB)) FROM content WHERE hash=d.hash)) END) freshBytes,
++          min(CASE WHEN p.document_id IS NULL THEN 1
 +          WHEN p.legacy_model IS NULL THEN 0 WHEN p.legacy_model=? AND p.legacy_fingerprint=? THEN 2 ELSE 1 END) tier
 +        FROM documents d LEFT JOIN remnic_embed_priority p ON p.document_id=d.id AND p.hash=d.hash
 +        LEFT JOIN (SELECT hash FROM content_vectors WHERE model=? AND embed_fingerprint=?
 +          GROUP BY hash HAVING count(*)>=max(total_chunks)) v ON v.hash=d.hash
 +        WHERE d.active=1 AND v.hash IS NULL ${questionArchiveFilter()} ${collectionFilter}
 +        GROUP BY d.hash
-+        ORDER BY tier, EXISTS (SELECT 1 FROM remnic_embed_parts s WHERE s.hash=d.hash), min(d.id)
++        ORDER BY ${order}
 +        LIMIT 33
 +      ) SELECT pending.*, length(CAST(c.doc AS BLOB)) bytes FROM pending JOIN content c ON c.hash=pending.hash
-+      ORDER BY tier, EXISTS (SELECT 1 FROM remnic_embed_parts s WHERE s.hash=pending.hash), path`)
++      ORDER BY ${order}`)
 +        .all(model, fingerprint, model, fingerprint, ...(collection ? [collection] : [])) as (PendingEmbeddingDoc & { tier: number })[];
-+      return slice === 'fresh' ? rows.filter(row => row.tier === 0) : rows;
++      const selected = slice === 'fresh' ? rows.filter(row => row.tier === 0) : rows;
++      if (selected.length && (resume || db.prepare("SELECT 1 FROM remnic_embed_parts LIMIT 1").get())) {
++        db.prepare("INSERT OR REPLACE INTO store_config(key,value) VALUES (?,?)").run(turnKey, resume ? 'short' : 'resume');
++      }
++      return selected;
 +    }
      const stmt = db.prepare(`
        SELECT d.hash, MIN(d.path) as path, length(CAST(c.doc AS BLOB)) as bytes
-@@ -2660,4 +2752,40 @@ function getPendingEmbeddingDocs(db: Database, collection?: string, model: strin
+@@ -2660,4 +2769,40 @@ function getPendingEmbeddingDocs(db: Database, collection?: string, model: strin
  }
 
 +// A slow document must not pin the writer. Keep partial vectors out of search until the whole plan is durable.
@@ -201,7 +218,7 @@ index 462b3b8..6e7c085 100644
 +
  function buildEmbeddingBatches(
    docs: PendingEmbeddingDoc[],
-@@ -2801,5 +2929,13 @@ async function embedWithIndexLockHeld(
+@@ -2801,5 +2946,13 @@ async function embedWithIndexLockHeld(
 
    const chunksCopied = copyVectorsToNewCollections(db, options?.collection).copied;
 -  const docsToEmbed = getPendingEmbeddingDocs(db, options?.collection, model);
@@ -216,7 +233,7 @@ index 462b3b8..6e7c085 100644
 +  };
 
    if (docsToEmbed.length === 0) {
-@@ -2819,4 +2955,9 @@ async function embedWithIndexLockHeld(
+@@ -2819,4 +2972,9 @@ async function embedWithIndexLockHeld(
      let totalChunks = 0;
      let vectorTableInitialized = false;
 +    const ensureDimensions = (length: number) => {
@@ -226,7 +243,7 @@ index 462b3b8..6e7c085 100644
 +    };
      const BATCH_SIZE = 32;
      const RETRY_AFTER_SUCCESSFUL_CHUNKS = 64;
-@@ -2876,5 +3017,6 @@ async function embedWithIndexLockHeld(
+@@ -2876,5 +3034,6 @@ async function embedWithIndexLockHeld(
          }
          assertNoForeignTransaction();
 -        insertEmbedding(db, chunk.hash, chunk.seq, chunk.pos, new Float32Array(result.embedding), model, now, chunk.expectedTotalChunks, fingerprint);
@@ -234,7 +251,7 @@ index 462b3b8..6e7c085 100644
 +        storeChunk(chunk, new Float32Array(result.embedding));
          chunksEmbedded++;
          successesSinceRetry++;
-@@ -2914,9 +3056,10 @@ async function embedWithIndexLockHeld(
+@@ -2914,9 +3073,10 @@ async function embedWithIndexLockHeld(
 
        const batchDocs = getEmbeddingDocsForBatch(db, batchMeta);
 -      const batchChunks: ChunkItem[] = [];
@@ -246,14 +263,14 @@ index 462b3b8..6e7c085 100644
 +        if (slice && batchChunks.length >= 32) break;
          if (!doc.body.trim()) continue;
 
-@@ -2931,4 +3074,6 @@ async function embedWithIndexLockHeld(
+@@ -2931,4 +3091,6 @@ async function embedWithIndexLockHeld(
          );
 
 +        if (slice) session.signal.throwIfAborted();
 +        if (slice && batchChunks.length && batchChunks.length + chunks.length > 32) break;
          for (let seq = 0; seq < chunks.length; seq++) {
            batchChunks.push({
-@@ -2947,4 +3092,14 @@ async function embedWithIndexLockHeld(
+@@ -2947,4 +3109,14 @@ async function embedWithIndexLockHeld(
        }
 
 +      if (slice && batchChunks.length > 32) {
@@ -268,14 +285,14 @@ index 462b3b8..6e7c085 100644
 +      }
        totalChunks += batchChunks.length;
 
-@@ -2955,5 +3110,5 @@ async function embedWithIndexLockHeld(
+@@ -2955,5 +3127,5 @@ async function embedWithIndexLockHeld(
        }
 
 -      if (!vectorTableInitialized) {
 +      if (!slice && !vectorTableInitialized) {
          const firstChunk = batchChunks[0]!;
          const firstText = formatDocForEmbedding(firstChunk.text, firstChunk.title, embedModelUri);
-@@ -2962,6 +3117,5 @@ async function embedWithIndexLockHeld(
+@@ -2962,6 +3134,5 @@ async function embedWithIndexLockHeld(
            throw new Error("Failed to get embedding dimensions from first chunk");
          }
 -        store.ensureVecTable(firstResult.embedding.length);
@@ -283,7 +300,7 @@ index 462b3b8..6e7c085 100644
 +        ensureDimensions(firstResult.embedding.length);
        }
 
-@@ -2999,4 +3153,9 @@ async function embedWithIndexLockHeld(
+@@ -2999,4 +3170,9 @@ async function embedWithIndexLockHeld(
            // transaction this writer opens must be its own.
            assertNoForeignTransaction();
 +          // One-shot slices would otherwise pay for an extra dimension probe on every invocation.
@@ -293,14 +310,14 @@ index 462b3b8..6e7c085 100644
 +          }
            const stored: ChunkItem[] = [];
            const unembedded: ChunkItem[] = [];
-@@ -3006,5 +3165,5 @@ async function embedWithIndexLockHeld(
+@@ -3006,5 +3182,5 @@ async function embedWithIndexLockHeld(
                const embedding = embeddings[i];
                if (embedding) {
 -                insertEmbedding(db, chunk.hash, chunk.seq, chunk.pos, new Float32Array(embedding.embedding), model, now, chunk.expectedTotalChunks, fingerprint);
 +                storeChunk(chunk, new Float32Array(embedding.embedding));
                  stored.push(chunk);
                } else {
-@@ -3063,8 +3222,16 @@ async function embedWithIndexLockHeld(
+@@ -3063,8 +3239,16 @@ async function embedWithIndexLockHeld(
        await retryFailedChunks(true);
 
 +      if (stage) {
@@ -317,7 +334,7 @@ index 462b3b8..6e7c085 100644
 +      }
 
        bytesProcessed += batchBytes;
-@@ -3076,5 +3243,6 @@ async function embedWithIndexLockHeld(
+@@ -3076,5 +3260,6 @@ async function embedWithIndexLockHeld(
 
    return {
 -    docsProcessed: totalDocs,
@@ -325,7 +342,7 @@ index 462b3b8..6e7c085 100644
 +    ...(slice ? { more: completed < pending.length } : {}),
      chunksEmbedded: result.chunksEmbedded,
      chunksCopied,
-@@ -5795,6 +5963,8 @@ export function clearAllEmbeddings(db: Database, collection?: string): void {
+@@ -5795,6 +5980,8 @@ export function clearAllEmbeddings(db: Database, collection?: string): void {
  /** The clear itself; clearAllEmbeddings() owns the index lock. */
  function clearEmbeddingsWithIndexLockHeld(db: Database, collection?: string): void {
 +  const staged = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='remnic_embed_parts'").get();
@@ -334,14 +351,14 @@ index 462b3b8..6e7c085 100644
 +      if (staged) db.exec(`DELETE FROM remnic_embed_parts`);
        db.exec(`DELETE FROM content_vectors`);
        dropVectorIndex(db);
-@@ -5825,4 +5995,5 @@ function clearEmbeddingsWithIndexLockHeld(db: Database, collection?: string): vo
+@@ -5825,4 +6012,5 @@ function clearEmbeddingsWithIndexLockHeld(db: Database, collection?: string): vo
      }
 
 +    if (staged) db.prepare(`DELETE FROM remnic_embed_parts WHERE hash IN (${exclusiveHashesQuery})`).run(collection);
      db.prepare(`
        DELETE FROM content_vectors
 diff --git a/test/store.test.ts b/test/store.test.ts
-index 7502c13..97fb44d 100644
+index 7502c13..658ac06 100644
 --- a/test/store.test.ts
 +++ b/test/store.test.ts
 @@ -67,4 +67,5 @@ import {
@@ -350,7 +367,7 @@ index 7502c13..97fb44d 100644
 +  seedRemnicEmbedPriority,
    getHybridRrfWeights,
    _resetProductionModeForTesting,
-@@ -5601,4 +5602,146 @@ describe("Embedding batching", () => {
+@@ -5601,4 +5602,197 @@ describe("Embedding batching", () => {
    }
 
 +  test("Remnic slices prioritize real writes and defer only proven projection changes", async () => {
@@ -438,6 +455,57 @@ index 7502c13..97fb44d 100644
 +      if (previous === undefined) delete process.env.REMNIC_QMD_STABLE_LIFECYCLE;
 +      else process.env.REMNIC_QMD_STABLE_LIFECYCLE = previous;
 +      setDefaultLlamaCpp(null);
++      await cleanupTestDb(store);
++    }
++  });
++
++  test("Remnic slices pick a small fresh write beyond the first candidate window", async () => {
++    const store = await createTestStore();
++    const fake = createFakeEmbedLlm();
++    store.llm = fake as any;
++    try {
++      await generateEmbeddings(store, { remnicSlice: 'fresh' });
++      for (let i = 0; i < 34; i++) {
++        await insertTestDocument(store.db, 'docs', { name: `a-${i}`, body: `older fresh document ${i}` });
++      }
++      await insertTestDocument(store.db, 'docs', { name: 'zzz', body: 'small fresh' });
++      store.db.exec('INSERT INTO remnic_embed_priority SELECT id,hash,NULL,NULL FROM documents');
++      expect(await generateEmbeddings(store, { remnicSlice: 'fresh' })).toMatchObject({ docsProcessed: 32, more: true });
++      expect(fake.embedBatchCalls.flat()[0]).toContain('small fresh');
++    } finally {
++      await cleanupTestDb(store);
++    }
++  });
++
++  test("Remnic slices alternate fresh writes and least recently served checkpoints across reopen", async () => {
++    let store = await createTestStore();
++    const fake = createFakeEmbedLlm();
++    const slice = () => generateEmbeddings(store, { collection: 'docs', remnicSlice: 'fresh' });
++    const add = async (name: string, body: string) => {
++      const id = await insertTestDocument(store.db, 'docs', { name, body });
++      store.db.prepare('INSERT INTO remnic_embed_priority VALUES (?,?,NULL,NULL)').run(id, await hashContent(body));
++    };
++    store.llm = fake as any;
++    try {
++      await slice();
++      const body = 'a real paragraph. '.repeat(90000);
++      await add('aaa', body);
++      await add('bbb', body + ' end');
++      for (let i = 0; i < 2; i++) expect(await slice()).toMatchObject({ docsProcessed: 0, chunksEmbedded: 32 });
++      const counts = () => store.db.prepare('SELECT count(*) n FROM remnic_embed_parts GROUP BY hash ORDER BY n').all();
++      expect(counts()).toEqual([{ n: 32 }, { n: 32 }]);
++      for (let i = 0; i < 4; i++) {
++        await add(`small-${i}`, `fresh ${i}`);
++        const path = store.dbPath;
++        store.close();
++        store = createStore(path);
++        store.llm = fake as any;
++        expect((await slice()).more).toBe(true);
++      }
++      expect(counts()).toEqual([{ n: 64 }, { n: 64 }]);
++      expect(store.db.prepare('SELECT count(*) n FROM content_vectors').get()).toEqual({ n: 4 });
++      expect(store.getHashesNeedingEmbedding()).toBe(2);
++    } finally {
 +      await cleanupTestDb(store);
 +    }
 +  });

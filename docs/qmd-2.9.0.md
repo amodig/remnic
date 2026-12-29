@@ -135,9 +135,11 @@ Check `remnic qmd status` for `fresh-first=true` before enabling a paired build.
 The daemon requests `REMNIC_QMD_EMBED_SLICE=fresh` after a write and
 `background` during maintenance. Each invocation embeds at most 32 chunks.
 Between invocations the writer yields to reads, updates and fresh work.
-Ordinary pending hashes precede proven projection-only migrations. Unfinished
-large documents resume from private SQLite staging rows; these are not
-searchable and do not count as complete. Direct `qmd embed` remains a full pass.
+Within the fresh tier, smaller writes go first. When checkpoints exist, slices
+alternate between unstarted work and the least recently served checkpoint
+in the highest eligible tier. The turn survives CLI restarts. Ordinary pending
+hashes still precede proven projection-only migrations. Staged chunks are
+not searchable until the document is complete. Direct `qmd embed` remains a full pass.
 
 New indexing records priority automatically. Existing unclassified hashes
 remain ordinary work. To classify an existing backlog, stop writers first,
