@@ -94,25 +94,36 @@ interface Candidates {
   source: "hot_qmd" | "qmd_cache" | "local_fts5" | "local_lexical";
 }
 
+interface ProjectionMatches {
+  paths: string[];
+  stale: boolean;
+}
+
 /**
  * The projection supplies paths only. A busy writer or an older schema must not block recall,
  * so a lock is waited out between tries, never inside one, and only for a moment.
  */
-async function projectedPaths(dir: string, query: RecallSearchQuery, corpusVersion: number, signal: AbortSignal): Promise<string[]> {
+async function projectedPaths(dir: string, query: RecallSearchQuery, corpusVersion: number, signal: AbortSignal): Promise<ProjectionMatches> {
   for (const waitMs of LOCKED_PROJECTION_WAITS_MS) {
-    const paths = searchProjection(dir, query, corpusVersion);
+    const paths = readProjection(dir, query, corpusVersion);
     if (paths) return paths;
     await sleepAbortable(waitMs, signal);
   }
-  const paths = searchProjection(dir, query, corpusVersion);
+  const paths = readProjection(dir, query, corpusVersion);
   if (!paths) log.debug("Recall projection stayed locked, using the local window");
-  return paths ?? [];
+  return paths ?? { paths: [], stale: false };
 }
 
 /** Null when another connection has the projection locked. Every other failure is an empty result. */
 export function searchProjection(dir: string, query: RecallSearchQuery, corpusVersion?: number): string[] | null {
+  const matches = readProjection(dir, query, corpusVersion);
+  return matches?.stale ? [] : matches?.paths ?? null;
+}
+
+function readProjection(dir: string, query: RecallSearchQuery, corpusVersion?: number): ProjectionMatches | null {
+  const empty = { paths: [], stale: false };
   const db = openProjectionReadonly(dir);
-  if (!db) return [];
+  if (!db) return empty;
   try {
     db.pragma("busy_timeout = 0");
     // A projection built before the FTS migration has no recall_fts table; fall through to the
@@ -120,9 +131,13 @@ export function searchProjection(dir: string, query: RecallSearchQuery, corpusVe
     const hasFts = db
       .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='recall_fts'")
       .get();
-    if (!hasFts) return [];
-    // Only a complete, current projection may suppress the live filesystem window.
-    if (corpusVersion !== undefined && !db.prepare("SELECT 1 FROM meta WHERE key = 'recallCorpusVersion' AND value = ?").get(String(corpusVersion))) return [];
+    if (!hasFts) return empty;
+    let stale = false;
+    if (corpusVersion !== undefined) {
+      const stamp = db.prepare<[], { value: string }>("SELECT value FROM meta WHERE key = 'recallCorpusVersion'").get();
+      if (!stamp) return empty;
+      stale = stamp.value !== String(corpusVersion);
+    }
     const search = db.prepare<[string, number], { path_rel: string }>(`
       SELECT m.path_rel FROM recall_fts f JOIN memory_current m ON m.rowid = f.rowid
       WHERE recall_fts MATCH ? AND m.path_valid = 1 AND m.private_record = 0 ORDER BY f.rank LIMIT ?
@@ -137,16 +152,17 @@ export function searchProjection(dir: string, query: RecallSearchQuery, corpusVe
       if (!matches.length && groups.length > 1) matches = search.all(groups.join(" OR "), MAX_LOCAL_CANDIDATES);
       rows.push(...matches);
     }
-    if (rows.length === 0) return [];
+    if (rows.length === 0) return empty;
     const resolvePath = createProjectedPathResolver(dir);
-    return [...new Set(rows.map(row => row.path_rel))].slice(0, MAX_LOCAL_CANDIDATES)
+    const paths = [...new Set(rows.map(row => row.path_rel))].slice(0, MAX_LOCAL_CANDIDATES)
       .filter(relative => resolvePath(relative) !== null)
       .map(relative => path.resolve(dir, relative));
+    return { paths, stale };
   } catch (error) {
     // SQLITE_BUSY, or SQLITE_BUSY_RECOVERY while another connection sets up the WAL.
     if (error instanceof Error && "code" in error && String(error.code).startsWith("SQLITE_BUSY")) return null;
     log.debug(`Recall projection unavailable, using the local window: ${error}`);
-    return [];
+    return empty;
   } finally {
     db.close();
   }
@@ -165,7 +181,8 @@ async function localCandidates(
       && (!prefilter?.candidatePaths || prefilter.candidatePaths.has(file))
       && !isGenericRecallExcludedPath(file, deps.config, "filesystem");
     const version = storage.getMemoryCorpusVersion();
-    const projected = (await projectedPaths(storage.dir, query, version, signal)).filter(allowed);
+    const projection = await projectedPaths(storage.dir, query, version, signal);
+    const projected = projection.paths.filter(allowed);
     throwIfAborted(signal);
     // A broad OR page can cancel QMD before it returns the selective seeds.
     // Rank them together, reserving half the window for unrestricted hits.
@@ -194,7 +211,8 @@ async function localCandidates(
       }
       return admitInteractiveRows(deps, plan, rows.sort((a, b) => b.score - a.score), signal);
     };
-    if (paths.length) {
+    const supplement = projection.stale && projected.length > 0;
+    if (paths.length && !supplement) {
       const rows = await admit(await Promise.all(paths.map(file => storage.readMemoryByPath(file))));
       if (rows.length && storage.getMemoryCorpusVersion() === version) {
         return { rows, indexed: rows.some(row => projected.includes(row.path)) };
@@ -202,7 +220,20 @@ async function localCandidates(
     }
     // FTS indexes previews only; rejected hits must not hide a match deeper in a live file.
     const window = await storage.readMemoriesWindow({ maxMemories: MAX_LOCAL_CANDIDATES, abortSignal: signal });
-    if (window.truncated) localFailure ??= "candidate_limit";
+    if (window.truncated) {
+      localFailure ??= "candidate_limit";
+      // An older index can suggest paths beyond the window, never replace it. Score live files
+      // together so a new match wins ties and a weak recent match cannot hide an older one.
+      if (supplement) {
+        throwIfAborted(signal);
+        const hints = paths.filter(file => !window.filePaths.includes(file));
+        const extra = await Promise.all(hints.map(file => storage.readMemoryByPath(file)));
+        const rows = await admit([...window.memories, ...extra]);
+        const indexed = rows.some((row, i) =>
+          i < plan.recallResultLimit && hints.includes(row.path) && projected.includes(row.path));
+        return { rows, indexed };
+      }
+    }
     return { rows: await admit(window.memories), indexed: false };
   };
   const groups = await Promise.all(plan.recallNamespaces.map(namespace =>

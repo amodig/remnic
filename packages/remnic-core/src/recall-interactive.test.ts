@@ -682,6 +682,32 @@ test("interactive FTS tracks creations and replacements but never bridges a miss
   assert.ok((await recall("Aquamarine")).result.sourcesUsed.includes("local_lexical"));
 });
 
+test("after a corpus version gap, older FTS paths supplement but never replace the live window", async t => {
+  const { memoryDir, orchestrator, id, otherId, recall } = await fixture(t);
+  const { storage } = orchestrator;
+  orchestrator.qmd.isAvailable = () => false;
+  for (let i = 0; i < 50; i++) await storage.writeMemory("fact", `Warehouse aisle ${i} has ${i + 1} crates.`);
+  await rebuildMemoryProjection({ memoryDir, storage, dryRun: false });
+  const peer = new StorageManager(memoryDir);
+  peer.invalidateAllMemoriesCacheForDir();
+  assert.ok(await peer.updateMemory(id, "Citrine launch port is 9123."));
+  const retired = await peer.getMemoryById(otherId);
+  assert.ok(retired);
+  await peer.writeMemoryFrontmatter(retired, { status: "superseded", supersededBy: id });
+  const fresh = await peer.writeMemory("fact", "Aster launch port is 7123.");
+
+  const older = await recall("Citrine");
+  assert.deepEqual(older.result.memoryIds, [id]);
+  assert.ok(older.result.sourcesUsed.includes("local_fts5"));
+  assert.match(older.result.context, /9123/);
+  assert.doesNotMatch(older.result.context, /8312/);
+  assert.deepEqual((await recall("Citrine launch port")).result.memoryIds, [id]);
+  const newer = await recall("Aster launch port");
+  assert.deepEqual(newer.result.memoryIds, [fresh.id]);
+  assert.ok(newer.result.sourcesUsed.includes("local_lexical"));
+  assert.deepEqual((await recall("badgers")).result.memoryIds, []);
+});
+
 test("a last request during cooldown schedules one repair and disposal cancels it", async t => {
   const { memoryDir, orchestrator } = await fixture(t);
   const { storage, config } = orchestrator;
