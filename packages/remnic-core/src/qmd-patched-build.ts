@@ -75,7 +75,7 @@ export interface QmdPatchMarkers {
   stableLifecycle: boolean;
   /** Scoped FTS probes matching rowids and result metadata uses collection/path keys. */
   lexicalJoin: boolean;
-  /** Both the queue and CLI slice protocol are present. */
+  /** The queue, fair checkpoint scheduler and CLI slice protocol are present. */
   freshFirst: boolean;
   /** Updates batch stale vectors and defer content cleanup across collections. */
   boundedCleanup: boolean;
@@ -246,7 +246,8 @@ async function readMarkers(packageDir: string): Promise<QmdPatchMarkers | null> 
     cancelCursor: llmJs.includes(MARKER_STRINGS.cancelCursor.needle),
     questionArchives: storeJs.includes(MARKER_STRINGS.questionArchives.needle),
     stableLifecycle: storeJs.includes(MARKER_STRINGS.stableLifecycle.needle) && cliJs.includes(MARKER_STRINGS.stableLifecycle.needle),
-    freshFirst: storeJs.includes(MARKER_STRINGS.freshFirst.needle) && cliJs.includes("QMD_EMBED_SLICE "),
+    freshFirst: storeJs.includes(MARKER_STRINGS.freshFirst.needle) &&
+      storeJs.includes("remnic_resume_turn:") && cliJs.includes("QMD_EMBED_SLICE "),
     boundedCleanup: storeJs.includes(MARKER_STRINGS.boundedCleanup.needle) && cliJs.includes("remnicCleanupRows"),
     lexicalJoin: storeJs.includes(MARKER_STRINGS.lexicalJoin.needle) &&
       (await readFile(path.join(packageDir, METADATA_MARKER.file), "utf8").catch(() => "")).includes(METADATA_MARKER.needle),
