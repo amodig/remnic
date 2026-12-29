@@ -236,8 +236,8 @@ export class EmbeddingFallback {
    * The index on disk when no configured provider matches it, else null. Needs
    * no network call, so callers ask before they embed anything.
    */
-  private async incompatibleIndex(provider: ProviderConfig): Promise<EmbeddingIndexIdentity | null> {
-    const existing = await this.readIndexIdentityFromDisk();
+  private async incompatibleIndex(provider: ProviderConfig, snapshot?: EmbeddingIndexIdentity): Promise<EmbeddingIndexIdentity | null> {
+    const existing = snapshot ?? await this.readIndexIdentityFromDisk();
     if (!existing || sameIndexIdentity(existing, provider)) return null;
     return (await this.resolveFallbackProviderForIndexIdentity(existing)) ? null : existing;
   }
@@ -523,7 +523,8 @@ export class EmbeddingFallback {
     if (!provider) return;
     // An unreadable index is left to the mutation below, which records the
     // failure and fails closed.
-    const incompatible = await this.incompatibleIndex(provider).catch(() => null);
+    const legacy = await this.store.legacyMutationSnapshot().catch(() => undefined);
+    const incompatible = await this.incompatibleIndex(provider, legacy?.file).catch(() => null);
     if (incompatible && !canReplaceIndexIdentity(incompatible, provider)) {
       log.debug(
         `embedding fallback index update skipped: ${provider.type}/${provider.model} would replace existing ${incompatible.provider}/${incompatible.model} index`,
@@ -543,7 +544,10 @@ export class EmbeddingFallback {
 
     await this.enqueueIndexMutation(memoryId, async (untouched) => {
       try {
-        const existing = await this.loadIndex(result.provider, "mutation");
+        // A peer may have published while the provider was working. Recheck under the generation lock.
+        const existing = legacy && legacy.stamp === await this.store.identityStamp()
+          ? legacy.file
+          : await this.loadIndex(result.provider, "mutation");
         const matches = sameIndexIdentity(existing, result.provider);
         if (!matches && !canReplaceIndexIdentity(existing, result.provider)) {
           log.debug(

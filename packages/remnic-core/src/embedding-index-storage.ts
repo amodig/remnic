@@ -576,7 +576,7 @@ export class EmbeddingIndexFileStore {
     if (layout === "empty") return "empty";
     const sharded = layout === "sharded";
     const target = sharded ? this.shardDir : this.indexPath;
-    const info = await (sharded ? lstat(target) : stat(target)).catch((err) => {
+    const info = await lstat(target, { bigint: true }).catch((err) => {
       // SAFETY: only the errno code is inspected; any other rejection shape rethrows uninterpreted.
       if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
       throw new EmbeddingIndexStorageError(
@@ -587,8 +587,15 @@ export class EmbeddingIndexFileStore {
     const marker = await this.readGenerationMarker();
     // Never let an interrupted publication produce a reusable stamp.
     if (marker === GENERATION_MARKER_IN_FLIGHT) return `gen:${randomUUID()}`;
-    const source = marker ? `gen:${marker}` : sharded ? "shard" : "legacy";
-    return `${source}:${info.ino}:${info.mtimeMs}`;
+    return `${layout}:${marker ?? ""}:${info.dev}:${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs}`;
+  }
+
+  /** The legacy provider probe already parses the whole file. Keep it private to this write. */
+  async legacyMutationSnapshot() {
+    const stamp = await this.identityStamp();
+    if (!stamp.startsWith("legacy:")) return;
+    const read = await this.readLegacy(true);
+    if (read.outcome === "ok") return { stamp, file: read.file };
   }
 
   /** Under the generation lock, detect edits that leave the directory stamp unchanged. */
