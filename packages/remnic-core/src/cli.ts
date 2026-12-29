@@ -17,6 +17,7 @@ import { utcDayRange } from "./transcript.js";
 import { padEndDisplay, truncateGraphemeSafe } from "./whitespace.js";
 import { isMacOsReplicationJunkBasename } from "./utils/macos-replication-junk.js";
 import { parseBindPort, parseDashboardPort, parsePositiveIntFlag } from "./cli/serve-flags.js";
+import { normalizeAggressiveBody } from "./cli/dedupe-body.js";
 import { runWearablesCliCommand } from "./wearables/cli.js";
 import { registerMeetingsCommands } from "./cli/meetings-commands.js"; import { registerDeepRecallCommands } from "./cli/deep-recall-commands.js"; import { registerRecallNavigationCommands } from "./cli/recall-navigation-commands.js"; import { registerMemoryBrowseCommands } from "./cli/memory-browse-commands.js"; import { registerQuestionsCommands } from "./cli/questions-commands.js";
 import { registerExportOkfCommand, registerOkfCommands } from "./cli/okf-commands.js";
@@ -433,17 +434,6 @@ function buildDedupePlan(
   }
 
   return { groups, duplicates, keepPaths, deletePaths };
-}
-
-function normalizeAggressiveBody(content: string): string {
-  return content
-    .normalize("NFKC")
-    .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
-    .replace(/[`*_~>#-]+/g, " ")
-    .replace(/[^\p{L}\p{N}\s]/gu, " ")
-    .replace(/\s+/g, " ")
-    .trim()
-    .toLowerCase();
 }
 
 export function planExactDuplicateDeletions(memories: DedupeCandidate[]): ExactDedupePlan {

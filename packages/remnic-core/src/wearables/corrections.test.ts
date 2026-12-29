@@ -52,6 +52,21 @@ test("regex rules work and case sensitivity is honored", () => {
   assert.equal(result.text, "color Colour");
 });
 
+test("regex corrections handle nested repetition without backtracking and keep replacements literal", () => {
+  const rules = compiled([{ match: "(ab+)+c", replace: "$1", regex: true }]);
+  const prefix = "ab".repeat(20_000);
+  assert.deepEqual(applyCorrections(`${prefix}! ABC abbc`, rules, "bee"), {
+    text: `${prefix}! $1 $1`,
+    applied: 2,
+  });
+});
+
+test("unsupported correction expressions never fall back to JavaScript regexes", () => {
+  for (const match of ["(?=word)word", "(word)\\1"]) {
+    assert.throws(() => compiled([{ match, replace: "x", regex: true }]), /not a valid regular expression/);
+  }
+});
+
 test("rules scoped to sources skip other sources", () => {
   const rules = compiled([
     { match: "panda", replace: "Pendant", sources: ["limitless"] },

@@ -49,7 +49,10 @@ pull → off-the-record elision → cleanup → redaction → corrections
    (`wearables.offTheRecordEnabled`).
 4. **Corrections** — your personal fix-ups for words ASR keeps getting
    wrong (product names, people, jargon). Rules come from config and
-   from `remnic wearables corrections add`.
+   from `remnic wearables corrections add`. Matches are literal by default.
+   `--regex` (or `regex: true`) uses RE2JS. Rewrite lookarounds and
+   backreferences in existing rules before upgrading: unsupported patterns
+   fail validation rather than silently changing the transcript.
 
    Location fill (opt-in, issue #2925): after cleanup, a conversation whose
    provider supplied no `location` may get the matched dominant-overlap place
