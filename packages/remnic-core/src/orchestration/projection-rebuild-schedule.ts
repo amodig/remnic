@@ -20,10 +20,9 @@
  * `projectionRebuildEnabled` gates it (via the lifecycle capabilities
  * resolver, default true); `projectionRebuildIntervalMs` is the cadence.
  *
- * Skipped when the projection was rebuilt within the interval. The freshness
- * check reads the on-disk `rebuiltAt` meta (not just an in-process timestamp)
- * so a daemon restart or an operator's cron `remnic rebuild-memory-projection`
- * both suppress a redundant rebuild. On a real rebuild it logs the lag it just
+ * A recent rebuild suppresses another unless incremental FTS maintenance missed
+ * a corpus version. Check on disk so CLI rebuilds count too. Back off repeated
+ * repairs when writers outpace replay. On a real rebuild it logs the lag it just
  * cured (age of the projection before the rebuild) plus the fresh row counts,
  * so operators can see the projection was drifting. Failures are non-fatal
  * and leave the throttle un-advanced to retry.
@@ -46,7 +45,7 @@ import {
   type RebuildMemoryProjectionOptions,
 } from "../maintenance/rebuild-memory-projection.js";
 import { PROJECTION_REBUILD_RUNNER_FLAG } from "../maintenance/rebuild-memory-projection-runner.js";
-import { readProjectionRebuiltAt } from "../maintenance/projection-support.js";
+import { readProjectionFreshness } from "../maintenance/projection-support.js";
 import { DEFAULT_PROJECTION_REBUILD_HEAP_USAGE_LIMIT } from "../projection-rebuild-config.js";
 import { fullCorpusHeapPressure, type HeapLimitStatistics } from "./full-corpus-heap-guard.js";
 
@@ -55,6 +54,8 @@ type InjectedStorage = NonNullable<RebuildMemoryProjectionOptions["storage"]>;
 export interface ProjectionRebuildScheduleState {
   inFlight: boolean;
   lastRebuildAtMs: number;
+  nextCheckAtMs?: number;
+  repairDelayMs?: number;
   /** Timestamp of the most recent FAILURE; gates a short retry backoff that is
    * separate from the success interval so a transient cause (e.g. a locked
    * secure store) retries promptly once cleared instead of waiting a full
@@ -312,18 +313,23 @@ export async function maybeRebuildMemoryProjectionScheduled(opts: {
   if (state.inFlight) return;
   const intervalMs = config.projectionRebuildIntervalMs;
   const now = Date.now();
-  if (now - state.lastRebuildAtMs < intervalMs) return;
+  const recent = now - state.lastRebuildAtMs < intervalMs;
+  if (recent && now < (state.nextCheckAtMs ?? 0)) return;
   if (now - state.lastFailureAtMs < FAILURE_RETRY_BACKOFF_MS) return;
 
   const rootStorage = opts.getStorage?.();
   const memoryDir = rootStorage ? rootStorage.dir : config.memoryDir;
 
   // On-disk freshness check: survives restarts and cross-process CLI rebuilds.
-  const rebuiltAt = readProjectionRebuiltAt(memoryDir);
-  const rebuiltAtMs = rebuiltAt ? Date.parse(rebuiltAt) : Number.NaN;
-  if (Number.isFinite(rebuiltAtMs) && now - rebuiltAtMs < intervalMs) {
-    // Fresh already — adopt its timestamp so the next pass short-circuits on
-    // the cheap in-process guard without re-opening the projection each time.
+  const meta = readProjectionFreshness(memoryDir);
+  state.nextCheckAtMs = now + FAILURE_RETRY_BACKOFF_MS;
+  if (!meta && recent) return; // A busy reader is not evidence of version drift.
+  const rebuiltAtMs = meta ? Date.parse(meta.rebuiltAt) : Number.NaN;
+  const version = rootStorage?.getMemoryCorpusVersion?.();
+  const earlyRepair = now - rebuiltAtMs < intervalMs;
+  if (earlyRepair && (version === undefined || meta?.version === String(version)
+      || now - rebuiltAtMs < FAILURE_RETRY_BACKOFF_MS)) {
+    state.repairDelayMs = undefined;
     state.lastRebuildAtMs = rebuiltAtMs;
     return;
   }
@@ -364,6 +370,11 @@ export async function maybeRebuildMemoryProjectionScheduled(opts: {
         owner: state,
       });
     state.lastRebuildAtMs = Date.now();
+    // Repeated gaps must not create a full backup on every maintenance tick.
+    state.repairDelayMs = earlyRepair
+      ? Math.min(intervalMs, (state.repairDelayMs ?? FAILURE_RETRY_BACKOFF_MS) * 2)
+      : FAILURE_RETRY_BACKOFF_MS;
+    state.nextCheckAtMs = state.lastRebuildAtMs + state.repairDelayMs;
     const lag = Number.isFinite(rebuiltAtMs)
       ? `${Math.max(0, Math.round((now - rebuiltAtMs) / 60_000))}m stale`
       : "never previously built";

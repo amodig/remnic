@@ -518,8 +518,8 @@ async function loadAuthoritativeProjectionSnapshot(options: {
   skippedBlankIdTimelineEvents: SkippedBlankIdTimelineEvent[];
 }> {
   const storage = assertInjectedStorageRooted("rebuildMemoryProjection", options.memoryDir, options.storage) ?? new StorageManager(options.memoryDir);
-  // Read from disk and pin the version before scanning so concurrent writes invalidate FTS.
-  storage.invalidateAllMemoriesCacheForDir({ indexedText: false });
+  // Raw-free reads already bypass the caches. Verification must not invalidate the index it checks.
+  if (options.retainRaw) storage.invalidateAllMemoriesCacheForDir({ indexedText: false });
   const corpusVersion = storage.getMemoryCorpusVersion();
   const corpusRead = { retainRaw: options.retainRaw === true, abortSignal: options.signal };
   const hot = await storage.readAllMemories(corpusRead);
@@ -1094,10 +1094,14 @@ async function rebuildProjection(
         backupPath,
         async () => {
           if (replay) {
-            const delta = await replay.changes(options.storage, snapshot.corpusVersion, options.signal);
-            if (delta) {
+            // Catch writes during the walk and SQLite transaction. Continuous churn leaves FTS version-rejected.
+            let version = snapshot.corpusVersion;
+            for (let pass = 0; pass < 3; pass++) {
+              const delta = await replay.changes(options.storage, version, options.signal);
+              if (!delta) break;
               const rows = delta.memories.map(memory => toCurrentStateRow(options.memoryDir, memory));
-              applyRecallPatch(tempPath, options.memoryDir, snapshot.corpusVersion, delta.version, rows);
+              applyRecallPatch(tempPath, options.memoryDir, version, delta.version, rows);
+              version = delta.version;
             }
           }
           await throwIfProjectionRebuildAborted(options.signal);
