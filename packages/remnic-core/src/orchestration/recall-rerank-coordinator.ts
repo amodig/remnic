@@ -20,6 +20,7 @@ import type { PluginConfig, QmdSearchResult, MemoryFile } from "../types.js";
 import type { StorageManager } from "../index.js";
 import { log } from "../logger.js";
 import { deduplicateRecallCandidatesByClaim } from "../recall-claim-dedup.js";
+import { reliableResults } from "../memory-worth.js";
 import {
   applyMemoryWorthFilter,
   buildMemoryWorthCounterMap,
@@ -669,17 +670,16 @@ export class RecallRerankCoordinator {
       typeof limit === "number" && Number.isFinite(limit)
         ? Math.max(0, Math.floor(limit))
         : 0;
+    const pool = Array.isArray(results) ? results : [];
+    const reliable = reliableResults(pool, sectionId === "memories" && caps.recallConfidenceGate);
+    // Keep an all-speculative match distinguishable from no match for the publisher's abstention.
+    const eligible = reliable.length ? reliable : pool;
     // #2859: reconcile pairs before the user cap/MMR so orphan removal
     // happens pre-truncation, never post-cap.
-    const candidates =
-      stateViewActive === true && Array.isArray(results)
-        ? reconcileStateViewPairs(results)
-        : Array.isArray(results)
-          ? results
-          : [];
+    const candidates = stateViewActive === true ? reconcileStateViewPairs(eligible) : eligible;
     let orderedPool: QmdSearchResult[] | undefined;
-    const resolveOrderedPool = (): QmdSearchResult[] => {
-      if (orderedPool) return orderedPool;
+    /** Best first. With `head`, only the first `head` rows are certain to be present; they match the full order. */
+    const orderPool = (head?: number): QmdSearchResult[] => {
       const boosted =
         caps.recallReasoningTraceBoost && typeof retrievalQuery === "string"
           ? applyReasoningTraceBoost(candidates, {
@@ -690,9 +690,14 @@ export class RecallRerankCoordinator {
       const claimDeduped = caps.recallMmr
         ? deduplicateRecallCandidatesByClaim(boosted, {
             preserveTransitions: stateViewActive === true,
+            // MMR reorders only its own window, so the rows after it cannot change the head.
+            limit: head === undefined ? undefined : Math.max(head, this.mmrWindow()),
           }).results
         : boosted;
-      orderedPool = this.applyMmrToQmdResults(sectionId, claimDeduped, caps);
+      return this.applyMmrToQmdResults(sectionId, claimDeduped, caps);
+    };
+    const resolveOrderedPool = (): QmdSearchResult[] => {
+      orderedPool ??= orderPool();
       return orderedPool;
     };
     let appliedCache: QmdSearchResult[] | undefined;
@@ -702,10 +707,12 @@ export class RecallRerankCoordinator {
         appliedCache = [];
         return appliedCache;
       }
-      const ordered = resolveOrderedPool();
-      // #2859: the cap counts complete evidence packets, not rows.
+      // #2859: the cap counts complete evidence packets, not rows. A packet's rows
+      // can sit anywhere in the pool, so the state view needs the full order.
       appliedCache =
-        stateViewActive === true ? capStateViewPackets(ordered, safeLimit) : ordered.slice(0, safeLimit);
+        stateViewActive === true
+          ? capStateViewPackets(resolveOrderedPool(), safeLimit)
+          : (orderedPool ?? orderPool(safeLimit)).slice(0, safeLimit);
       return appliedCache;
     };
 
@@ -744,6 +751,12 @@ export class RecallRerankCoordinator {
     ).appliedResults;
   }
 
+  /** How many leading candidates MMR may reorder. */
+  private mmrWindow(): number {
+    const configured = this.getConfig().recallMmrTopN;
+    return Number.isFinite(configured) ? Math.max(0, Math.floor(configured)) : 40;
+  }
+
   /**
    * Apply Maximal Marginal Relevance to a section's ordered candidate list.
    *
@@ -768,11 +781,7 @@ export class RecallRerankCoordinator {
     // return the upstream candidates unchanged. This keeps read-time
     // behavior symmetric with the write-time semantics parseConfig exposes.
     const config = this.getConfig();
-    const configuredTopN = config.recallMmrTopN;
-    const topN =
-      typeof configuredTopN === "number" && Number.isFinite(configuredTopN)
-        ? Math.max(0, Math.floor(configuredTopN))
-        : 40;
+    const topN = this.mmrWindow();
     if (topN === 0) return results;
     const lambda = config.recallMmrLambda ?? 0.7;
 

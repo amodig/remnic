@@ -46,3 +46,21 @@ test("planAggressiveDuplicateDeletions keeps semantically different entries apar
   assert.deepEqual(plan.keepPaths, []);
   assert.deepEqual(plan.deletePaths, []);
 });
+
+test("aggressive dedupe preserves malformed link text and strips only complete targets", () => {
+  const contents = [
+    "[".repeat(100_000) + "unfinished",
+    "unfinished",
+    "[](keep) [empty]() [outer [label](drop)[next](drop) [broken](keep",
+    "keep empty outer labelnext broken keep",
+    "keep empty outer labelnext broken",
+  ];
+  const plan = planAggressiveDuplicateDeletions(contents.map((content, i) => ({
+    path: `/m/facts/${i}.md`,
+    content,
+    frontmatter: { id: String(i), confidence: 1, updated: "2026-02-24T10:00:00.000Z" },
+  })));
+  assert.equal(plan.groups, 2);
+  assert.equal(plan.duplicates, 2);
+  assert.ok(!plan.deletePaths.includes("/m/facts/4.md"));
+});

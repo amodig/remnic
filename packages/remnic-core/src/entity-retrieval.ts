@@ -1,4 +1,4 @@
-import { resolveNamespaceCapabilities } from "./capabilities.js";
+import { resolveCapabilities, resolveNamespaceCapabilities } from "./capabilities.js";
 import { isAbortError, raceAbort } from "./abort-error.js";
 import { readNativeChunks } from "./entity-recall-reads.js";
 import { renderAuthorityBoundContent } from "./recall-context-composition.js";
@@ -24,9 +24,10 @@ import {
   yieldEntityRecallScanEvery,
 } from "./entity-recall-cancellation.js";
 import { entitySourceIds } from "./storage/entity-listing.js";
-import { linkMemory, mentionSources, replayMentionChanges } from "./entity-mention-delta.js";
+import { linkMemory, linkMemorySnippets, mentionSources, replayMentionChanges } from "./entity-mention-delta.js";
 import { mentionPathHash } from "./entity-mention-epoch.js";
-import { applyCarriedMemorySnippets } from "./entity-mention-carry.js";
+import { applyCarriedMemorySnippets, type CarriedMemorySnippet } from "./entity-mention-carry.js";
+import { ENTITY_ABSTENTION, withReliableClaims } from "./entity-claim-confidence.js";
 import {
   entityMentionCacheGeneration,
   entityMentionPersistedIndexReadable,
@@ -286,12 +287,13 @@ async function resolveEntityIndexStorages(options: BuildEntityRecallSectionOptio
   }
   return storages;
 }
-type CarriedMemorySnippets = Map<string, { memorySnippets: string[]; memorySnippetOrigins?: (string | undefined)[] }>;
+type CarriedMemorySnippets = Map<string, CarriedMemorySnippet>;
 
 function carriedMemorySnippets(index: EntityMentionIndex): CarriedMemorySnippets {
   return new Map(index.entities.map((entry) => [entry.canonicalId, {
     memorySnippets: entry.memorySnippets.slice(),
     memorySnippetOrigins: entry.memorySnippetOrigins?.slice(),
+    memorySnippetConfidences: entry.memorySnippetConfidences?.slice(),
   }]));
 }
 
@@ -370,6 +372,24 @@ function hasFreshNativeExplicitMention(
     ],
   };
   return resolveLanguageIndependentExplicitCandidates(freshNativeIndex, query).length > 0;
+}
+
+/**
+ * The candidates with their memory evidence read again. A drifted index is served
+ * while it rebuilds, and the confidence gate must not judge a claim on old outcomes.
+ */
+async function withCurrentMemorySnippets(
+  candidates: EntityCandidate[],
+  storages: StorageManager[],
+  abortSignal?: AbortSignal,
+): Promise<EntityCandidate[]> {
+  const current = candidates.map((candidate) => ({
+    ...candidate,
+    entry: { ...candidate.entry, memorySnippets: [], memorySnippetOrigins: undefined, memorySnippetConfidences: undefined },
+  }));
+  const memories = await Promise.all(storages.map((storage) => storage.readAllMemories({ abortSignal })));
+  await linkMemorySnippets(new Map(current.map(({ entry }) => [entry.canonicalId, entry])), memories.flat(), compactLine, abortSignal);
+  return current;
 }
 
 async function buildEntityMentionIndex(
@@ -468,47 +488,23 @@ async function buildEntityMentionIndex(
     });
   }
 
-  scanned = 0;
   const pendingSnippetReconcile = carrySnippets
     ? applyCarriedMemorySnippets(entities.values(), carrySnippets)
     : false;
   const links = delta?.links ?? new Map<string, string>();
   const slots = delta?.slots ?? new Map<string, number>();
-  type Source = { slot: number; key?: string };
-  const firstSource = new Map<EntityMentionIndexEntry, Map<string, Source>>();
   if (!carrySnippets) {
-    for (const memory of memories) {
-      scanned += 1;
-      await yieldEntityRecallScanEvery(scanned, abortSignal);
-      const key = sources && storage ? mentionPathHash(storage.dir, memory.path) : undefined;
-      if (sources && key && !delta) {
-        sources.active.delete(key);
-        linkMemory(links, key, memory);
-      }
-      const entry = typeof memory.frontmatter.entityRef === "string" ? entities.get(memory.frontmatter.entityRef) : undefined;
-      if (!entry) continue;
-      const snippet = "snippet" in memory ? memory.snippet : compactLine(memory.content, 180);
-      let seen = firstSource.get(entry);
-      if (!seen) {
-        seen = new Map<string, Source>();
-        firstSource.set(entry, seen);
-      }
-      const duplicate = seen.get(snippet);
-      if (duplicate) {
-        // A merged snippet cannot prove either contributor's origin after a deletion.
-        if (duplicate.key) slots.delete(duplicate.key);
-        // Conflicting provenance is unknown, regardless of contributor order.
-        if (entry.memorySnippetOrigins && entry.memorySnippetOrigins[duplicate.slot] !== memory.frontmatter.origin) {
-          entry.memorySnippetOrigins[duplicate.slot] = undefined;
+    await linkMemorySnippets(entities, memories, compactLine, abortSignal, sources && storage ? {
+      slots,
+      key(memory) {
+        const key = mentionPathHash(storage.dir, memory.path);
+        if (!delta) {
+          sources.active.delete(key);
+          linkMemory(links, key, memory);
         }
-        continue;
-      }
-      const slot = entry.memorySnippets.length;
-      seen.set(snippet, { slot, key });
-      if (key) slots.set(key, slot);
-      entry.memorySnippets.push(snippet);
-      (entry.memorySnippetOrigins ??= []).push(memory.frontmatter.origin);
-    }
+        return key;
+      },
+    } : undefined);
   }
   // Each remaining phase is another synchronous pass over the whole index
   // (alias map, native-chunk merge, sort, two full serializations). Yield between
@@ -1121,9 +1117,24 @@ export async function buildEntityRecallSection(options: BuildEntityRecallSection
   const candidateLimit = queryCandidates.length === 0 && mode === "follow_up"
     ? 1
     : options.maxHints;
-  const rankedCandidates = candidates.slice(0, candidateLimit);
+  const gateClaims = resolveCapabilities(options.config).recallConfidenceGate;
+  const topCandidates = candidates.slice(0, candidateLimit);
+  // Compared with `index`, because a rebuild may have finished since this recall was given the old one.
+  const needsCurrentEvidence = gateClaims && (
+    peekWarmEntityMentionIndex<EntityMentionIndex>(scopeKey, () => entityMentionIdentity(indexStorages)) !== index ||
+    // Older persisted indexes can still have snippets without confidence.
+    topCandidates.some(({ entry }) => entry.memorySnippets.length > 0 &&
+      entry.memorySnippetConfidences?.length !== entry.memorySnippets.length)
+  );
+  const rankedCandidates = needsCurrentEvidence
+    ? await withCurrentMemorySnippets(topCandidates, indexStorages, options.abortSignal)
+    : topCandidates;
   const enriched = await Promise.all(
-    rankedCandidates.map(async (candidate) => {
+    rankedCandidates.map(async (ranked) => {
+      const { entry, abstained } = gateClaims
+        ? withReliableClaims(ranked.entry)
+        : { entry: ranked.entry, abstained: false };
+      const candidate = { ...ranked, entry };
       const requestedSectionKeys = new Set(
         resolveRequestedEntitySectionKeys(
           options.query,
@@ -1142,7 +1153,7 @@ export async function buildEntityRecallSection(options: BuildEntityRecallSection
       return {
         candidate,
         snippets,
-        uncertainty: summarizeUncertainty(snippets),
+        uncertainty: abstained ? ENTITY_ABSTENTION : summarizeUncertainty(snippets),
       };
     }),
   );

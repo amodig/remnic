@@ -4,7 +4,7 @@
 
 The supported install is tag `v2.9.0` =
 `aa247d0ee2e5dc3b83e1270714c0f06ca94e2514` of tobi/qmd plus these patches.
-Apply all eight in the order below:
+Apply all ten in the order below:
 
 - `qmd-2.9.0-stdio-stdout.patch` — keep JSON-RPC on stdout while llama
   initializes (#971). A chunk that starts with `{"jsonrpc":` stays on the
@@ -30,10 +30,19 @@ Apply all eight in the order below:
   after stable lifecycle; the queue uses the same byte projection.
 - `qmd-2.9.0-bounded-cleanup.patch` — use hash lookups for stale vectors,
   batch their removal on Remnic updates and collect unused content once per update.
+- `qmd-2.9.0-search-plan.patch` — builds on the lexical-join patch by fixing
+  the order of the content and metadata joins. Context for a `qmd://` path
+  no longer loads every collection, and local vector search skips the scoped
+  embedding-space scan when the index holds no remote vectors. Adds
+  `test/search-query-plans.test.ts`.
+- `qmd-2.9.0-mmap.patch` — QMD maps the database file into memory, so a vector
+  search no longer copies every vector through 4 KB reads. Same rows, same scores.
+  On a 141,000-document collection the median lex + vec search went from 360 to
+  265 ms. `QMD_SQLITE_MMAP_SIZE=0` turns it off. Adds `test/sqlite-mmap.test.ts`.
 
 Install, backup, and rollback steps are in `docs/qmd-2.9.0.md`.
 
-The same eight files are mirrored at `packages/remnic-core/patches/` —
+The same ten files are mirrored at `packages/remnic-core/patches/` —
 that copy ships inside `@remnic/core` and is what the autopatcher
 (`openclaw engram qmd patch`, doctor, setup, postinstall) applies. Keep
 the two directories byte-identical when a patch changes.

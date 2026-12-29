@@ -17,12 +17,13 @@
 
 import { promises as fsPromises } from "node:fs";
 import * as path from "node:path";
+import { RE2JS } from "re2js";
 
 import type { WearableCorrectionRule } from "./types.js";
 
 export interface CompiledCorrectionRule {
   rule: WearableCorrectionRule;
-  pattern: RegExp;
+  pattern: RegExp | RE2JS;
 }
 
 export interface CorrectionApplication {
@@ -30,7 +31,7 @@ export interface CorrectionApplication {
   applied: number;
 }
 
-/** Hard cap on rule pattern length (bounds hostile/pathological regexes). */
+/** Bound compilation work for both literal and regex rules. */
 const MAX_PATTERN_LENGTH = 256;
 
 function escapeRegExp(value: string): string {
@@ -58,16 +59,11 @@ export function compileCorrectionRule(
   if (typeof rule.replace !== "string") {
     throw new Error(`${label}: replace must be a string`);
   }
-  const flags = rule.caseInsensitive === false ? "g" : "gi";
-  let pattern: RegExp;
+  let pattern: RegExp | RE2JS;
   if (rule.regex === true) {
     try {
-      // Operator-supplied regexes are the documented feature here
-      // (rules live in the operator's own config / state file, never in
-      // request input); the length cap above bounds pathological
-      // patterns. CodeQL js/regex-injection is dismissed by design for
-      // this site.
-      pattern = new RegExp(rule.match, flags);
+      // Never pass operator expressions to the backtracking engine, even on a syntax error.
+      pattern = RE2JS.compile(RE2JS.translateRegExp(rule.match), rule.caseInsensitive === false ? 0 : RE2JS.CASE_INSENSITIVE);
     } catch (err) {
       throw new Error(
         `${label}: match is not a valid regular expression: ${
@@ -82,14 +78,13 @@ export function compileCorrectionRule(
     const escaped = escapeRegExp(rule.match);
     const leading = /^[\p{L}\p{N}_]/u.test(rule.match) ? "\\b" : "";
     const trailing = /[\p{L}\p{N}_]$/u.test(rule.match) ? "\\b" : "";
-    pattern = new RegExp(`${leading}${escaped}${trailing}`, flags);
+    pattern = new RegExp(`${leading}${escaped}${trailing}`, rule.caseInsensitive === false ? "g" : "gi");
   }
   if (pattern.test("")) {
     throw new Error(
       `${label}: pattern matches the empty string and would corrupt every transcript`,
     );
   }
-  pattern.lastIndex = 0;
   return { rule, pattern };
 }
 
@@ -119,12 +114,12 @@ export function applyCorrections(
     ) {
       continue;
     }
-    pattern.lastIndex = 0;
-    result = result.replace(pattern, () => {
+    const replace = () => {
       applied += 1;
       // Replacement via function: `$` in rule.replace stays literal.
       return rule.replace;
-    });
+    };
+    result = pattern instanceof RegExp ? result.replace(pattern, replace) : pattern.matcher(result).replaceAll(replace);
   }
   return { text: result, applied };
 }

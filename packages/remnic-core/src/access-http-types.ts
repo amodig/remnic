@@ -78,6 +78,8 @@ export interface EngramAccessHttpServerOptions {
   emitLegacyTools?: boolean;
   /** MCP tools/list surface profile (Workbook #204). Default "full". */
   mcpToolProfile?: McpToolProfile;
+  /** Optional durable MCP session metadata store; unset keeps the legacy in-memory-only behavior for embedded tests/hosts. */
+  mcpSessionStorePath?: string;
   /** Optional authenticated admin dashboard/config controls supplied by the host server. */
   adminControls?: RemnicAdminControls;
   /** Only the process owning the scheduler can attest to an extraction drain. */

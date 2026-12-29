@@ -32,6 +32,7 @@ import {
   StorageManager,
 } from "../storage.js";
 import { rememberRawFrontmatter } from "./memory-frontmatter-metadata.js";
+import type { CorpusScanWindow } from "../corpus-scan.js";
 import { corpusScanWorker } from "../corpus-scan-worker-host.js";
 
 /** One parsed questions/<id>.md record (the readQuestions element shape). */
@@ -183,7 +184,7 @@ export interface MemoryReadStoreDeps {
   readonly artifactsDir: string;
   readonly baseDir: string;
   readonly bufferSurpriseLedgerPath: string;
-  collectActiveMemoryPaths(options?: CorpusReadOptions): Promise<string[]>;
+  collectActiveMemoryPaths(options?: { window?: CorpusScanWindow } & CorpusReadOptions): Promise<string[]>;
   readonly correctionsDir: string;
   ensureDirectories(): Promise<void>;
   readonly entitySchemas: PluginConfig["entitySchemas"] | undefined;
@@ -314,7 +315,7 @@ export class MemoryReadStore {
   private async collectContainedMarkdownPaths(
     startDirs: readonly string[],
     propagateReadErrors = false,
-    options?: CorpusReadOptions,
+    options?: { window?: CorpusScanWindow } & CorpusReadOptions,
   ): Promise<string[]> {
     checkCorpusReadAbort(options);
     const filePaths = await corpusScanWorker.request(
@@ -323,6 +324,7 @@ export class MemoryReadStore {
         baseDir: this.deps.baseDir,
         startDirs: [...startDirs],
         propagateReadErrors,
+        window: options?.window,
       },
       options?.abortSignal,
     );
@@ -333,7 +335,7 @@ export class MemoryReadStore {
   }
 
   async collectActiveMemoryPaths(
-    options?: { propagateReadErrors?: boolean } & CorpusReadOptions,
+    options?: { propagateReadErrors?: boolean; window?: CorpusScanWindow } & CorpusReadOptions,
   ): Promise<string[]> {
     // Scan EVERY supported memory category directory, not just the legacy four
     // (facts/procedures/reasoning-traces/corrections). Issue #1497: the QMD
@@ -400,17 +402,25 @@ export class MemoryReadStore {
     maxMemories?: number;
     batchSize?: number;
     updatedAfter?: Date;
+    reuseUnchanged?: boolean;
     abortSignal?: AbortSignal;
   } = {}): Promise<{ memories: MemoryFile[]; filePaths: string[]; truncated?: boolean }> {
-    const readOptions: CorpusReadOptions = { abortSignal: options.abortSignal };
-    const allPaths = await this.deps.collectActiveMemoryPaths(readOptions);
-    const sortedPaths = orderWindowPaths(allPaths, this.deps.correctionsDir);
+    const readOptions: CorpusReadOptions = { abortSignal: options.abortSignal, reuseUnchanged: options.reuseUnchanged };
     const maxMemories =
       typeof options.maxMemories === "number" && Number.isFinite(options.maxMemories)
         ? Math.max(1, Math.floor(options.maxMemories))
         : undefined;
     const maxCandidatePaths = maxMemories === undefined ? undefined : maxMemories * 2;
     const updatedAfterMs = options.updatedAfter?.getTime();
+    // Every inspected path counts toward `maxCandidatePaths`, so later paths are never reached.
+    // A date filter drops paths before they are counted, so it needs the whole order.
+    // One lookahead per bucket distinguishes exact exhaustion from truncation without parsing it.
+    const limit = updatedAfterMs === undefined && maxCandidatePaths !== undefined ? maxCandidatePaths + 1 : undefined;
+    const { correctionsDir } = this.deps;
+    const paths = await this.deps.collectActiveMemoryPaths(
+      limit === undefined ? readOptions : { ...readOptions, window: { correctionsDir, limit } },
+    );
+    const sortedPaths = orderWindowPaths(paths, correctionsDir, limit);
     const normalizedBatchSize = this.deps.normalizeMemoryReadBatchSize(options.batchSize);
     const memories: MemoryFile[] = [];
     const selectedPaths: string[] = [];

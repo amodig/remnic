@@ -559,24 +559,14 @@ export class EmbeddingIndexFileStore {
     }
   }
 
-  /**
-   * Warm-cache stamp. A completed generation marker alone would freeze the
-   * stamp for a pre-marker writer in a rolling deployment (it publishes
-   * shard/index changes without updating the marker), so the marker is
-   * combined with the watched path's stat: the marker keeps consecutive
-   * publications distinct on coarse-tick filesystems, the stat keeps
-   * legacy writers visible. In-flight never repeats, forcing revalidation
-   * until a publication completes. Stores never published through this
-   * module keep the plain stat stamp — a directory stat alone aliases
-   * consecutive publications on coarse-tick filesystems and across inode
-   * reuse.
-   */
+  // Markers distinguish rapid publications on coarse filesystems. Include file identity
+  // and ctime for legacy writers that don't update the marker or preserve mtime.
   async identityStamp(): Promise<string> {
     const layout = await this.detectLayout();
     if (layout === "empty") return "empty";
     const sharded = layout === "sharded";
     const target = sharded ? this.shardDir : this.indexPath;
-    const info = await (sharded ? lstat(target) : stat(target)).catch((err) => {
+    const info = await lstat(target, { bigint: true }).catch((err) => {
       // SAFETY: only the errno code is inspected; any other rejection shape rethrows uninterpreted.
       if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
       throw new EmbeddingIndexStorageError(
@@ -587,8 +577,15 @@ export class EmbeddingIndexFileStore {
     const marker = await this.readGenerationMarker();
     // Never let an interrupted publication produce a reusable stamp.
     if (marker === GENERATION_MARKER_IN_FLIGHT) return `gen:${randomUUID()}`;
-    const source = marker ? `gen:${marker}` : sharded ? "shard" : "legacy";
-    return `${source}:${info.ino}:${info.mtimeMs}`;
+    return `${layout}:${marker ?? ""}:${info.dev}:${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs}`;
+  }
+
+  /** The legacy provider probe already parses the whole file. Keep it private to this write. */
+  async legacyMutationSnapshot() {
+    const stamp = await this.identityStamp();
+    if (!stamp.startsWith("legacy:")) return;
+    const read = await this.readLegacy(true);
+    if (read.outcome === "ok") return { stamp, file: read.file };
   }
 
   /** Under the generation lock, detect edits that leave the directory stamp unchanged. */

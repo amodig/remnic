@@ -2,7 +2,8 @@ import path from "node:path";
 import { raceAbort, throwIfAborted } from "../abort-error.js";
 import { type CapabilitySet, resolveIndexingCapabilities, resolveQmdCapabilities } from "../capabilities.js";
 import { log } from "../logger.js";
-import { isProjectedMemoryPathValid, openProjectionReadonly } from "../memory-projection-store.js";
+import { openProjectionReadonly } from "../memory-projection-store.js";
+import { createProjectedPathResolver, resolveProjectedMemoryPath } from "../projected-memory-path.js";
 import { buildQmdRecallCacheKey, getCachedQmdRecall, setCachedQmdRecall } from "../qmd-recall-cache.js";
 import { emitRecallTiming } from "../recall-attempt-timing.js";
 import {
@@ -10,12 +11,14 @@ import {
 } from "../recall-composition-decision.js";
 import { createEnrichmentAbortHandle } from "../recall-enrichment-promise.js";
 import { MEMORY_ID_PATTERN } from "../recall-handles.js";
+import { memoryForResult } from "../recall-memory-map.js";
 import { shouldRecordRecallAuthorityHistory } from "../recall-navigation-config.js";
-import { countRecallTokenOverlap, normalizeRecallTokens } from "../recall-tokenization.js";
+import { parseRecallSearchQuery, type RecallSearchQuery, scoreRecallSearchText } from "../recall-tokenization.js";
 import type { SearchDegradation, SearchQueryOptions } from "../search/port.js";
 import type { TemporalRecallPins } from "../temporal-validity.js";
 import type { MemoryFile, QmdSearchResult, RecallPlanMode } from "../types.js";
 import { isSupportPassportPrivateMemory } from "../support-passport/card-projection.js";
+import { sleepAbortable } from "../utils/sleep.js";
 import { isGenericRecallExcludedPath } from "./generic-recall-paths.js";
 import type { QueryAwarePrefilter, RecallInvocationOptions } from "./orchestrator-helpers.js";
 import type { RecallInternalDeps } from "./recall-internal-deps.js";
@@ -31,7 +34,7 @@ export const LOCAL_READ_MS_DEFAULT = 250;
 // Once local memory has something to say, a slow QMD search gets this long, not its full budget.
 export const QMD_HEDGE_MS_DEFAULT = 700;
 const QMD_MS = readEnvMs("REMNIC_RECALL_QMD_MS") ?? QMD_MS_DEFAULT;
-const LOCAL_READ_MS = readEnvMs("REMNIC_RECALL_LOCAL_READ_MS") ?? LOCAL_READ_MS_DEFAULT;
+export const LOCAL_READ_MS = readEnvMs("REMNIC_RECALL_LOCAL_READ_MS") ?? LOCAL_READ_MS_DEFAULT;
 
 /**
  * Live deadline budget for the interactive HTTP ceiling: the env-resolved
@@ -55,6 +58,12 @@ function readEnvMs(name: string): number | undefined {
     : undefined;
 }
 const MAX_LOCAL_CANDIDATES = 48;
+/**
+ * The waits before another look at a locked projection. A commit locks readers out for a few
+ * milliseconds, and so does the last connection to close under WAL (#3997). Together 30 ms,
+ * so a longer lock costs recall little before it falls back to the newest memories.
+ */
+const LOCKED_PROJECTION_WAITS_MS = [2, 4, 8, 16] as const;
 const QMD_REPROBE_COOLDOWN_MS = 60_000;
 
 interface RecallPlan extends TemporalRecallPins {
@@ -85,10 +94,36 @@ interface Candidates {
   source: "hot_qmd" | "qmd_cache" | "local_fts5" | "local_lexical";
 }
 
-/** The projection supplies paths only. A busy writer or an older schema must not block recall. */
-function projectedPaths(dir: string, terms: string[], corpusVersion: number): string[] {
+interface ProjectionMatches {
+  paths: string[];
+  stale: boolean;
+}
+
+/**
+ * The projection supplies paths only. A busy writer or an older schema must not block recall,
+ * so a lock is waited out between tries, never inside one, and only for a moment.
+ */
+async function projectedPaths(dir: string, query: RecallSearchQuery, corpusVersion: number, signal: AbortSignal): Promise<ProjectionMatches> {
+  for (const waitMs of LOCKED_PROJECTION_WAITS_MS) {
+    const paths = readProjection(dir, query, corpusVersion);
+    if (paths) return paths;
+    await sleepAbortable(waitMs, signal);
+  }
+  const paths = readProjection(dir, query, corpusVersion);
+  if (!paths) log.debug("Recall projection stayed locked, using the local window");
+  return paths ?? { paths: [], stale: false };
+}
+
+/** Null when another connection has the projection locked. Every other failure is an empty result. */
+export function searchProjection(dir: string, query: RecallSearchQuery, corpusVersion?: number): string[] | null {
+  const matches = readProjection(dir, query, corpusVersion);
+  return matches?.stale ? [] : matches?.paths ?? null;
+}
+
+function readProjection(dir: string, query: RecallSearchQuery, corpusVersion?: number): ProjectionMatches | null {
+  const empty = { paths: [], stale: false };
   const db = openProjectionReadonly(dir);
-  if (!db) return [];
+  if (!db) return empty;
   try {
     db.pragma("busy_timeout = 0");
     // A projection built before the FTS migration has no recall_fts table; fall through to the
@@ -96,21 +131,38 @@ function projectedPaths(dir: string, terms: string[], corpusVersion: number): st
     const hasFts = db
       .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='recall_fts'")
       .get();
-    if (!hasFts) return [];
-    // Only a complete, current projection may suppress the live filesystem window.
-    if (!db.prepare("SELECT 1 FROM meta WHERE key = 'recallCorpusVersion' AND value = ?").get(String(corpusVersion))) return [];
+    if (!hasFts) return empty;
+    let stale = false;
+    if (corpusVersion !== undefined) {
+      const stamp = db.prepare<[], { value: string }>("SELECT value FROM meta WHERE key = 'recallCorpusVersion'").get();
+      if (!stamp) return empty;
+      stale = stamp.value !== String(corpusVersion);
+    }
     const search = db.prepare<[string, number], { path_rel: string }>(`
       SELECT m.path_rel FROM recall_fts f JOIN memory_current m ON m.rowid = f.rowid
       WHERE recall_fts MATCH ? AND m.path_valid = 1 AND m.private_record = 0 ORDER BY f.rank LIMIT ?
     `);
-    const quoted = terms.map(term => `"${term}"`);
-    let rows = search.all(quoted.join(" AND "), MAX_LOCAL_CANDIDATES);
-    if (!rows.length && terms.length > 1) rows = search.all(quoted.join(" OR "), MAX_LOCAL_CANDIDATES);
-    return rows.filter(row => isProjectedMemoryPathValid(dir, row.path_rel))
-      .map(row => path.resolve(dir, row.path_rel));
+    const quote = (text: string) => `"${text.replaceAll('"', '""')}"`;
+    const groups = query.termGroups.map(group => `(${group.map(quote).join(" OR ")})`);
+    // Quoted phrases go to FTS verbatim and come first; prose terms still widen the set.
+    const rows = query.phrases.length
+      ? search.all(query.phrases.map(quote).join(" OR "), MAX_LOCAL_CANDIDATES) : [];
+    if (groups.length) {
+      let matches = search.all(groups.join(" AND "), MAX_LOCAL_CANDIDATES);
+      if (!matches.length && groups.length > 1) matches = search.all(groups.join(" OR "), MAX_LOCAL_CANDIDATES);
+      rows.push(...matches);
+    }
+    if (rows.length === 0) return empty;
+    const resolvePath = createProjectedPathResolver(dir);
+    const paths = [...new Set(rows.map(row => row.path_rel))].slice(0, MAX_LOCAL_CANDIDATES)
+      .filter(relative => resolvePath(relative) !== null)
+      .map(relative => path.resolve(dir, relative));
+    return { paths, stale };
   } catch (error) {
+    // SQLITE_BUSY, or SQLITE_BUSY_RECOVERY while another connection sets up the WAL.
+    if (error instanceof Error && "code" in error && String(error.code).startsWith("SQLITE_BUSY")) return null;
     log.debug(`Recall projection unavailable, using the local window: ${error}`);
-    return [];
+    return empty;
   } finally {
     db.close();
   }
@@ -119,10 +171,9 @@ function projectedPaths(dir: string, terms: string[], corpusVersion: number): st
 async function localCandidates(
   deps: RecallInternalDeps, plan: RecallPlan, prefilter: QueryAwarePrefilter | undefined, signal: AbortSignal,
 ): Promise<Candidates> {
-  const terms = normalizeRecallTokens(plan.retrievalQuery).slice(0, 16);
-  if (!terms.length) return { rows: [], source: "local_lexical" };
-  const tokens = new Set(terms);
   let localFailure: Candidates["localFailure"];
+  const query = parseRecallSearchQuery(plan.retrievalQuery);
+  if (!query.termGroups.length && !query.phrases.length) return { rows: [], source: "local_lexical" };
   const readNamespace = async (namespace: string) => {
     const storage = await deps.storageRouter.storageFor(namespace);
     throwIfAborted(signal);
@@ -130,12 +181,21 @@ async function localCandidates(
       && (!prefilter?.candidatePaths || prefilter.candidatePaths.has(file))
       && !isGenericRecallExcludedPath(file, deps.config, "filesystem");
     const version = storage.getMemoryCorpusVersion();
-    const projected = projectedPaths(storage.dir, terms, version).filter(allowed);
+    const projection = await projectedPaths(storage.dir, query, version, signal);
+    const projected = projection.paths.filter(allowed);
+    throwIfAborted(signal);
     // A broad OR page can cancel QMD before it returns the selective seeds.
     // Rank them together, reserving half the window for unrestricted hits.
-    const seeds = Array.from(prefilter?.seedPaths ?? []).filter(allowed)
-      .slice(0, projected.length ? MAX_LOCAL_CANDIDATES / 2 : MAX_LOCAL_CANDIDATES)
-      .filter(file => isProjectedMemoryPathValid(storage.dir, path.relative(storage.dir, file)));
+    const seeds: string[] = [];
+    if (prefilter?.seedPaths) {
+      const maxSeeds = projected.length ? MAX_LOCAL_CANDIDATES / 2 : MAX_LOCAL_CANDIDATES;
+      for (const file of prefilter.seedPaths) {
+        if (path.resolve(file) !== file || !allowed(file)) continue;
+        if (!resolveProjectedMemoryPath(storage.dir, path.relative(storage.dir, file), true)) continue;
+        seeds.push(file);
+        if (seeds.length === maxSeeds) break;
+      }
+    }
     const paths = [...new Set([...seeds, ...projected])].slice(0, MAX_LOCAL_CANDIDATES);
     const admit = (memories: (MemoryFile | null)[]) => {
       throwIfAborted(signal);
@@ -143,15 +203,16 @@ async function localCandidates(
       for (const memory of memories) {
         if (!memory || !allowed(memory.path) || isSupportPassportPrivateMemory(memory)) continue;
         const { content, frontmatter } = memory;
-        const hits = countRecallTokenOverlap(tokens, `${content.slice(0, 4096)} ${frontmatter.tags?.join(" ") ?? ""}`);
-        if (hits) rows.push({
+        const score = scoreRecallSearchText(query, `${content.slice(0, 4096)} ${frontmatter.tags?.join(" ") ?? ""}`);
+        if (score) rows.push({
           namespace, path: memory.path, docid: frontmatter.id, origin: frontmatter.origin,
-          snippet: content.slice(0, 400).replace(/\n/g, " "), score: hits / tokens.size,
+          snippet: content.slice(0, 400).replace(/\n/g, " "), score,
         });
       }
       return admitInteractiveRows(deps, plan, rows.sort((a, b) => b.score - a.score), signal);
     };
-    if (paths.length) {
+    const supplement = projection.stale && projected.length > 0;
+    if (paths.length && !supplement) {
       const rows = await admit(await Promise.all(paths.map(file => storage.readMemoryByPath(file))));
       if (rows.length && storage.getMemoryCorpusVersion() === version) {
         return { rows, indexed: rows.some(row => projected.includes(row.path)) };
@@ -159,7 +220,20 @@ async function localCandidates(
     }
     // FTS indexes previews only; rejected hits must not hide a match deeper in a live file.
     const window = await storage.readMemoriesWindow({ maxMemories: MAX_LOCAL_CANDIDATES, abortSignal: signal });
-    if (window.truncated) localFailure ??= "candidate_limit";
+    if (window.truncated) {
+      localFailure ??= "candidate_limit";
+      // An older index can suggest paths beyond the window, never replace it. Score live files
+      // together so a new match wins ties and a weak recent match cannot hide an older one.
+      if (supplement) {
+        throwIfAborted(signal);
+        const hints = paths.filter(file => !window.filePaths.includes(file));
+        const extra = await Promise.all(hints.map(file => storage.readMemoryByPath(file)));
+        const rows = await admit([...window.memories, ...extra]);
+        const indexed = rows.some((row, i) =>
+          i < plan.recallResultLimit && hints.includes(row.path) && projected.includes(row.path));
+        return { rows, indexed };
+      }
+    }
     return { rows: await admit(window.memories), indexed: false };
   };
   const groups = await Promise.all(plan.recallNamespaces.map(namespace =>
@@ -192,6 +266,7 @@ function filterInteractiveRows(
 
 async function admitInteractiveRows(
   deps: RecallInternalDeps, plan: RecallPlan, rows: QmdSearchResult[], signal: AbortSignal,
+  candidatePaths?: Set<string> | null,
 ): Promise<QmdSearchResult[]> {
   const scoped = scopeInteractiveRows(deps, plan, rows);
   if (!scoped.length) return [];
@@ -200,6 +275,10 @@ async function admitInteractiveRows(
   for (let start = 0; start < scoped.length && admitted.length < plan.qmdFetchLimit; start += batchSize) {
     const safe = await filterInteractiveRows(deps, plan, scoped.slice(start, start + batchSize), signal);
     for (const row of safe.results) {
+      if (candidatePaths) {
+        const memory = memoryForResult(safe.memoryByPath, row);
+        if (!memory || !candidatePaths.has(memory.path)) continue;
+      }
       admitted.push(row);
       if (admitted.length >= plan.qmdFetchLimit) break;
     }
@@ -251,8 +330,11 @@ async function retrieve(deps: RecallInternalDeps, plan: RecallPlan, failures: Se
   if (cached?.source === "fresh") {
     const read = createEnrichmentAbortHandle(options.abortSignal, LOCAL_READ_MS);
     try {
-      const admitted = await admitInteractiveRows(deps, plan, cached.value, read.signal);
+      const admitted = await raceAbort(admitInteractiveRows(deps, plan, cached.value, read.signal, prefilter?.candidatePaths), read.signal);
       if (admitted.length) return { rows: admitted, source: "hot_qmd" };
+    } catch (error) {
+      throwIfAborted(options.abortSignal);
+      if (!read.timedOut) throw error;
     } finally {
       read.dispose();
     }
@@ -291,7 +373,7 @@ async function retrieve(deps: RecallInternalDeps, plan: RecallPlan, failures: Se
           onDegradation: d => { if (!qmd.signal.aborted) failures.push(d); },
         },
       ), qmd.signal);
-      const admitted = await admitInteractiveRows(deps, plan, rows, qmd.signal);
+      const admitted = await raceAbort(admitInteractiveRows(deps, plan, rows, qmd.signal, prefilter?.candidatePaths), qmd.signal);
       if (admitted.length >= plan.recallResultLimit) {
         local.cancel();
         if (!failures.length) setCachedQmdRecall(key, admitted, { maxEntries: config.qmdRecallCacheMaxEntries });
@@ -312,19 +394,23 @@ async function retrieve(deps: RecallInternalDeps, plan: RecallPlan, failures: Se
   }
   let current = await fallback;
   throwIfAborted(options.abortSignal);
-  // QMD failed and the parallel local read ran out of time while waiting on it:
+  // QMD failed or found nothing, and the parallel local read ran out of time:
   // read again now, inside what is left of this request's budget.
-  if (!current.rows.length && failures.length && local.timedOut) {
-    const retry = createEnrichmentAbortHandle(options.abortSignal,
-      Math.max(LOCAL_READ_MS, resolveInteractiveBudgetCeilingMs() - (Date.now() - startedMs)));
-    try {
-      current = await raceAbort(localCandidates(deps, plan, prefilter, retry.signal), retry.signal);
-    } catch (error) {
-      throwIfAborted(options.abortSignal);
-      current.localFailure = retry.timedOut ? "deadline_exceeded" : "backend_error";
-      log.debug(`Interactive local recall retry failed: ${error}`);
-    } finally {
-      retry.dispose();
+  if (!current.rows.length && (failures.length || !partialAdmitted.length) && local.timedOut) {
+    const remainingMs = resolveInteractiveBudgetCeilingMs() - (Date.now() - startedMs);
+    // The initial local slice is not a minimum for a retry. A zero timeout
+    // would not arm the child timer at all.
+    if (remainingMs > 0) {
+      const retry = createEnrichmentAbortHandle(options.abortSignal, Math.min(LOCAL_READ_MS, remainingMs));
+      try {
+        current = await raceAbort(localCandidates(deps, plan, prefilter, retry.signal), retry.signal);
+      } catch (error) {
+        throwIfAborted(options.abortSignal);
+        current.localFailure = retry.timedOut ? "deadline_exceeded" : "backend_error";
+        log.debug(`Interactive local recall retry failed: ${error}`);
+      } finally {
+        retry.dispose();
+      }
     }
   }
   if (current.rows.length) return current;
@@ -332,12 +418,21 @@ async function retrieve(deps: RecallInternalDeps, plan: RecallPlan, failures: Se
   // Partial hot-QMD results beat a stale snapshot and beat nothing.
   if (partialAdmitted.length) return { rows: partialAdmitted, source: "hot_qmd" };
   if (cached?.source !== "stale") return current;
-  // `local` may already be disposed or past its deadline — stale-cache
-  // admission runs on the request signal (a bounded fresh handle when the
-  // caller gave none), not the spent local handle.
-  const admitted = await admitInteractiveRows(deps, plan, cached.value,
-    options.abortSignal ?? AbortSignal.timeout(LOCAL_READ_MS));
-  return { rows: admitted, source: "qmd_cache" };
+  // Stale hits still need admission from storage; they do not start a new
+  // retrieval window after the live searches have spent it.
+  const remainingMs = resolveInteractiveBudgetCeilingMs() - (Date.now() - startedMs);
+  if (remainingMs <= 0) return current;
+  const stale = createEnrichmentAbortHandle(options.abortSignal, Math.min(LOCAL_READ_MS, remainingMs));
+  try {
+    const admitted = await raceAbort(admitInteractiveRows(deps, plan, cached.value, stale.signal, prefilter?.candidatePaths), stale.signal);
+    return { rows: admitted, source: "qmd_cache" };
+  } catch (error) {
+    throwIfAborted(options.abortSignal);
+    if (!stale.timedOut) throw error;
+    return current;
+  } finally {
+    stale.dispose();
+  }
 }
 
 /** Only search and memory admission run on the interactive path. All candidate sources use the same policy. */

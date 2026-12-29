@@ -306,6 +306,28 @@ test("a failed cache check after publication does not report a committed write a
   assert.ok(counting.reads() > before);
 });
 
+test("a legacy write preserves a peer's edit between the provider probe and publication", async (t) => {
+  const memoryDir = await newMemoryDir();
+  t.after(() => rm(memoryDir, { recursive: true, force: true }));
+  const file = path.join(memoryDir, "state", "embeddings.json");
+  const provider = hostProvider("host-model-a");
+  t.after(registerHostEmbeddingProvider(memoryDir, provider));
+  const config = parentConfig(memoryDir);
+  await new EmbeddingFallback(config).indexFile("mem-a", PARENT_TEXT, "facts/a.md");
+  provider.embed = async text => {
+    const before = await stat(file);
+    const disk = JSON.parse(await readFile(file, "utf8"));
+    disk.entries["mem-a"].path = "facts/z.md";
+    await writeFile(file, JSON.stringify(disk));
+    await utimes(file, before.atime, before.mtime);
+    return vectorFor(text);
+  };
+  await new EmbeddingFallback(config).indexFile("mem-b", CHILD_TEXT, "facts/b.md");
+  const { entries } = JSON.parse(await readFile(file, "utf8"));
+  assert.equal(entries["mem-a"].path, "facts/z.md");
+  assert.equal(entries["mem-b"].path, "facts/b.md");
+});
+
 test("legacy writes read once and removal strictly follows the persisted provider", async (t) => {
   const memoryDir = await newMemoryDir();
   t.after(() => rm(memoryDir, { recursive: true, force: true }));

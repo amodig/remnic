@@ -40,7 +40,7 @@ export async function cmdQmd(rest: string[]): Promise<void> {
       console.log(`package dir:   ${probe.packageDir ?? "unresolved"}`);
       if (probe.markers) {
         console.log(
-          `markers:       vram-padding=${probe.markers.vramPadding} stdout-jsonrpc=${probe.markers.stdoutJsonRpc} cancel-cursor=${probe.markers.cancelCursor} question-archives=${probe.markers.questionArchives} stable-lifecycle=${probe.markers.stableLifecycle} lexical-join=${probe.markers.lexicalJoin} fresh-first=${probe.markers.freshFirst} bounded-cleanup=${probe.markers.boundedCleanup}`,
+          `markers:       vram-padding=${probe.markers.vramPadding} stdout-jsonrpc=${probe.markers.stdoutJsonRpc} cancel-cursor=${probe.markers.cancelCursor} question-archives=${probe.markers.questionArchives} stable-lifecycle=${probe.markers.stableLifecycle} lexical-join=${probe.markers.lexicalJoin} fresh-first=${probe.markers.freshFirst} bounded-cleanup=${probe.markers.boundedCleanup} search-plan=${probe.markers.searchPlan} memory-map=${probe.markers.memoryMap}`,
         );
       } else {
         console.log("markers:       unknown (package layout unresolved)");

@@ -5,8 +5,9 @@ import { changedMentionPaths, mentionField } from "./entity-mention-epoch.js";
 import { scanMentionStamps } from "./corpus-scan-worker-host.js";
 import { isAbortError } from "./abort-error.js";
 import { SecureStoreLockedError, SecureStoreDecryptError } from "./secure-store/secure-fs.js";
-import { checkEntityRecallAbort } from "./entity-recall-cancellation.js";
+import { checkEntityRecallAbort, yieldEntityRecallScanEvery } from "./entity-recall-cancellation.js";
 import { mapInBatches } from "./map-in-batches.js";
+import { calibratedConfidence } from "./memory-worth.js";
 import { resolveSafeStoragePath } from "./storage-paths.js";
 import { entitySourceIds, scanEntitiesDir } from "./storage/entity-listing.js";
 import { isErrnoCode } from "./utils/errno.js";
@@ -31,6 +32,7 @@ type CachedContributor = {
   path: string;
   frontmatter: { entityRef: string; origin?: string };
   snippet: string;
+  confidence: number;
 };
 
 const inputsFile = (dir: string) => resolveSafeStoragePath(dir, "state", "entity-mention-index.json.inputs");
@@ -107,6 +109,53 @@ async function mentionFiles(storage: StorageManager, abortSignal?: AbortSignal):
 export function linkMemory(links: Map<string, string>, key: string, memory: MemoryFile | CachedContributor): void {
   const ref = mentionField(memory.frontmatter.entityRef);
   if (ref !== undefined) links.set(key, hash(ref));
+}
+
+export async function linkMemorySnippets(
+  entities: ReadonlyMap<string, EntityMentionIndexEntry>,
+  memories: readonly (MemoryFile | CachedContributor)[],
+  compactLine: (text: string, limit: number) => string,
+  abortSignal?: AbortSignal,
+  replay?: {
+    key(memory: MemoryFile | CachedContributor): string;
+    slots: Map<string, number>;
+  },
+): Promise<void> {
+  type Source = { slot: number; key?: string };
+  const firstSource = new Map<EntityMentionIndexEntry, Map<string, Source>>();
+  let scanned = 0;
+  for (const memory of memories) {
+    scanned += 1;
+    await yieldEntityRecallScanEvery(scanned, abortSignal);
+    const key = replay?.key(memory);
+    const ref = memory.frontmatter.entityRef;
+    const entry = ref === undefined ? undefined : entities.get(ref);
+    if (!entry) continue;
+    const cached = "snippet" in memory;
+    const snippet = cached ? memory.snippet : compactLine(memory.content, 180);
+    const confidence = cached ? memory.confidence : calibratedConfidence(memory.frontmatter);
+    const confidences = (entry.memorySnippetConfidences ??= []);
+    const origins = (entry.memorySnippetOrigins ??= []);
+    let seen = firstSource.get(entry);
+    if (!seen) {
+      seen = new Map<string, Source>();
+      firstSource.set(entry, seen);
+    }
+    const duplicate = seen.get(snippet);
+    if (duplicate) {
+      // A merged snippet can vouch for neither individual contributor after a deletion.
+      if (duplicate.key) replay?.slots.delete(duplicate.key);
+      if (origins[duplicate.slot] !== memory.frontmatter.origin) origins[duplicate.slot] = undefined;
+      confidences[duplicate.slot] = Math.max(confidences[duplicate.slot]!, confidence);
+      continue;
+    }
+    const slot = entry.memorySnippets.length;
+    seen.set(snippet, { slot, key });
+    if (key) replay?.slots.set(key, slot);
+    entry.memorySnippets.push(snippet);
+    origins.push(memory.frontmatter.origin);
+    confidences.push(confidence);
+  }
 }
 
 export async function replayMentionChanges(
@@ -197,7 +246,9 @@ export async function replayMentionChanges(
   // Replay *all* contributors for a changed entity, in scan order: duplicate
   // snippets can have different origins, and a moved link affects both ends.
   for (const [id, entry] of entities) {
-    if (dirty.has(hash(id))) entities.set(id, { ...entry, memorySnippets: [], memorySnippetOrigins: undefined });
+    if (dirty.has(hash(id))) {
+      entities.set(id, { ...entry, memorySnippets: [], memorySnippetOrigins: undefined, memorySnippetConfidences: undefined });
+    }
   }
   const priorByRef = new Map(previous.entities.map(entry => [hash(entry.canonicalId), entry]));
   const contributors = [...active].filter(([key]) => dirty.has(links.get(key) ?? ""));
@@ -208,9 +259,10 @@ export async function replayMentionChanges(
     const slot = slots.get(key);
     slots.delete(key); // Reassign in current scan order, including after a deletion.
     const prior = priorByRef.get(links.get(key) ?? "");
-    if (prior && slot !== undefined && prior.memorySnippets[slot] !== undefined) {
+    const confidence = slot === undefined ? undefined : prior?.memorySnippetConfidences?.[slot];
+    if (prior && slot !== undefined && confidence !== undefined && prior.memorySnippets[slot] !== undefined) {
       return {
-        path: file, snippet: prior.memorySnippets[slot],
+        path: file, snippet: prior.memorySnippets[slot], confidence,
         frontmatter: { entityRef: prior.canonicalId, origin: prior.memorySnippetOrigins?.[slot] ?? undefined },
       };
     }

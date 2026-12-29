@@ -20,7 +20,7 @@
 import { readdir, stat, unlink } from "node:fs/promises";
 import path from "node:path";
 import { SmartBuffer } from "../buffer.js";
-import { resolveConsolidationCapabilities, resolveIndexingCapabilities, resolveLocalLlmCapabilities, resolveMemoryLifecycleCapabilities, resolveNamespaceCapabilities, resolveQmdCapabilities, resolveRecallAuxiliaryCapabilities, resolveUtilityLearningCapabilities } from "../capabilities.js";
+import { resolveIndexingCapabilities, resolveLocalLlmCapabilities, resolveMemoryLifecycleCapabilities, resolveNamespaceCapabilities, resolveQmdCapabilities, resolveRecallAuxiliaryCapabilities, resolveUtilityLearningCapabilities } from "../capabilities.js";
 import { CompoundingEngine } from "../compounding/engine.js";
 import type { ConversationIndexBackend } from "../conversation-index/backend.js";
 import type { CorrectionService } from "../correction/correction-service.js";
@@ -39,7 +39,6 @@ import { PolicyRuntimeManager, type RuntimePolicyValues } from "../policy-runtim
 import { LastRecallStore, RecallHandleHistoryStore, TierMigrationStatusStore } from "../recall-state.js";
 import { RelevanceStore } from "../relevance.js";
 import { NoopSearchBackend } from "../search/noop-backend.js";
-import { warmPreferenceCache } from "./compounding-recall-sections.js";
 import { StartupSearchSyncRunner } from "./startup-search-sync.js";
 import type { RecallSectionCoordinator } from "./recall-section-coordinator.js";
 import type { SearchBackend } from "../search/port.js";
@@ -50,6 +49,8 @@ import { TranscriptManager } from "../transcript.js";
 import type { PluginConfig } from "../types.js";
 import { type UtilityRuntimeValues, loadUtilityRuntimeValues } from "../utility-runtime.js";
 import { WearablesService } from "../wearables/service.js";
+import { warmRecallCaches } from "./recall-cache-warmup.js";
+import type { RecallInternalDeps } from "./recall-internal-deps.js";
 import { startupDiscoveryWithTimeout } from "./startup-collection-checks.js";
 import type { SearchCollectionState } from "./orchestrator-helpers.js";
 import type { MeetingsService } from "../meetings/service.js";
@@ -61,7 +62,8 @@ import {
   rewarmUnknownQmdCollections,
 } from "../orchestrator.js";
 
-export interface OrchestratorInitDeps {
+export interface OrchestratorInitDeps
+  extends Pick<RecallInternalDeps, "isRecallSectionEnabled" | "getRecallSectionNumber"> {
   readonly buffer: SmartBuffer;
   readonly compounding?: CompoundingEngine;
   readonly config: PluginConfig;
@@ -169,9 +171,14 @@ export class OrchestratorInitCoordinator {
         .catch((err) => {
           if (!signal.aborted) log.debug(`entity index startup warm-up failed (non-fatal): ${err}`);
         });
-      this.startupWarmups.add(warmup);
-      void warmup.finally(() => this.startupWarmups.delete(warmup));
+      this.trackStartupWarmup(warmup);
     });
+  }
+
+  /** Keep a background warm-up visible to destroy(), so it never touches state/ after teardown. */
+  private trackStartupWarmup(warmup: Promise<void>): void {
+    this.startupWarmups.add(warmup);
+    void warmup.finally(() => this.startupWarmups.delete(warmup));
   }
 
   /** Wait for background startup warm-ups; destroy() only, never the deferredReady gate. */
@@ -396,7 +403,9 @@ export class OrchestratorInitCoordinator {
         // from the live catalog until an operator runs `rebuild --apply`. This
         // call is cheap, idempotent, and best-effort: a catalog failure must
         // never break initialization (rule #13, #40).
+        if (exitIfStale()) return;
         await this.deps.namespaceCatalog.registerConfiguredNamespaces().catch(() => undefined);
+        if (exitIfStale()) return;
       }
       // #1713 Item 2: recover stale `applying` correction plans left behind
       // by a process that died mid-apply. The raw catalog flight is per-startup
@@ -470,13 +479,18 @@ export class OrchestratorInitCoordinator {
           );
         }
       }
+      if (exitIfStale()) return;
       await this.deps.transcript.initialize();
+      if (exitIfStale()) return;
       await this.deps.summarizer.initialize();
+      if (exitIfStale()) return;
       if (this.deps.sharedContext) {
         await this.deps.sharedContext.ensureStructure();
+        if (exitIfStale()) return;
       }
       if (this.deps.compounding) {
         await this.deps.compounding.ensureDirs();
+        if (exitIfStale()) return;
       }
 
       // Buffer and compaction cleanup are fast and needed for basic operation —
@@ -489,6 +503,7 @@ export class OrchestratorInitCoordinator {
         );
         this.deps.buffer.resetToEmpty();
       }
+      if (exitIfStale()) return;
       if (resolveRecallAuxiliaryCapabilities(this.deps.config).compactionReset) {
         try {
           const wsDir = this.deps.config.workspaceDir || defaultWorkspaceDir();
@@ -770,9 +785,7 @@ export class OrchestratorInitCoordinator {
           || this.deps.deferredSyncSucceeded) return;
       try {
         const sync = this.startupSearchSync(signal);
-        const tracked = sync.then(() => undefined, () => undefined);
-        this.startupWarmups.add(tracked);
-        void tracked.then(() => this.startupWarmups.delete(tracked));
+        this.trackStartupWarmup(sync.then(() => undefined, () => undefined));
         // deferredSyncSucceeded is published by the shared run itself when it
         // completes for a current epoch — including a run this fire joined —
         // so no duplicate `qmd update` can be queued behind a success.
@@ -800,8 +813,7 @@ export class OrchestratorInitCoordinator {
     // Tracked apart from startupStorageWrites: destroy() waits for it so the
     // rebuild never touches state/ after teardown, but the deferredReady gate
     // (which drains startupStorageWrites) must not.
-    this.startupWarmups.add(factHashWarm);
-    void factHashWarm.finally(() => this.startupWarmups.delete(factHashWarm));
+    this.trackStartupWarmup(factHashWarm);
 
     // Warmup: run cheap searches to pre-load QMD embedding models and the
     // embedding-fallback JSON index so the first real recall is fast.
@@ -823,7 +835,14 @@ export class OrchestratorInitCoordinator {
       warmupPromises.push(
         this.deps.embeddingFallback
           .isAvailable()
-          .then((ok) => {
+          .then(async (ok) => {
+            const mismatch = ok ? await this.deps.embeddingFallback.indexMismatch() : null;
+            if (mismatch) {
+              log.warn(
+                `Embedding fallback is off: ${mismatch}. Set embeddingFallbackModel to match, or move the old index away to start a new one.`,
+              );
+              return;
+            }
             log.info(
               `Embedding fallback warmup: ${ok ? "available" : "unavailable (no provider)"}`,
             );
@@ -853,14 +872,23 @@ export class OrchestratorInitCoordinator {
         })(),
       );
     }
-    const { config, storage, recallSectionCoordinator } = this.deps;
-    const warmPreferences = resolveConsolidationCapabilities(config).irc && storage.isHotCacheEnabled() &&
-      recallSectionCoordinator.isRecallSectionEnabled("preferences");
-    cacheWarmups.push((warmPreferences ? warmPreferenceCache(storage, config, signal) : storage.readAllMemories())
-      .then(() => {}).catch(() => {}));
+    cacheWarmups.push(this.deps.storage.readAllMemories({ abortSignal: signal }).then(() => {}).catch(() => {}));
     cacheWarmups.push(this.deps.storage.readAllEntityFiles().then(() => {}).catch(() => {}));
     await Promise.all(cacheWarmups);
     if (signal.aborted || !this.isCurrentStartupEpoch(epoch)) return;
+
+    // Load the rest of what a first recall needs, now that the corpus is cached.
+    // Not awaited, like the fact-hash build: the ready gate must not wait on a
+    // corpus read, and a recall that arrives meanwhile joins the load in flight.
+    // Recall reads through the router's storage, not the primary one above.
+    this.trackStartupWarmup(
+      (async () => {
+        const recallStorage = await this.deps.storageRouter.storageFor(this.deps.config.defaultNamespace);
+        await warmRecallCaches(this.deps, recallStorage, signal);
+      })().catch((err) => {
+        log.debug(`recall cache warmup failed (non-fatal): ${err}`);
+      }),
+    );
 
     if (resolveIndexingCapabilities(this.deps.config).conversationIndex && this.deps.conversationIndexBackend) {
       try {

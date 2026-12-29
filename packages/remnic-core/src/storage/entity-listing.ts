@@ -1,9 +1,9 @@
 import type { EntityFile } from "../types.js";
-import { readdir } from "node:fs/promises";
+import { lstat, readdir } from "node:fs/promises";
 import { checkCorpusReadAbort, type CorpusReadOptions } from "../corpus-read-cancellation.js";
 import path from "node:path";
 import { isTrustedEntitiesRoot } from "./entity-migration-completion-cache.js";
-import { storageFileStamp } from "../storage-paths.js";
+import { formatStorageFileStamp } from "../storage-paths.js";
 import { log } from "../logger.js";
 import {
   warnIgnoredMacOsReplicationJunk,
@@ -19,6 +19,25 @@ export interface EntityListingDeps {
   entitiesDir: string;
 }
 
+/** A file changed this shortly before the scan could change again without a new stamp. */
+const SETTLED_AFTER_MS = 100;
+
+export interface EntityListing {
+  names: string[];
+  /** Name to stamp. A replaced or edited file gets another stamp even if its modification time was restored. */
+  listing: Map<string, string>;
+  /** Files whose stamp proves nothing yet, because they changed just now. */
+  unsettled: Set<string>;
+  /** How many entries were skipped as replication junk. */
+  ignored: number;
+}
+
+export function warnIgnoredEntityFiles(entitiesDir: string, ignored: number): void {
+  warnIgnoredMacOsReplicationJunk(entitiesDir, ignored, (message) => {
+    log.warn(`entity load ${message}`);
+  });
+}
+
 /**
  * COS-825: one readdir + stat pass over the entities dir. `warn` is true on
  * the rebuild path (junk entries log once per rebuild); validation passes
@@ -30,7 +49,7 @@ export async function scanEntitiesDir(
   deps: EntityListingDeps,
   warn: boolean,
   options?: CorpusReadOptions,
-): Promise<{ names: string[]; listing: Map<string, string> } | null> {
+): Promise<EntityListing | null> {
   if (!(await isTrustedEntitiesRoot(deps.baseDir, deps.entitiesDir))) return null;
   let listed: string[];
   try {
@@ -39,34 +58,27 @@ export async function scanEntitiesDir(
     return null;
   }
   const { kept: names, ignored } = withoutMacOsReplicationJunk(listed, (name) => name);
-  if (warn) {
-    warnIgnoredMacOsReplicationJunk(deps.entitiesDir, ignored, (message) => {
-      log.warn(`entity load ${message}`);
-    });
-  }
+  if (warn) warnIgnoredEntityFiles(deps.entitiesDir, ignored);
   const listing = new Map<string, string>();
+  const unsettled = new Set<string>();
   const BATCH = 200;
   for (let i = 0; i < names.length; i += BATCH) {
     checkCorpusReadAbort(options);
     await Promise.all(names.slice(i, i + BATCH).map(async (name) => {
-      const stamp = await storageFileStamp(path.join(deps.entitiesDir, name));
+      const st = await lstat(path.join(deps.entitiesDir, name), { bigint: true }).catch(() => undefined);
+      const stamp = formatStorageFileStamp(st);
       listing.set(name, stamp ?? "missing");
+      if (st && stamp && Date.now() - Number(st.ctimeNs) / 1e6 < SETTLED_AFTER_MS) unsettled.add(name);
     }));
   }
-  return { names, listing };
+  return { names, listing, unsettled, ignored };
 }
 
 /** COS-825: does a fresh listing scan match the cached snapshot exactly? */
-export async function entitiesListingUnchanged(
-  deps: EntityListingDeps,
-  listing: ReadonlyMap<string, string>,
-  options?: CorpusReadOptions,
-): Promise<boolean> {
-  const scanned = await scanEntitiesDir(deps, /* warn */ false, options);
-  if (!scanned || scanned.listing.size !== listing.size) return false;
-  checkCorpusReadAbort(options);
-  for (const [name, token] of listing) {
-    if (scanned.listing.get(name) !== token) return false;
+export function isSameListing(scanned: ReadonlyMap<string, string>, cached: ReadonlyMap<string, string>): boolean {
+  if (scanned.size !== cached.size) return false;
+  for (const [name, stamp] of cached) {
+    if (scanned.get(name) !== stamp) return false;
   }
   return true;
 }

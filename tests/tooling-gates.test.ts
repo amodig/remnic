@@ -3,11 +3,9 @@ import { readFile } from "node:fs/promises";
 import test from "node:test";
 import { parse } from "yaml";
 
-test("the self-hosted package runner is restricted to the upstream repository", async () => {
+test("all package shards use GitHub-hosted runners", async () => {
   const ci = parse(await readFile(".github/workflows/ci.yml", "utf8"));
-  const runner = ci.jobs.tests["runs-on"];
-  assert.ok(runner.startsWith("${{ github.repository == 'joshuaswarren/remnic' &&"));
-  assert.ok(runner.endsWith("&& 'remnic' || 'ubuntu-latest' }}"));
+  assert.equal(ci.jobs.tests["runs-on"], "ubuntu-latest");
 });
 
 test("Biome lint gate is wired into local preflight and CI", async () => {

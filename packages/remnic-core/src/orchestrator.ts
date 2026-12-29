@@ -95,6 +95,7 @@ import { extractTopics } from "./topics.js";
 import { TranscriptManager } from "./transcript.js";
 import { HourlySummarizer } from "./summarizer.js";
 import { LocalLlmClient } from "./local-llm.js";
+import { extractionModelFor } from "./local-llm-extraction-lane.js";
 import {
   FallbackLlmClient,
   fallbackLlmRuntimeContextFromConfig,
@@ -447,6 +448,7 @@ import {
   buildExtensionsBlockForConsolidation,
   materializeAfterSemanticConsolidation,
   type SemanticConsolidationLlmOperator,
+  type DreamTransition,
   type SemanticConsolidationResult,
 } from "./semantic-consolidation.js";
 import {
@@ -1989,7 +1991,7 @@ export class Orchestrator {
   get fastLlmForRerank(): {
     chatCompletion: (
       messages: Array<{ role: string; content: string }>,
-      options?: { maxTokens?: number; temperature?: number; timeoutMs?: number; operation?: string; priority?: "recall-critical" | "background" },
+      options?: { maxTokens?: number; temperature?: number; timeoutMs?: number; operation?: string; priority?: "recall-critical" | "background"; signal?: AbortSignal },
     ) => Promise<{ content: string } | null>;
   } {
     if (this._fastGatewayLlm && this.config.modelSource === "gateway") {
@@ -2233,6 +2235,8 @@ export class Orchestrator {
   }
 
   async runSemanticConsolidationNow(options?: {
+    /** Explicit REM proposals instead of automatic LLM clustering. */
+    transitions?: readonly DreamTransition[];
     dryRun?: boolean;
     thresholdOverride?: number;
     storage?: StorageManager;
@@ -2251,16 +2255,9 @@ export class Orchestrator {
     );
   }
 
-  // Issue #1526 (seam 5): semantic consolidation moved to
-  // SemanticConsolidationCoordinator. Thin delegation keeps all
-  // call sites (runConsolidation, runSemanticConsolidationNow,
-  // runSemanticConsolidationFanout) stable.
-  private async runSemanticConsolidation(options?: {
-    dryRun?: boolean;
-    thresholdOverride?: number;
-    force?: boolean;
-    storage?: StorageManager;
-  }): Promise<SemanticConsolidationResult> {
+  private async runSemanticConsolidation(
+    options?: Parameters<SemanticConsolidationCoordinator["runSemanticConsolidation"]>[0],
+  ): Promise<SemanticConsolidationResult> {
     return this.semanticConsolidationCoordinator.runSemanticConsolidation(options);
   }
 
@@ -3135,7 +3132,7 @@ export class Orchestrator {
       registry: this.modelRegistry,
       localExtractionActive:
         this.config.modelSource !== "gateway" && resolveLocalLlmCapabilities(this.config).localLlm,
-      model: this.config.localLlmModel,
+      model: extractionModelFor(this.config),
       maxContext: this.config.localLlmMaxContext,
       callMaxChars: this.config.extractionCallMaxChars,
     });
