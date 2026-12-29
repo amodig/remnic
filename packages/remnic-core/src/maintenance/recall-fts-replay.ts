@@ -57,6 +57,7 @@ export async function beginRecallReplay(dir: string) {
   visitReplayLogs(state);
   const log = path.join(state, `${prefix}${process.pid}-${randomUUID()}`);
   const fd = fs.openSync(log, "wx+", 0o600);
+  const paths = new Map<string, string>();
   return {
     close() {
       fs.closeSync(fd);
@@ -81,18 +82,23 @@ export async function beginRecallReplay(dir: string) {
       }
       if (cursor !== version) return;
       const memories: MemoryFile[] = [];
-      if (changed.size) {
-        const paths = await storage.collectActiveMemoryPaths({ propagateReadErrors: true, abortSignal: signal });
-        for (const file of paths) {
-          signal?.throwIfAborted();
-          if (!changed.delete(mentionPathHash(storage.dir, file))) continue;
-          const memory = await storage.readMemoryByPath(file);
-          if (!memory?.frontmatter.id.trim()) return;
-          memories.push(memory);
-          if (!changed.size) break;
+      // Reuse the walk for tail edits. A new path still needs a fresh contained walk.
+      if ([...changed].some(hash => !paths.has(hash))) {
+        paths.clear();
+        for (const file of await storage.collectActiveMemoryPaths({ propagateReadErrors: true, abortSignal: signal })) {
+          paths.set(mentionPathHash(storage.dir, file), file);
         }
       }
-      if (changed.size || storage.hotCacheKeyId() || version !== storage.getMemoryCorpusVersion()) return;
+      for (const hash of changed) {
+        signal?.throwIfAborted();
+        const file = paths.get(hash);
+        if (!file) return;
+        const memory = await storage.readMemoryByPath(file);
+        if (!memory?.frontmatter.id.trim()) return;
+        memories.push(memory);
+      }
+      // Only advance the staging DB to this verified prefix, never to a later observed version.
+      if (storage.hotCacheKeyId()) return;
       return { version, memories };
     },
   };

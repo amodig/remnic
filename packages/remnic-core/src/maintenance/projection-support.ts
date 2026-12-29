@@ -25,13 +25,18 @@ import type { BetterSqlite3Database } from "../runtime/better-sqlite.js";
 
 /** Read the projection meta rebuiltAt timestamp; null when absent/unopenable. */
 export function readProjectionRebuiltAt(memoryDir: string): string | null {
+  return readProjectionFreshness(memoryDir)?.rebuiltAt ?? null;
+}
+
+export function readProjectionFreshness(memoryDir: string) {
   const db = openProjectionReadonly(memoryDir);
   if (!db) return null;
   try {
-    const row = db.prepare("SELECT value FROM meta WHERE key = 'rebuiltAt'").get() as
-      | { value?: unknown }
-      | undefined;
-    return typeof row?.value === "string" && row.value.length > 0 ? row.value : null;
+    db.pragma("busy_timeout = 0");
+    return db.prepare<[], { rebuiltAt: string; version: string | null }>(`
+      SELECT value AS rebuiltAt, (SELECT value FROM meta WHERE key = 'recallCorpusVersion') AS version
+      FROM meta WHERE key = 'rebuiltAt' AND typeof(value) = 'text' AND value <> ''
+    `).get() ?? null;
   } catch {
     return null;
   } finally {
