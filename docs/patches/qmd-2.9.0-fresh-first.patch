@@ -1,0 +1,499 @@
+diff --git a/src/cli/qmd.ts b/src/cli/qmd.ts
+index 56970c2..86bc1a5 100644
+--- a/src/cli/qmd.ts
++++ b/src/cli/qmd.ts
+@@ -2528,5 +2528,8 @@ async function vectorIndex(
+     const startTime = Date.now();
+
++    const mode = force ? undefined : process.env.REMNIC_QMD_EMBED_SLICE;
++    if (mode !== undefined && mode !== "fresh" && mode !== "background") throw new Error("Invalid Remnic embed mode");
+     const result = await generateEmbeddings(storeInstance, {
++      remnicSlice: mode,
+       force,
+       model,
+@@ -2571,5 +2574,9 @@ async function vectorIndex(
+       console.log(`${c.green}✓${c.reset} Copied ${formatCount(result.chunksCopied)} vectors into collections that gained already-embedded documents`);
+     }
+-    if (result.nothingToDo) {
++    if (mode) {
++      const { docsProcessed: completed, chunksEmbedded: chunks, more = false } = result;
++      if (result.errors || (more && !completed && !chunks)) throw new Error("Remnic embedding slice stalled or failed");
++      console.log("QMD_EMBED_SLICE " + JSON.stringify({ completed, chunks, more }));
++    } else if (result.nothingToDo) {
+       console.log(`${c.green}✓ All content hashes already have embeddings.${c.reset}`);
+     } else if (result.chunksEmbedded === 0 && result.docsProcessed === 0) {
+@@ -2591,5 +2598,5 @@ async function vectorIndex(
+     closeDb();
+   } catch (error) {
+-    if (!(error instanceof EmbedLockBusyError)) throw error;
++    if (!(error instanceof EmbedLockBusyError) || process.env.REMNIC_QMD_EMBED_SLICE) throw error;
+     progress.clear();
+     cursor.show();
+diff --git a/src/store.ts b/src/store.ts
+index 462b3b8..6e7c085 100644
+--- a/src/store.ts
++++ b/src/store.ts
+@@ -2246,4 +2246,5 @@ async function reindexCollectionIn(
+   const syncStateMap = getFileSyncStateMap(db, collectionName);
+   const remnic = process.env.REMNIC_QMD_STABLE_LIFECYCLE === "1";
++  const mark = remnic ? withLazyContentVectorMigration(db, () => priorityWriter(db, db)) : undefined;
+
+   for (const relativeFile of files) {
+@@ -2379,4 +2380,7 @@ async function reindexCollectionIn(
+     }
+
++    if (contentChanged) {
++      mark?.(documentId, hash, content, existing?.title === title && path.endsWith(".md") ? existing.hash : undefined);
++    }
+     // Upsert sync state after successful indexing
+     upsertFileSyncState(db, collectionName, path, syncMtimeMs, size, hash, documentId);
+@@ -2429,4 +2433,5 @@ export type EmbedProgress = {
+
+ export type EmbedResult = {
++  more?: boolean;
+   docsProcessed: number;
+   chunksEmbedded: number;
+@@ -2486,4 +2491,5 @@ export class EmbedLockBusyError extends Error {
+
+ export type EmbedOptions = {
++  remnicSlice?: "fresh" | "background";
+   signal?: AbortSignal;
+   force?: boolean;
+@@ -2508,4 +2514,5 @@ export type EmbedOptions = {
+
+ type PendingEmbeddingDoc = {
++  tier?: number;
+   hash: string;
+   path: string;
+@@ -2627,8 +2634,93 @@ function questionArchiveFilter(): string {
+ }
+
+-function getPendingEmbeddingDocs(db: Database, collection?: string, model: string = DEFAULT_EMBED_MODEL): PendingEmbeddingDoc[] {
++// Scheduling hints only. Document hashes, permission metadata and vector coverage stay authoritative.
++function ensureRemnicQueue(db: Database): void {
++  db.exec(`CREATE TABLE IF NOT EXISTS remnic_embed_priority (
++    document_id INTEGER PRIMARY KEY, hash TEXT NOT NULL, legacy_model TEXT, legacy_fingerprint TEXT
++  );
++  CREATE TABLE IF NOT EXISTS remnic_embed_parts (
++    hash TEXT NOT NULL, plan TEXT NOT NULL, seq INTEGER NOT NULL, vector BLOB NOT NULL,
++    PRIMARY KEY (hash, seq)
++  );
++  CREATE TRIGGER IF NOT EXISTS remnic_drop_parts AFTER DELETE ON content BEGIN
++    DELETE FROM remnic_embed_parts WHERE hash=OLD.hash;
++  END;
++  CREATE TRIGGER IF NOT EXISTS remnic_drop_priority AFTER DELETE ON documents BEGIN
++    DELETE FROM remnic_embed_priority WHERE document_id=OLD.id;
++  END;`);
++}
++
++function priorityWriter(db: Database, previous: Database) {
++  ensureRemnicQueue(db);
++  const body = previous.prepare('SELECT doc FROM content WHERE hash=?');
++  const coverage = previous.prepare(`SELECT model, embed_fingerprint AS fingerprint FROM content_vectors
++    WHERE hash=? GROUP BY model, embed_fingerprint HAVING count(*)=max(total_chunks) AND min(seq)=0
++    AND max(seq)=count(*)-1 AND min(total_chunks)=max(total_chunks)`);
++  const mark = db.prepare(`INSERT OR REPLACE INTO remnic_embed_priority VALUES (?, ?, ?, ?)`);
++  return (id: number, hash: string, content: string, priorHash?: string) => {
++    // Never infer migration from a timestamp, or relabel the old vector as a new one.
++    const old = priorHash && body.get<{ doc: string }>(priorHash);
++    if (priorHash && (!old || hashContentSync(old.doc) !== priorHash)) return;
++    if (priorHash && old && remnicSearchContent(old.doc) === content) {
++      const legacy = coverage.get<{ model: string; fingerprint: string }>(priorHash);
++      if (!legacy?.model || !legacy.fingerprint) return; // Previously pending: ordinary work.
++      return mark.run(id, hash, legacy.model, legacy.fingerprint);
++    } else {
++      return mark.run(id, hash, null, null);
++    }
++  };
++}
++
++/** Offline only: compare a trusted pre-projection backup with this same index. Never import content or vectors. */
++export function seedRemnicEmbedPriority(db: Database, previous: Database): number {
++  if (!previous.prepare('PRAGMA query_only').get<{ query_only: number }>()?.query_only || db === previous) {
++    throw new Error('Expected a separate query-only QMD backup');
++  }
++  const prior = previous.prepare('SELECT id, hash, title FROM documents WHERE active=1 AND collection=? AND path=?');
++  const lock = acquireEmbedLockForDb(db);
++  try {
++    return db.transaction(() => {
++      const mark = priorityWriter(db, previous);
++      const body = db.prepare('SELECT doc FROM content WHERE hash=?');
++      let count = 0;
++      const rows = db.prepare(`SELECT d.id,d.hash,d.collection,d.path,d.title FROM documents d
++        WHERE d.active=1 AND NOT EXISTS (SELECT 1 FROM remnic_embed_priority p WHERE p.document_id=d.id AND p.hash=d.hash)`);
++      for (const row of rows.all() as Array<{id:number; hash:string; collection:string; path:string; title:string}>) {
++        const old = prior.get<{id:number; hash:string; title:string}>(row.collection, row.path);
++        if (row.hash === old?.hash || (old && old.id !== row.id)) continue;
++        const content = body.get<{ doc: string }>(row.hash);
++        if (!content || hashContentSync(content.doc) !== row.hash) throw new Error('Invalid indexed content');
++        const priorHash = old?.title === row.title && row.path.endsWith('.md') ? old.hash : undefined;
++        if (mark(row.id, row.hash, content.doc, priorHash)) count++;
++      }
++      return count;
++    }).immediate();
++  } finally {
++    lock?.release();
++  }
++}
++
++function getPendingEmbeddingDocs(db: Database, collection?: string, model: string = DEFAULT_EMBED_MODEL, slice?: EmbedOptions["remnicSlice"]): PendingEmbeddingDoc[] {
+   const collectionFilter = collection ? `AND d.collection = ?` : ``;
+   const fingerprint = getEmbeddingFingerprint(model);
+   return withLazyContentVectorMigration(db, () => {
++    if (slice) {
++      ensureRemnicQueue(db);
++      // Any foreground reference wins. Finish a single tier per invocation and release the lock.
++      const rows = db.prepare(`WITH pending AS (
++        SELECT d.hash, min(d.path) path, min(CASE WHEN p.document_id IS NULL THEN 1
++          WHEN p.legacy_model IS NULL THEN 0 WHEN p.legacy_model=? AND p.legacy_fingerprint=? THEN 2 ELSE 1 END) tier
++        FROM documents d LEFT JOIN remnic_embed_priority p ON p.document_id=d.id AND p.hash=d.hash
++        LEFT JOIN (SELECT hash FROM content_vectors WHERE model=? AND embed_fingerprint=?
++          GROUP BY hash HAVING count(*)>=max(total_chunks)) v ON v.hash=d.hash
++        WHERE d.active=1 AND v.hash IS NULL ${questionArchiveFilter()} ${collectionFilter}
++        GROUP BY d.hash
++        ORDER BY tier, EXISTS (SELECT 1 FROM remnic_embed_parts s WHERE s.hash=d.hash), min(d.id)
++        LIMIT 33
++      ) SELECT pending.*, length(CAST(c.doc AS BLOB)) bytes FROM pending JOIN content c ON c.hash=pending.hash
++      ORDER BY tier, EXISTS (SELECT 1 FROM remnic_embed_parts s WHERE s.hash=pending.hash), path`)
++        .all(model, fingerprint, model, fingerprint, ...(collection ? [collection] : [])) as (PendingEmbeddingDoc & { tier: number })[];
++      return slice === 'fresh' ? rows.filter(row => row.tier === 0) : rows;
++    }
+     const stmt = db.prepare(`
+       SELECT d.hash, MIN(d.path) as path, length(CAST(c.doc AS BLOB)) as bytes
+@@ -2660,4 +2752,40 @@ function getPendingEmbeddingDocs(db: Database, collection?: string, model: strin
+ }
+
++// A slow document must not pin the writer. Keep partial vectors out of search until the whole plan is durable.
++function stageRemnicDocument(db: Database, chunks: ChunkItem[], model: string, fingerprint: string) {
++  const { hash, path, title } = chunks[0]!;
++  const plan = hashContentSync(JSON.stringify([model, fingerprint, path, title, chunks.map(c => [c.pos, c.text])]));
++  const load = () => db.prepare('SELECT seq,vector FROM remnic_embed_parts WHERE hash=? AND plan=? ORDER BY seq')
++    .all(hash, plan) as { seq: number; vector: Uint8Array }[];
++  const have = new Set(db.prepare('SELECT seq FROM remnic_embed_parts WHERE hash=? AND plan=?')
++    .all<{ seq: number }>(hash, plan).map(row => row.seq));
++  const save = db.prepare('INSERT OR REPLACE INTO remnic_embed_parts VALUES (?,?,?,?)');
++  return {
++    next: chunks.filter(c => !have.has(c.seq)).slice(0, 32),
++    put(chunk: ChunkItem, vector: Float32Array) {
++      save.run(hash, plan, chunk.seq, new Uint8Array(vector.buffer, vector.byteOffset, vector.byteLength));
++    },
++    publish(now: string) {
++      if (db.inTransaction) throw new Error("Cannot publish checkpoints in a foreign transaction");
++      return db.transaction(() => {
++        const parts = load();
++        if (parts.length !== chunks.length) return false;
++        if (!db.prepare('SELECT 1 FROM documents WHERE active=1 AND hash=?').get(hash)) throw new Error('Document changed during embedding');
++        deletePartitionRowsOfHash(db, hash);
++        db.prepare('DELETE FROM content_vectors WHERE hash=?').run(hash);
++        for (const [i, part] of parts.entries()) {
++          if (part.seq !== i || !part.vector.byteLength || part.vector.byteLength !== parts[0]!.vector.byteLength) {
++            throw new Error('Invalid embedding checkpoint');
++          }
++          const vector = new Float32Array(Uint8Array.from(part.vector).buffer);
++          insertEmbedding(db, hash, i, chunks[i]!.pos, vector, model, now, chunks.length, fingerprint);
++        }
++        db.prepare('DELETE FROM remnic_embed_parts WHERE hash=?').run(hash);
++        return true;
++      }).immediate();
++    },
++  };
++}
++
+ function buildEmbeddingBatches(
+   docs: PendingEmbeddingDoc[],
+@@ -2801,5 +2929,13 @@ async function embedWithIndexLockHeld(
+
+   const chunksCopied = copyVectorsToNewCollections(db, options?.collection).copied;
+-  const docsToEmbed = getPendingEmbeddingDocs(db, options?.collection, model);
++  const slice = options?.force ? undefined : options?.remnicSlice;
++  const pending = getPendingEmbeddingDocs(db, options?.collection, model, slice);
++  const docsToEmbed = slice ? pending.filter(d => d.tier === pending[0]?.tier).slice(0, 32) : pending;
++  let completed = 0;
++  let stage: ReturnType<typeof stageRemnicDocument> | undefined;
++  const storeChunk = (chunk: ChunkItem, vector: Float32Array) => {
++    if (stage) stage.put(chunk, vector);
++    else insertEmbedding(db, chunk.hash, chunk.seq, chunk.pos, vector, model, now, chunk.expectedTotalChunks, fingerprint);
++  };
+
+   if (docsToEmbed.length === 0) {
+@@ -2819,4 +2955,9 @@ async function embedWithIndexLockHeld(
+     let totalChunks = 0;
+     let vectorTableInitialized = false;
++    const ensureDimensions = (length: number) => {
++      if (vectorTableInitialized) return;
++      store.ensureVecTable(length);
++      vectorTableInitialized = true;
++    };
+     const BATCH_SIZE = 32;
+     const RETRY_AFTER_SUCCESSFUL_CHUNKS = 64;
+@@ -2876,5 +3017,6 @@ async function embedWithIndexLockHeld(
+         }
+         assertNoForeignTransaction();
+-        insertEmbedding(db, chunk.hash, chunk.seq, chunk.pos, new Float32Array(result.embedding), model, now, chunk.expectedTotalChunks, fingerprint);
++        ensureDimensions(result.embedding.length);
++        storeChunk(chunk, new Float32Array(result.embedding));
+         chunksEmbedded++;
+         successesSinceRetry++;
+@@ -2914,9 +3056,10 @@ async function embedWithIndexLockHeld(
+
+       const batchDocs = getEmbeddingDocsForBatch(db, batchMeta);
+-      const batchChunks: ChunkItem[] = [];
++      let batchChunks: ChunkItem[] = [];
+       const expectedChunksByHash = new Map<string, number>();
+       const batchBytes = batchMeta.reduce((sum, doc) => sum + Math.max(0, doc.bytes), 0);
+
+       for (const doc of batchDocs) {
++        if (slice && batchChunks.length >= 32) break;
+         if (!doc.body.trim()) continue;
+
+@@ -2931,4 +3074,6 @@ async function embedWithIndexLockHeld(
+         );
+
++        if (slice) session.signal.throwIfAborted();
++        if (slice && batchChunks.length && batchChunks.length + chunks.length > 32) break;
+         for (let seq = 0; seq < chunks.length; seq++) {
+           batchChunks.push({
+@@ -2947,4 +3092,14 @@ async function embedWithIndexLockHeld(
+       }
+
++      if (slice && batchChunks.length > 32) {
++        stage = stageRemnicDocument(db, batchChunks, model, fingerprint);
++        batchChunks = stage.next;
++        // A crash after the last stage commit needs publication, not another model call.
++        if (!batchChunks.length) {
++          if (!stage.publish(now)) throw new Error("Incomplete embedding checkpoint");
++          completed++;
++          break;
++        }
++      }
+       totalChunks += batchChunks.length;
+
+@@ -2955,5 +3110,5 @@ async function embedWithIndexLockHeld(
+       }
+
+-      if (!vectorTableInitialized) {
++      if (!slice && !vectorTableInitialized) {
+         const firstChunk = batchChunks[0]!;
+         const firstText = formatDocForEmbedding(firstChunk.text, firstChunk.title, embedModelUri);
+@@ -2962,6 +3117,5 @@ async function embedWithIndexLockHeld(
+           throw new Error("Failed to get embedding dimensions from first chunk");
+         }
+-        store.ensureVecTable(firstResult.embedding.length);
+-        vectorTableInitialized = true;
++        ensureDimensions(firstResult.embedding.length);
+       }
+
+@@ -2999,4 +3153,9 @@ async function embedWithIndexLockHeld(
+           // transaction this writer opens must be its own.
+           assertNoForeignTransaction();
++          // One-shot slices would otherwise pay for an extra dimension probe on every invocation.
++          if (!vectorTableInitialized) {
++            const first = embeddings.find(e => e != null);
++            if (first) ensureDimensions(first.embedding.length);
++          }
+           const stored: ChunkItem[] = [];
+           const unembedded: ChunkItem[] = [];
+@@ -3006,5 +3165,5 @@ async function embedWithIndexLockHeld(
+               const embedding = embeddings[i];
+               if (embedding) {
+-                insertEmbedding(db, chunk.hash, chunk.seq, chunk.pos, new Float32Array(embedding.embedding), model, now, chunk.expectedTotalChunks, fingerprint);
++                storeChunk(chunk, new Float32Array(embedding.embedding));
+                 stored.push(chunk);
+               } else {
+@@ -3063,8 +3222,16 @@ async function embedWithIndexLockHeld(
+       await retryFailedChunks(true);
+
++      if (stage) {
++        if (stage.publish(now)) completed++;
++        break;
++      }
+       const removedPartialChunks = removeIncompleteEmbeddings(db, expectedChunksByHash, model);
+       if (removedPartialChunks > 0) {
+         chunksEmbedded = Math.max(0, chunksEmbedded - removedPartialChunks);
+       }
++      if (slice) {
++        if (!activeErrorCount() && !removedPartialChunks) completed += expectedChunksByHash.size;
++        break;
++      }
+
+       bytesProcessed += batchBytes;
+@@ -3076,5 +3243,6 @@ async function embedWithIndexLockHeld(
+
+   return {
+-    docsProcessed: totalDocs,
++    docsProcessed: slice ? completed : totalDocs,
++    ...(slice ? { more: completed < pending.length } : {}),
+     chunksEmbedded: result.chunksEmbedded,
+     chunksCopied,
+@@ -5795,6 +5963,8 @@ export function clearAllEmbeddings(db: Database, collection?: string): void {
+ /** The clear itself; clearAllEmbeddings() owns the index lock. */
+ function clearEmbeddingsWithIndexLockHeld(db: Database, collection?: string): void {
++  const staged = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='remnic_embed_parts'").get();
+   if (!collection) {
+     db.transaction(() => {
++      if (staged) db.exec(`DELETE FROM remnic_embed_parts`);
+       db.exec(`DELETE FROM content_vectors`);
+       dropVectorIndex(db);
+@@ -5825,4 +5995,5 @@ function clearEmbeddingsWithIndexLockHeld(db: Database, collection?: string): vo
+     }
+
++    if (staged) db.prepare(`DELETE FROM remnic_embed_parts WHERE hash IN (${exclusiveHashesQuery})`).run(collection);
+     db.prepare(`
+       DELETE FROM content_vectors
+diff --git a/test/store.test.ts b/test/store.test.ts
+index 7502c13..97fb44d 100644
+--- a/test/store.test.ts
++++ b/test/store.test.ts
+@@ -67,4 +67,5 @@ import {
+   renameCollection,
+   generateEmbeddings,
++  seedRemnicEmbedPriority,
+   getHybridRrfWeights,
+   _resetProductionModeForTesting,
+@@ -5601,4 +5602,146 @@ describe("Embedding batching", () => {
+   }
+
++  test("Remnic slices prioritize real writes and defer only proven projection changes", async () => {
++    const store = await createTestStore();
++    const dir = await mkdtemp(join(testDir, "priority-"));
++    const file = join(dir, "a.md");
++    const raw = "---\nid: 1\ncategory: fact\nupdated: today\nsource: test\nheatScore: 0.1\nqmd:\n  metadata:\n    audience: team\n---\n# Legacy\n";
++    const scan = () => reindexCollection(store, dir, "**/*.md", "docs");
++    const slice = (remnicSlice: "background" | "fresh") => generateEmbeddings(store, { collection: "docs", remnicSlice });
++    const fake = createFakeEmbedLlm();
++    store.llm = fake as any;
++    setDefaultLlamaCpp(createFakeTokenizer() as any);
++    const previous = process.env.REMNIC_QMD_STABLE_LIFECYCLE;
++    try {
++      process.env.REMNIC_QMD_STABLE_LIFECYCLE = "0";
++      await writeFile(file, raw);
++      await scan();
++      await generateEmbeddings(store, { collection: "docs" });
++      await writeFile(join(dir, "b.md"), "Ordinary");
++      await scan();
++      const backup = join(testDir, "old-priority.sqlite");
++      store.db.prepare("VACUUM INTO ?").run(backup);
++      const old = createStore(backup);
++      try {
++        process.env.REMNIC_QMD_STABLE_LIFECYCLE = "1";
++        await writeFile(file, raw.replace('team', 'private'));
++        await writeFile(join(dir, 'z.md'), 'Fresh');
++        await scan();
++        expect(store.searchFTS('Legacy', 5, 'docs', { field: 'audience', operator: 'eq', value: 'team' })).toHaveLength(0);
++        expect(store.getHashesNeedingEmbedding()).toBe(3);
++        expect(() => seedRemnicEmbedPriority(store.db, old.db)).toThrow(/query-only/);
++        old.db.exec('PRAGMA query_only=ON');
++        expect(store.db.prepare('select legacy_model from remnic_embed_priority where legacy_model is not null').get()).toEqual({ legacy_model: DEFAULT_EMBED_MODEL });
++        store.db.exec('DELETE FROM remnic_embed_priority');
++        expect(seedRemnicEmbedPriority(store.db, old.db)).toBe(2);
++        expect(seedRemnicEmbedPriority(store.db, old.db)).toBe(0);
++      } finally { old.close(); }
++      fake.embedBatchCalls.length = 0;
++      expect(await slice('fresh')).toMatchObject({ docsProcessed: 1, more: false });
++      expect(fake.embedBatchCalls.flat()[0]).toContain('Fresh');
++      expect((await slice('fresh')).nothingToDo).toBe(true);
++      expect(await slice('background')).toMatchObject({ docsProcessed: 1, more: true });
++      expect(fake.embedBatchCalls.flat()[1]).toContain('Ordinary');
++      await writeFile(join(dir, 'b.md'), 'Ordinary changed');
++      await scan();
++      expect((await slice('background')).more).toBe(true);
++      expect(fake.embedBatchCalls.flat()[2]).toContain('Ordinary changed');
++      expect((await slice('background')).more).toBe(false);
++      expect(fake.embedBatchCalls.flat()[3]).toContain('Legacy');
++      expect(store.getHashesNeedingEmbedding()).toBe(0);
++    } finally {
++      if (previous === undefined) delete process.env.REMNIC_QMD_STABLE_LIFECYCLE;
++      else process.env.REMNIC_QMD_STABLE_LIFECYCLE = previous;
++      setDefaultLlamaCpp(null);
++      await cleanupTestDb(store);
++    }
++  });
++
++  test("Remnic slices never defer missing coverage, a fingerprint mismatch or a shared fresh hash", async () => {
++    const store = await createTestStore();
++    const dir = await mkdtemp(join(testDir, "proof-"));
++    const raw = "---\nid: 1\ncategory: fact\nupdated: today\nsource: test\n---\n# ";
++    const scan = () => reindexCollection(store, dir, "**/*.md", "docs");
++    const fake = createFakeEmbedLlm();
++    store.llm = fake as any;
++    setDefaultLlamaCpp(createFakeTokenizer() as any);
++    const previous = process.env.REMNIC_QMD_STABLE_LIFECYCLE;
++    try {
++      process.env.REMNIC_QMD_STABLE_LIFECYCLE = "0";
++      for (const name of ["Wrong", "Shared", "Partial", "Legacy"]) await writeFile(join(dir, name + ".md"), raw + name);
++      await scan();
++      await generateEmbeddings(store);
++      store.db.prepare("update content_vectors set embed_fingerprint='other' where hash=?").run(await hashContent(raw + "Wrong"));
++      store.db.prepare("update content_vectors set total_chunks=2 where hash=?").run(await hashContent(raw + "Partial"));
++      process.env.REMNIC_QMD_STABLE_LIFECYCLE = "1";
++      await writeFile(join(dir, "copy.md"), raw + "Shared");
++      await scan();
++      const slice = (remnicSlice: "background" | "fresh") => generateEmbeddings(store, { remnicSlice });
++      expect(await slice("fresh")).toMatchObject({ docsProcessed: 1, more: false });
++      expect(fake.embedBatchCalls.at(-1)?.[0]).toContain("Shared");
++      expect(await slice("background")).toMatchObject({ docsProcessed: 2, more: true });
++      expect(await slice("background")).toMatchObject({ docsProcessed: 1, more: false });
++      expect(fake.embedBatchCalls.at(-1)?.[0]).toContain("Legacy");
++    } finally {
++      if (previous === undefined) delete process.env.REMNIC_QMD_STABLE_LIFECYCLE;
++      else process.env.REMNIC_QMD_STABLE_LIFECYCLE = previous;
++      setDefaultLlamaCpp(null);
++      await cleanupTestDb(store);
++    }
++  });
++
++  test("Remnic slices resume oversized work across reopen without publishing partial vectors", async () => {
++    let store = await createTestStore();
++    const fake = createFakeEmbedLlm();
++    store.llm = fake as any;
++    setDefaultLlamaCpp(createFakeTokenizer() as any);
++    const slice = () => generateEmbeddings(store, { collection: 'docs', remnicSlice: 'background' });
++    try {
++      const body = 'a real paragraph. '.repeat(42000);
++      const hash = await hashContent(body);
++      await insertTestDocument(store.db, 'docs', { body, name: 'aaa' });
++      await insertTestDocument(store.db, 'docs', { body: 'small', name: 'zzz' });
++      expect(await slice()).toMatchObject({ docsProcessed: 0, chunksEmbedded: 32, more: true });
++      expect(store.db.prepare('select seq from content_vectors where hash=?').get(hash)).toBeFalsy();
++      expect(store.getHashesNeedingEmbedding()).toBe(2);
++      const path = store.dbPath;
++      store.close();
++      store = createStore(path);
++      store.llm = fake as any;
++      expect(await slice()).toMatchObject({ docsProcessed: 1, chunksEmbedded: 1, more: true });
++      expect(store.getHashesNeedingEmbedding()).toBe(1);
++      store.db.exec(`CREATE TRIGGER fail_publish BEFORE INSERT ON content_vectors
++        WHEN NEW.seq = 1 BEGIN SELECT RAISE(ABORT, 'interrupted publication'); END`);
++      await expect((async () => {
++        for (let n = 0; n < 12; n++) {
++          const result = await slice();
++          expect(result.chunksEmbedded).toBeLessThanOrEqual(32);
++          if (!result.more) break;
++        }
++      })()).rejects.toThrow(/interrupted publication/);
++      expect(store.db.prepare('select seq from content_vectors where hash=?').get(hash)).toBeFalsy();
++      store.db.exec('DROP TRIGGER fail_publish');
++      expect(await slice()).toMatchObject({ docsProcessed: 1, chunksEmbedded: 0, more: false });
++      expect(store.getHashesNeedingEmbedding()).toBe(0);
++      expect(fake.embedCalls).toHaveLength(0);
++      expect(store.db.prepare('SELECT seq FROM remnic_embed_parts').get()).toBeFalsy();
++      expect(store.db.prepare('SELECT count(*) n FROM content_vectors').get()).toEqual({ n: fake.embedBatchCalls.flat().length });
++      clearAllEmbeddings(store.db, "docs");
++      await slice();
++      const staged = () => store.db.prepare("select plan from remnic_embed_parts where seq=0").get();
++      const original = staged();
++      expect(original).toBeTruthy();
++      const other = () => generateEmbeddings(store, { model: "other", remnicSlice: "background" });
++      await other(); // Small unstarted document first.
++      await other();
++      expect(staged()).not.toEqual(original);
++      clearAllEmbeddings(store.db, "docs");
++      expect(staged()).toBeFalsy();
++    } finally {
++      setDefaultLlamaCpp(null);
++      await cleanupTestDb(store);
++    }
++  });
++
+   test("Remnic skips only archived questions in both embedding work and status", async () => {
+     const store = await createTestStore();

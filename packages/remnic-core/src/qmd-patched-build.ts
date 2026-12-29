@@ -48,6 +48,7 @@ export const QMD_PATCHED_RELEASES: QmdPatchReleaseMap = {
       "qmd-2.9.0-question-archives.patch",
       "qmd-2.9.0-stable-lifecycle.patch",
       "qmd-2.9.0-lexical-join.patch",
+      "qmd-2.9.0-fresh-first.patch",
     ],
   },
 };
@@ -71,6 +72,8 @@ export interface QmdPatchMarkers {
   stableLifecycle: boolean;
   /** Scoped FTS probes matching rowids and result metadata uses collection/path keys. */
   lexicalJoin: boolean;
+  /** Both the queue and CLI slice protocol are present. */
+  freshFirst: boolean;
 }
 
 export interface QmdInstallProbe {
@@ -100,6 +103,7 @@ const MARKER_STRINGS = {
   cancelCursor: { file: "dist/llm.js", needle: "qmd rerank aborted" },
   questionArchives: { file: "dist/store.js", needle: "REMNIC_QMD_SKIP_QUESTION_ARCHIVES" },
   stableLifecycle: { file: "dist/store.js", needle: "REMNIC_QMD_STABLE_LIFECYCLE" },
+  freshFirst: { file: "dist/store.js", needle: "remnic_embed_priority" },
   lexicalJoin: { file: "dist/store.js", needle: 'scoped ? "CROSS JOIN" : "JOIN"' },
 } satisfies Record<keyof QmdPatchMarkers, { file: string; needle: string }>;
 const DOCTOR_MARKER = { file: "dist/cli/qmd.js", needle: "QMD_VRAM_PADDING_MB" };
@@ -229,6 +233,7 @@ async function readMarkers(packageDir: string): Promise<QmdPatchMarkers | null> 
     cancelCursor: llmJs.includes(MARKER_STRINGS.cancelCursor.needle),
     questionArchives: storeJs.includes(MARKER_STRINGS.questionArchives.needle),
     stableLifecycle: storeJs.includes(MARKER_STRINGS.stableLifecycle.needle) && cliJs.includes(MARKER_STRINGS.stableLifecycle.needle),
+    freshFirst: storeJs.includes(MARKER_STRINGS.freshFirst.needle) && cliJs.includes("QMD_EMBED_SLICE "),
     lexicalJoin: storeJs.includes(MARKER_STRINGS.lexicalJoin.needle) &&
       (await readFile(path.join(packageDir, METADATA_MARKER.file), "utf8").catch(() => "")).includes(METADATA_MARKER.needle),
   };

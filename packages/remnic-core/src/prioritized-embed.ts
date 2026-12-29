@@ -2,7 +2,7 @@
  * Prioritized embedding: debounce and batch-trigger collection-level QMD embeds
  * so fresh memory writes become searchable within minutes. The QMD CLI does not
  * support per-file embed targeting; each trigger runs `qmd embed -c <collection>`
- * which embeds all pending files. Batching avoids hammering the CLI on every write.
+ * which selects fresh hashes on the paired daemon. Batching avoids hammering the CLI on every write.
  *
  * Writes are keyed by namespace so a write persisted into a non-default namespace
  * is embedded against that namespace's own QMD collection/backend, not the default

@@ -23,9 +23,9 @@ import {
   autoUpgradeInstallsStockPackage,
   versionAtLeast,
 } from "./qmd-preflight.js";
-import { EMPTY_QMD_STATUS, type QmdStatusReport, embedQmdFiles, fetchQmdStatus } from "./qmd-status.js";
+import { EMPTY_QMD_STATUS, type QmdStatusReport, embedQmdFiles, fetchQmdStatus, moreEmbedWork } from "./qmd-status.js";
 import { parseOperationalHealth, qmdHealthResponseSchema, UNKNOWN_OPERATIONAL_HEALTH } from "./qmd-health-metadata.js";
-import { scheduleQmdCommand } from "./qmd-writer-control.js";
+import { scheduleQmdCommand, withFreshQmdWrite } from "./qmd-writer-control.js";
 import {
   getGlobalQmdState,
   type QmdGlobalState,
@@ -416,7 +416,7 @@ async function runQmd(
   if (metadataProbe) return spawn().result;
   for (let attempt = 1; ; attempt++) {
     try {
-      return await scheduleQmdCommand(writer, admissionSignal, spawn);
+      return await scheduleQmdCommand(writer, admissionSignal, spawn, runtimeEnv?.REMNIC_QMD_EMBED_SLICE === "background");
     } catch (err) {
       if (!writer || attempt >= 3 || isAbortError(err) || !isSqliteBusyError(errorMessage(err))) throw err;
       // Another process holds the DB. Re-enter admission for every retry.
@@ -828,6 +828,9 @@ export class QmdClient
   private readonly updateTimeoutMs: number;
   private readonly embedTimeoutMs: number;
   private readonly shutdownSignal?: AbortSignal;
+  private readonly embedSlices = createInflightJoiner<CommandOutput>();
+  private readonly embedTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly embedStop = new AbortController();
   private readonly updateMinIntervalMs: number;
   private readonly slowLog?: { enabled: boolean; thresholdMs: number };
   private readonly configuredQmdPath?: string;
@@ -1530,6 +1533,9 @@ export class QmdClient
   }
 
   async dispose(): Promise<void> {
+    this.embedStop.abort();
+    for (const timer of this.embedTimers.values()) clearTimeout(timer);
+    this.embedTimers.clear();
     this.daemonGeneration++;
     const session = this.daemonSession;
     this.daemonSession = null;
@@ -1613,10 +1619,17 @@ export class QmdClient
   private async runQmdCommand(
     args: string[],
     timeoutMs: number,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    slice?: "fresh" | "background",
   ): Promise<{ stdout: string; stderr: string }> {
     const commandArgs =
       this.qmdIndexName && this.qmdCapabilities.mcpIndexSelection ? ["--index", this.qmdIndexName, ...args] : args;
+    if (slice && this.shutdownSignal) {
+      const env = { ...this.qmdRuntimeEnv, REMNIC_QMD_EMBED_SLICE: slice };
+      const stop = AbortSignal.any([this.shutdownSignal, this.embedStop.signal]);
+      return this.embedSlices.join(JSON.stringify([slice, ...commandArgs]), signal, shared =>
+        runQmd(commandArgs, timeoutMs, this.qmdPath, shared, env, stop));
+    }
     return runQmd(commandArgs, timeoutMs, this.qmdPath, signal, this.qmdRuntimeEnv, this.shutdownSignal);
   }
 
@@ -2707,21 +2720,42 @@ export class QmdClient
     if (this.available === false || filePaths.length === 0) {
       return false;
     }
-    const result = await embedQmdFiles(
-      (args, timeoutMs) => this.runQmdCommand(args, timeoutMs),
+    const result = await withFreshQmdWrite(() => embedQmdFiles(
+      (args, timeoutMs) => args[0] === "embed"
+        ? this.runEmbedSlices(args, timeoutMs, "fresh") : this.runQmdCommand(args, timeoutMs),
       this.collection,
       filePaths,
       300_000,
       this.embedTimeoutMs,
       this.buildEmbedArgs(this.collection)
-    );
+    ));
     if (result.embedded) clearQmdResultCaches();
     return result.ok;
   }
 
+  private async runEmbedSlices(
+    args: string[], timeoutMs: number, mode: "fresh" | "background", scheduleNext?: () => void, continuing = false,
+  ): Promise<CommandOutput> {
+    if (!this.shutdownSignal) return this.runQmdCommand(args, timeoutMs);
+    for (;;) {
+      this.shutdownSignal.throwIfAborted();
+      if (this.embedStop.signal.aborted) throw abortError("QMD client disposed");
+      const output = await this.runQmdCommand(args, timeoutMs, undefined, mode);
+      clearQmdResultCaches();
+      if (!moreEmbedWork(output.stdout, continuing)) return output;
+      // A scheduled pass must return so maintenance can index new writes. Strict callers wait.
+      if (scheduleNext) {
+        scheduleNext();
+        return output;
+      }
+      continuing = true;
+      await sleepWithSignal(1000, this.shutdownSignal);
+    }
+  }
+
   private async runEmbedForCollection(
     collection: string,
-    options: { perCollectionThrottle: boolean; strict?: boolean }
+    options: { perCollectionThrottle: boolean; strict?: boolean; continuing?: boolean }
   ): Promise<void> {
     if (this.available === false) {
       if (options.strict) throw new Error("QMD unavailable");
@@ -2741,7 +2775,7 @@ export class QmdClient
         return;
       }
       const lastCollectionRun = globalState.lastEmbedByCollectionMs[name];
-      if (Number.isFinite(lastCollectionRun) && now - lastCollectionRun < this.updateMinIntervalMs) {
+      if (!options.continuing && Number.isFinite(lastCollectionRun) && now - lastCollectionRun < this.updateMinIntervalMs) {
         log.debug(`QMD embed: suppressed by per-collection min-interval gate (${name})`);
         if (options.strict) throw new Error("QMD embed skipped by per-collection min-interval gate");
         return;
@@ -2758,7 +2792,7 @@ export class QmdClient
         if (options.strict) throw new Error("QMD embed skipped by recent failure backoff");
         return;
       }
-      if (globalState.lastGlobalEmbedRunAtMs && now - globalState.lastGlobalEmbedRunAtMs < this.updateMinIntervalMs) {
+      if (!options.continuing && globalState.lastGlobalEmbedRunAtMs && now - globalState.lastGlobalEmbedRunAtMs < this.updateMinIntervalMs) {
         log.debug("QMD embed: suppressed by global min-interval gate");
         if (options.strict) throw new Error("QMD embed skipped by global min-interval gate");
         return;
@@ -2771,7 +2805,17 @@ export class QmdClient
     }
     try {
       const startedAtMs = Date.now();
-      await this.runQmdCommand(this.buildEmbedArgs(name), this.embedTimeoutMs);
+      const scheduleNext = () => {
+        if (this.embedStop.signal.aborted || this.shutdownSignal?.aborted || this.embedTimers.has(name)) return;
+        const timer = setTimeout(() => {
+          this.embedTimers.delete(name);
+          void this.runEmbedForCollection(name, { ...options, continuing: true });
+        }, 1000);
+        timer.unref();
+        this.embedTimers.set(name, timer);
+      };
+      await this.runEmbedSlices(this.buildEmbedArgs(name), this.embedTimeoutMs, "background",
+        options.strict ? undefined : scheduleNext, options.continuing);
       const durationMs = Date.now() - startedAtMs;
       if (this.slowLog?.enabled && durationMs >= this.slowLog.thresholdMs) {
         log.warn(`SLOW QMD embed: durationMs=${durationMs}`);
@@ -2787,7 +2831,7 @@ export class QmdClient
       log.debug(`QMD embed completed for collection=${name}`);
     } catch (err) {
       let failure: unknown = err;
-      if (isVectorDimensionMismatchError(err)) {
+      if (!this.shutdownSignal && isVectorDimensionMismatchError(err)) {
         try {
           log.warn(`QMD embed for collection ${name} hit a vector dimension mismatch; retrying with force re-embed`);
           await this.runQmdCommand(this.buildEmbedArgs(name, true), this.embedTimeoutMs);

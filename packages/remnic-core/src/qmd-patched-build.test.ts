@@ -20,9 +20,10 @@ const PATCHED_LLM_JS = [
   "function isJsonRpcStdoutChunk(line) { return true; }",
   'log.warn("qmd rerank aborted");',
 ].join("\n");
-const STOCK_MARKERS = { vramPadding: false, stdoutJsonRpc: false, cancelCursor: false, questionArchives: false, stableLifecycle: false, lexicalJoin: false };
+const STOCK_MARKERS = { vramPadding: false, stdoutJsonRpc: false, cancelCursor: false, questionArchives: false, stableLifecycle: false, lexicalJoin: false, freshFirst: false };
 const PREVIOUS_STORE_JS = "process.env.REMNIC_QMD_SKIP_QUESTION_ARCHIVES\nprocess.env.REMNIC_QMD_STABLE_LIFECYCLE";
-const PATCHED_STORE_JS = PREVIOUS_STORE_JS + '\nscoped ? "CROSS JOIN" : "JOIN"';
+const LEXICAL_STORE_JS = PREVIOUS_STORE_JS + '\nscoped ? "CROSS JOIN" : "JOIN"';
+const PATCHED_STORE_JS = LEXICAL_STORE_JS + "\nremnic_embed_priority";
 const RELEASE_PATCHES = [
   "qmd-2.9.0-stdio-stdout.patch",
   "qmd-2.9.0-vram-padding.patch",
@@ -30,9 +31,11 @@ const RELEASE_PATCHES = [
   "qmd-2.9.0-question-archives.patch",
   "qmd-2.9.0-stable-lifecycle.patch",
   "qmd-2.9.0-lexical-join.patch",
+  "qmd-2.9.0-fresh-first.patch",
 ];
 const STOCK_LLM_JS = "export async function getLlama() { return null; }\n";
-const CLI_JS_PATCHED = "// QMD_VRAM_PADDING_MB documented\nprocess.env.REMNIC_QMD_STABLE_LIFECYCLE\n";
+const PREVIOUS_CLI_JS = "// QMD_VRAM_PADDING_MB documented\nprocess.env.REMNIC_QMD_STABLE_LIFECYCLE\n";
+const CLI_JS_PATCHED = PREVIOUS_CLI_JS + "QMD_EMBED_SLICE ";
 const CLI_JS_STOCK = "// cli bundle\n";
 
 async function makeQmdPackage(options: {
@@ -78,7 +81,7 @@ function probeWith(overrides: Partial<QmdInstallProbe>): QmdInstallProbe {
     versionTuple: parseQmdVersion("2.9.0"),
     binaryPath: "/usr/local/bin/qmd",
     packageDir: "/usr/local/lib/node_modules/@tobilu/qmd",
-    markers: { vramPadding: true, stdoutJsonRpc: true, cancelCursor: true, questionArchives: true, stableLifecycle: true, lexicalJoin: true },
+    markers: { vramPadding: true, stdoutJsonRpc: true, cancelCursor: true, questionArchives: true, stableLifecycle: true, lexicalJoin: true, freshFirst: true },
     patched: true,
     ...overrides,
   };
@@ -108,6 +111,7 @@ test("probeQmdInstall reports patched markers for a patched package", async () =
     questionArchives: true,
     stableLifecycle: true,
     lexicalJoin: true,
+    freshFirst: true,
   });
 });
 
@@ -121,6 +125,16 @@ test("probeQmdInstall reports patched=false for a stock package", async () => {
   assert.equal(probe.markers?.vramPadding, false);
   assert.equal(probe.markers?.stdoutJsonRpc, false);
   assert.equal(probe.markers?.cancelCursor, false);
+});
+
+test("the six-patch build and either half of the slice protocol need an upgrade", async t => {
+  for (const options of [{ storeJs: LEXICAL_STORE_JS, cliJs: PREVIOUS_CLI_JS }, { storeJs: LEXICAL_STORE_JS }, { cliJs: PREVIOUS_CLI_JS }]) {
+    const { root, bin } = await makeQmdPackage(options);
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const probe = await probeQmdInstall({ qmdPath: bin, run: versionRunner("qmd 2.9.0") });
+    assert.equal(probe.markers?.freshFirst, false);
+    assert.equal(planQmdPatch(probe, "2.9.0").action, "build");
+  }
 });
 
 test("the five-patch build and either half of the lexical patch need an upgrade", async t => {
