@@ -1,12 +1,9 @@
 /**
  * Scheduled rebuild of the root memory projection (issue #2119).
  *
- * The projection (`state/memory-projection.sqlite`) is otherwise rebuild-only
- * (manual CLI / tests), so it goes stale as the lifecycle ledger grows and
- * timeline/browse consumers silently fall back to full-corpus scans. The
- * MaintenanceScheduler fires this alongside ledger compaction on every
- * maintenance request — interval-throttled, single-flighted, never awaited,
- * never throws.
+ * Incremental recall updates do not refresh the lifecycle timeline. Check
+ * for a rebuild alongside ledger compaction on each maintenance request,
+ * without blocking the caller or starting overlapping rebuilds.
  *
  * The rebuild runs in a forked child so the corpus and lifecycle ledger are
  * not allocated in the daemon heap. An unlocked secure store stays in-process:

@@ -12,18 +12,13 @@ import { coerceBooleanLike, coerceNumber } from "./connectors/coerce.js";
 export interface ProjectionRebuildScheduleConfig {
   /**
    * Enable the maintenance-scheduled rebuild of `state/memory-projection.sqlite`.
-   * The projection is otherwise rebuild-only (manual CLI / tests), so it rots as
-   * the lifecycle ledger grows and timeline/browse consumers silently regress to
-   * full-corpus fallback scans. Default true — mirrors lifecycle-ledger
-   * auto-compaction, which is likewise enabled-by-default to keep a state file
-   * healthy. Set false to disable (operators can still cron the CLI rebuild).
+   * Refresh timeline and browse data and repair missed incremental recall updates.
+   * Default true. Set false to rely on manual rebuilds.
    */
   projectionRebuildEnabled: boolean;
   /**
-   * Minimum interval between scheduled projection rebuilds. A rebuild is skipped
-   * when the projection's `rebuiltAt` meta is younger than this, so a burst of
-   * maintenance requests cannot fan into back-to-back rebuilds. Floored at 60s.
-   * Default 6h (matches memoryLifecycleLedgerCompactMinIntervalMs).
+   * Normal rebuild cadence (default 6h, minimum 60s). A missed recall version
+   * can trigger an earlier repair. Repeated repairs back off to this interval.
    */
   projectionRebuildIntervalMs: number;
   /**
