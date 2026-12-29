@@ -753,6 +753,21 @@ function coordinatorFor(config: PluginConfig): RecallRerankCoordinator {
   });
 }
 
+test("speculative memories cannot displace reliable results at topK=1", async () => {
+  const rows = [
+    { ...result("weak", 1), confidence: 0.2 },
+    { ...result("strong", 0.9), confidence: 0.9 },
+  ];
+  for (const enabled of [false, true]) {
+    const coord = coordinatorFor(await baseConfig({ recallConfidenceGateEnabled: enabled }));
+    const expected = [enabled ? "strong" : "weak"];
+    const full = coord.diversifyRecallResultsWithHeadroom("memories", rows, 1);
+    assert.deepEqual(full.appliedResults.map(row => row.docid), expected);
+    assert.deepEqual(coord.diversifyAndLimitRecallResults("memories", rows, 1).map(row => row.docid), expected);
+    assert.deepEqual(coord.diversifyAndLimitRecallResults("memories", rows, 0), []);
+  }
+});
+
 const WORTH_RESULTS = [result("bad", 100), result("good", 0.1)];
 const WORTH_FM = facts([["bad", 0, 10], ["good", 10, 0]]);
 const TRUST_CONFIG = { recallMemoryWorthFilterEnabled: false, trustScoreEnabled: true, recallMmrEnabled: true, recallMmrLambda: 1 };

@@ -20,6 +20,7 @@ import type { PluginConfig, QmdSearchResult, MemoryFile } from "../types.js";
 import type { StorageManager } from "../index.js";
 import { log } from "../logger.js";
 import { deduplicateRecallCandidatesByClaim } from "../recall-claim-dedup.js";
+import { reliableResults } from "../memory-worth.js";
 import {
   applyMemoryWorthFilter,
   buildMemoryWorthCounterMap,
@@ -669,14 +670,13 @@ export class RecallRerankCoordinator {
       typeof limit === "number" && Number.isFinite(limit)
         ? Math.max(0, Math.floor(limit))
         : 0;
+    const pool = Array.isArray(results) ? results : [];
+    const reliable = reliableResults(pool, sectionId === "memories" && caps.recallConfidenceGate);
+    // Keep an all-speculative match distinguishable from no match for the publisher's abstention.
+    const eligible = reliable.length ? reliable : pool;
     // #2859: reconcile pairs before the user cap/MMR so orphan removal
     // happens pre-truncation, never post-cap.
-    const candidates =
-      stateViewActive === true && Array.isArray(results)
-        ? reconcileStateViewPairs(results)
-        : Array.isArray(results)
-          ? results
-          : [];
+    const candidates = stateViewActive === true ? reconcileStateViewPairs(eligible) : eligible;
     let orderedPool: QmdSearchResult[] | undefined;
     /** Best first. With `head`, only the first `head` rows are certain to be present; they match the full order. */
     const orderPool = (head?: number): QmdSearchResult[] => {

@@ -437,8 +437,7 @@ export class RecallEntryCoordinator {
     const trusted = trustByPath
       ? options.results.filter((r) => !trustResultFor(trustByPath, r)?.quarantined)
       : options.results;
-    // shortcut: runs after the top-K cut, so a dropped row leaves its slot empty;
-    // move it before the cut if gated recalls come back too short.
+    // An all-speculative pool still reaches publication to signal abstention, never to inject its text.
     const reliable = reliableResults(trusted, resolveCapabilities(this.deps.config).recallConfidenceGate);
     if (reliable.length === 0 && trusted.length > 0) {
       this.deps.appendRecallSection(
