@@ -21,30 +21,32 @@ index 8d20307..8c1012b 100644
 +        ${questionArchiveFilter()}
          AND (v.hash IS NULL OR v.chunk_count < v.expected_chunks)
 diff --git a/test/store.test.ts b/test/store.test.ts
-index 6f9f27e..89b759b 100644
+index 6f9f27e..0208266 100644
 --- a/test/store.test.ts
 +++ b/test/store.test.ts
-@@ -5602,2 +5602,26 @@ describe("Embedding batching", () => {
+@@ -5602,2 +5602,28 @@ describe("Embedding batching", () => {
 
 +  test("Remnic skips only archived questions in both embedding work and status", async () => {
 +    const store = await createTestStore();
 +    const { db } = store;
 +    store.llm = createFakeEmbedLlm() as any;
 +    setDefaultLlamaCpp(createFakeTokenizer() as any);
++    const previous = process.env.REMNIC_QMD_SKIP_QUESTION_ARCHIVES;
 +    try {
 +      await insertTestDocument(db, "docs", { displayPath: "questions/archive/old.md", body: "Retired" });
 +      await insertTestDocument(db, "docs", { displayPath: "namespaces/team/questions/archive/a.md", body: "Expired" });
 +      await insertTestDocument(db, "docs", { displayPath: "questions/archive/b.md", body: "Shared" });
 +      await insertTestDocument(db, "docs", { displayPath: "facts/b.md", body: "Shared" });
 +      await insertTestDocument(db, "docs", { displayPath: "questions/open.md", body: "Open" });
-+      vi.stubEnv("REMNIC_QMD_SKIP_QUESTION_ARCHIVES", "1");
++      process.env.REMNIC_QMD_SKIP_QUESTION_ARCHIVES = "1";
 +      expect(store.getHashesNeedingEmbedding()).toBe(2);
 +      expect((await generateEmbeddings(store, { collection: "docs" })).docsProcessed).toBe(2);
 +      expect(store.getHashesNeedingEmbedding()).toBe(0);
-+      vi.stubEnv("REMNIC_QMD_SKIP_QUESTION_ARCHIVES", undefined);
++      delete process.env.REMNIC_QMD_SKIP_QUESTION_ARCHIVES;
 +      expect(store.getHashesNeedingEmbedding()).toBe(2);
 +    } finally {
-+      vi.unstubAllEnvs();
++      if (previous === undefined) delete process.env.REMNIC_QMD_SKIP_QUESTION_ARCHIVES;
++      else process.env.REMNIC_QMD_SKIP_QUESTION_ARCHIVES = previous;
 +      setDefaultLlamaCpp(null);
 +      await cleanupTestDb(store);
 +    }

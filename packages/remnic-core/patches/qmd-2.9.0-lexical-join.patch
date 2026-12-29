@@ -1,0 +1,88 @@
+diff --git a/src/metadata-store.ts b/src/metadata-store.ts
+index d97e273..2b564f4 100644
+--- a/src/metadata-store.ts
++++ b/src/metadata-store.ts
+@@ -204,5 +204,14 @@ export function getMetadataByFilepath(db: Database, filepaths: readonly string[]
+   const metadataByFilepath = new Map<string, DocumentMetadata>();
+-  if (filepaths.length === 0) return metadataByFilepath;
++  // Split only at the collection boundary. These are exact stored keys,
++  // not user URLs: don't trim, decode or strip a literal query suffix.
++  const prefix = "qmd://";
++  const keys: [string, string][] = [];
++  for (const file of filepaths) {
++    if (!file.startsWith(prefix)) continue;
++    const slash = file.indexOf("/", prefix.length);
++    if (slash < 0) continue;
++    keys.push([file.slice(prefix.length, slash), file.slice(slash + 1)]);
++  }
++  if (keys.length === 0) return metadataByFilepath;
+
+-  const placeholders = filepaths.map(() => "?").join(", ");
+   const rows = db.prepare(`
+@@ -212,4 +221,6 @@ export function getMetadataByFilepath(db: Database, filepaths: readonly string[]
+     WHERE d.active = 1
+-      AND 'qmd://' || d.collection || '/' || d.path IN (${placeholders})
+-  `).all(...filepaths) as { filepath: string; metadata_json: string }[];
++      AND (d.collection, d.path) IN (
++        SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]') FROM json_each(?)
++      )
++  `).all(JSON.stringify(keys)) as { filepath: string; metadata_json: string }[];
+
+diff --git a/src/store.ts b/src/store.ts
+index 9c2c5d3..462b3b8 100644
+--- a/src/store.ts
++++ b/src/store.ts
+@@ -5361,2 +5361,4 @@ export function searchFTS(db: Database, query: string, limit: number = 20, colle
+   const scoped = Boolean(names || filter);
++  // MATERIALIZED alone lets SQLite visit every document in scope before
++  // probing the matches. CROSS JOIN keeps matching rowids on the outside.
+
+@@ -5378,3 +5380,3 @@ export function searchFTS(db: Database, query: string, limit: number = 20, colle
+     FROM fts_matches fm
+-    JOIN documents d ON d.id = fm.rowid
++    ${scoped ? "CROSS JOIN" : "JOIN"} documents d ON d.id = fm.rowid
+     JOIN content ON content.hash = d.hash
+diff --git a/test/metadata-discovery.test.ts b/test/metadata-discovery.test.ts
+index efd6192..2b45ed3 100644
+--- a/test/metadata-discovery.test.ts
++++ b/test/metadata-discovery.test.ts
+@@ -24,2 +24,3 @@ import {
+   countMetadataKeys,
++  getMetadataByFilepath,
+   listMetadata,
+@@ -60,5 +61,5 @@ let documentCounter = 0;
+ /** Insert an active document with extracted metadata. Every body contains "doc" so FTS can reach it. */
+-async function insertMetadataDoc(collection: string, metadata: DocumentMetadata): Promise<number> {
++async function insertMetadataDoc(collection: string, metadata: DocumentMetadata, path?: string): Promise<number> {
+   documentCounter += 1;
+-  const path = `doc-${documentCounter}.md`;
++  path ??= `doc-${documentCounter}.md`;
+   const content = `# doc ${documentCounter}\n\nbody of doc ${documentCounter}\n`;
+@@ -107,2 +108,27 @@ function planOf(sql: string): string[] {
+
++test("scoped keyword search probes documents by matching rowid", async () => {
++  await insertMetadataDoc("notes", { status: "ready" });
++  const statements: string[] = [];
++  const db = observeStatements(store.db, sql => statements.push(sql));
++  const unscoped = searchFTS(store.db, "doc", 1);
++  expect(unscoped[0]?.metadata).toEqual({ status: "ready" });
++  expect(searchFTS(db, "doc", 1, "notes")).toEqual(unscoped);
++  expect(planOf(statements[0]!)).toContainEqual(expect.stringContaining("SEARCH d USING INTEGER PRIMARY KEY"));
++});
++
++test("metadata lookup probes exact collection/path keys in one batch", async () => {
++  const path = "folder/a ?index=%23.md";
++  await insertMetadataDoc("notes", { status: "ready" }, path);
++  await insertMetadataDoc("other", { status: "draft" }, path);
++  const inactive = await insertMetadataDoc("notes", { status: "old" }, "old.md");
++  store.db.prepare("UPDATE documents SET active = 0 WHERE id = ?").run(inactive);
++  const statements: string[] = [];
++  const db = observeStatements(store.db, sql => statements.push(sql));
++  const file = `qmd://notes/${path}`;
++  const metadata = getMetadataByFilepath(db, [file, file, `//other/${path}`, "qmd://notes/old.md"]);
++  expect(metadata).toEqual(new Map([[file, { status: "ready" }]]));
++  expect(statements).toHaveLength(1);
++  expect(planOf(statements[0]!)).toContainEqual(expect.stringContaining("collection=? AND path=?"));
++});
++
+ function summaryOf(keys: MetadataKeySummary[], key: string): MetadataKeySummary {
