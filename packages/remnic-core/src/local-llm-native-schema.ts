@@ -11,8 +11,16 @@
  */
 
 import type { ResponseFormatJSONSchema } from "openai/resources/shared";
+import { z } from "zod";
 import type { LocalLlmChatCompletionOptions } from "./local-llm-helpers.js";
 import type { ModelRegistry } from "./model-registry.js";
+
+export function isOfficialDeepSeekFlash(model: string, url: string): boolean {
+  const endpoint = model === "deepseek-flash" ? URL.parse(url) : null;
+  return endpoint?.protocol === "https:" && endpoint.host === "api.deepseek.com";
+}
+
+export const flashReplyText = z.string().trim().min(1);
 
 /** The chat-completions wire body; optional keys are capability-gated additions. */
 export interface LocalLlmChatRequestBody {
@@ -67,7 +75,7 @@ export class NativeSchemaGate {
   recordSuccess(requestBody: LocalLlmChatRequestBody, modelId: string): void {
     const registry = this.registry();
     if (
-      !requestBody.response_format ||
+      requestBody.response_format?.type !== "json_schema" ||
       !registry ||
       registry.getStructuredOutput(modelId) !== undefined
     ) {
