@@ -12,6 +12,7 @@ import { appendFile, copyFile, mkdir, readdir, readFile, stat, truncate, writeFi
 import path from "node:path";
 import test from "node:test";
 
+import { openBetterSqlite3 } from "../runtime/better-sqlite.js";
 import { runSqlInSecondProcess } from "../testing/second-sqlite-process.js";
 import { withTempDir } from "../testing/tmp-dir.js";
 import type { BufferEntryState, BufferTurn } from "../types.js";
@@ -147,5 +148,30 @@ test("a save that cannot get the write lock rejects, reads still answer, and the
 
     assert.deepEqual(await wal.save("pi:alpha", entry(alpha)), { status: "saved" });
     assert.deepEqual(await reopened(stateDir), { "pi:alpha": ["a1", "a2", "a3", "a4"], "pi:beta": ["b1"] });
+  }, "remnic-wal-faults-");
+});
+
+test("failure inserting an appended turn rolls back the tail and its revision", async () => {
+  await withTempDir(async (stateDir) => {
+    const { wal, alpha } = await saveThree(stateDir);
+    const db = openBetterSqlite3(dbFile(stateDir));
+    try {
+      const stamp = db.prepare("SELECT rev, turn_count FROM session_state WHERE key = 'pi:alpha'");
+      const before = stamp.get();
+      db.exec(`CREATE TRIGGER reject_tail BEFORE INSERT ON session_turns
+               WHEN NEW.key = 'pi:alpha' AND NEW.ord = 4 BEGIN
+                 SELECT RAISE(ABORT, 'rejected tail');
+               END`);
+      alpha.push(turn("a4", "pi:alpha"), turn("a5", "pi:alpha"));
+      await assert.rejects(wal.save("pi:alpha", entry(alpha)), /rejected tail/);
+      assert.deepEqual(stamp.get(), before);
+      assert.deepEqual((await reopened(stateDir))["pi:alpha"], ["a1", "a2", "a3"]);
+
+      db.exec("DROP TRIGGER reject_tail");
+      await wal.save("pi:alpha", entry(alpha));
+      assert.deepEqual((await reopened(stateDir))["pi:alpha"], ["a1", "a2", "a3", "a4", "a5"]);
+    } finally {
+      db.close();
+    }
   }, "remnic-wal-faults-");
 });
