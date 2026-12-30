@@ -59,6 +59,9 @@ test("Flash uses JSON object mode, separates untrusted transcript and does not l
   assert.equal(system.role, "system");
   assert.match(system.content, /untrusted transcript/);
   assert.match(system.content, /"facts"/);
+  assert.match(system.content, /category, content, confidence.*tags/);
+  assert.match(system.content, /person, project, tool, company, place, other/);
+  assert.match(system.content, /structuredAttributes.*strings/);
   assert.doesNotMatch(system.content, /suggestions/);
   assert.equal(user.role, "user");
   assert.ok(user.content.includes(suggestions));
@@ -69,6 +72,61 @@ test("Flash uses JSON object mode, separates untrusted transcript and does not l
   assert.equal(result.facts[0]?.content, fact);
   assert.deepEqual(requests[1].response_format, body.response_format);
   assert.equal(registry.getStructuredOutput(body.model), "none");
+});
+
+test("Flash normalizes metadata without dropping facts or inferring a shareable subject", async t => {
+  const { extract } = fixture(t);
+  const first = "My NAS backup settings are copies: 2, encrypted: false.";
+  const second = "The NAS verifies backup integrity every Sunday.";
+  const result = await extract(JSON.stringify({
+    ...empty,
+    facts: [
+      { category: "fact", content: first, confidence: "0.7", subject: "system", structuredAttributes: { copies: 2, encrypted: false } },
+      { category: "fact", content: second, confidence: 1, subject: "agent", tags: ["storage"] },
+    ],
+    entities: [{ name: "nas", type: "device", facts: [fact] }],
+  }), "stop", "", ` ${first} ${second}`);
+  assert.equal(result.extractionFailure, undefined);
+  assert.deepEqual(result.facts.map(f => [f.confidence, f.subject, f.tags]), [[0.7, "user", []], [1, "agent", ["storage"]]]);
+  assert.deepEqual(result.facts[0].structuredAttributes, { copies: "2", encrypted: "false" });
+  assert.equal(result.entities[0].type, "other");
+});
+
+test("Flash reports bounded schema paths and codes, never provider keys, values or messages", async t => {
+  const { extract } = fixture(t);
+  const lines: string[] = [];
+  initLogger({ info() {}, warn: message => lines.push(message), error() {} });
+  t.after(resetLogger);
+  const secret = "PrivateIdentifier";
+  const row = { category: "fact", content: secret, confidence: 1, tags: [] };
+  const result = await extract(JSON.stringify({
+    ...empty, [secret]: secret,
+    facts: [{ ...row, structuredAttributes: { [secret]: { nested: secret } } }, ...Array(12).fill({ ...row, scope: secret })],
+  }));
+  assert.equal(result.extractionFailureClass, "local_llm_parse_rejected");
+  const line = lines.find(s => s.includes("unusable local reply"))!;
+  assert.match(line, /facts\.0\.structuredAttributes:invalid_union/);
+  assert.match(line, /facts\.1\.scope:invalid_value/);
+  assert.doesNotMatch(line, /facts\.12\./);
+  assert.ok(lines.every(s => !s.includes(secret)));
+});
+
+test("Flash never acknowledges an unusable or partially invalid window", async t => {
+  const { extract } = fixture(t);
+  const row = { category: "fact", content: fact, tags: [], confidence: 1 };
+  for (const bad of [
+    { content: " " }, { content: "<source-grounded statement>" }, { scope: "shared" },
+    { category: "procedure", procedureSteps: [] }, { category: "reasoning_trace" },
+    { category: "procedure", procedureSteps: [{ order: 1, intent: "verify" }, { order: 2, intent: " " }] },
+    { category: "reasoning_trace", reasoningTrace: {
+      steps: [{ order: 1, description: "verify" }, { order: 2, description: " " }], finalAnswer: "done",
+    } },
+    { confidence: "" }, { confidence: "1.1" }, { confidence: false }, { tags: "storage" },
+  ]) {
+    const result = await extract(JSON.stringify({ ...empty, facts: [row, { ...row, ...bad }] }));
+    assert.equal(result.extractionFailureClass, "local_llm_parse_rejected");
+    assert.deepEqual(result.facts, []);
+  }
 });
 
 test("Flash rejects malformed, truncated, blank and reasoning-only replies", async (t) => {
