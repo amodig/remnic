@@ -32,7 +32,7 @@ import {
   type LocalLlmChatCompletionOptions,
   type LocalLlmChatCompletionResult,
 } from "./local-llm-helpers.js";
-import { NativeSchemaGate, type LocalLlmChatRequestBody } from "./local-llm-native-schema.js";
+import { flashReplyText, isOfficialDeepSeekFlash, NativeSchemaGate, type LocalLlmChatRequestBody } from "./local-llm-native-schema.js";
 import { ExtractionLaneRoute } from "./local-llm-extraction-lane.js";
 import { isObjectRecord, orderedLocalServers, type LocalLlmType } from "./local-llm-servers.js";
 export type { LocalLlmType } from "./local-llm-servers.js";
@@ -895,7 +895,9 @@ export class LocalLlmClient {
         max_tokens: options.maxTokens ?? 4096,
         stream: false,
       };
-      this.nativeSchemaGate.attach(requestBody, options, requestModel);
+      const flashJson = operation === "extraction" && options.responseFormat?.type === "json_object" && isOfficialDeepSeekFlash(requestModel, chatUrl);
+      if (flashJson) requestBody.response_format = { type: "json_object" };
+      else this.nativeSchemaGate.attach(requestBody, options, requestModel);
 
       // Suppress thinking for operations that benefit from terse output:
       // thinking-capable models default to thinking-on; `chat_template_kwargs:
@@ -990,7 +992,7 @@ export class LocalLlmClient {
           responseBody = await response.text();
           if (
             response.status === 400 &&
-            requestBody.response_format &&
+            requestBody.response_format?.type === "json_schema" &&
             isUnsupportedJsonSchemaError(`400 ${responseBody}`)
           ) {
             this.nativeSchemaGate.rememberRejection(requestModel);
@@ -1160,12 +1162,10 @@ export class LocalLlmClient {
         `local LLM response: choices=${data.choices?.length}, usage=${JSON.stringify(data.usage)}`,
       );
 
-      // Thinking models (e.g. Qwen 3.5) may put their response in
-      // `reasoning_content` and leave `content` empty. Fall back to
-      // reasoning_content so engram still gets a usable result.
       const msg = data.choices?.[0]?.message;
       if (options.failureDiag) options.failureDiag.finishReason = data.choices?.[0]?.finish_reason;
-      const content = msg?.content || msg?.reasoning_content || "";
+      // Some thinking models use reasoning_content for their reply; Flash JSON mode must not.
+      const content = flashJson ? flashReplyText.safeParse(msg?.content).data : msg?.content || msg?.reasoning_content || "";
       if (!content) {
         log.warn(`local LLM returned empty content.${options.redactProviderErrors ? "" : ` choices=${JSON.stringify(data.choices)?.slice(0, 200)}`}`);
         return null;
