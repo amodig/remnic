@@ -1,6 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import path from "node:path";
 import { serializeMutations, withHeldFileLock } from "../utils/serialize-mutations.js";
+import { TimeSlice } from "../time-slice.js";
 // Import from the real modules, NOT the ../index.js barrel: a barrel edge
 // from orchestration code that explicit-capture.ts imports re-orders module
 // initialization and leaves access-boundary's registry in TDZ (#3354).
@@ -33,21 +34,6 @@ export interface FactDedupMatchOptions {
   readonly citationTemplate: string;
 }
 
-function matchesActiveConnectorDuplicate(memory: MemoryFile, opts: FactDedupMatchOptions): boolean {
-  if (memory.frontmatter.category !== opts.category) return false;
-  if ((memory.frontmatter.status ?? "active") !== "active") return false;
-  // Thread 5 (QPDE5): for procedures the hash is keyed on the full
-  // body (title + steps via buildProcedurePersistBody), so compare
-  // against contentHashDedupKey — not the canonical title-only form.
-  // Thread 3 (QO42V): facts with structuredAttributes get an appended
-  // [Attributes: ...] suffix in the stored body that the hash key lacks;
-  // strip it before comparing so same-connector enriched facts dedup
-  // correctly.
-  if (normalizeStoredHashSource(stripAttributesSuffix(memory.content ?? ""), opts.citationEnabled, opts.citationTemplate) !==
-    ContentHashIndex.normalizeContent(opts.contentHashDedupKey)) return false;
-  return (memory.frontmatter.sourceConnector?.trim() || undefined) === opts.connector;
-}
-
 /**
  * Find the confirmed surviving duplicate — the complete predicate (same
  * category, active, same normalized content, same connector) that
@@ -63,11 +49,24 @@ export async function findActiveConnectorDuplicate(
     storage.readAllMemories(),
     storage.readAllColdMemories(),
   ]);
-  return (
-    hotMems.find((m) => matchesActiveConnectorDuplicate(m, opts)) ??
-    coldMems.find((m) => matchesActiveConnectorDuplicate(m, opts)) ??
-    null
-  );
+  const normalizedKey = ContentHashIndex.normalizeContent(opts.contentHashDedupKey);
+  const slice = new TimeSlice();
+  for (const tier of [hotMems, coldMems]) {
+    for (const memory of tier) {
+      if (slice.due()) await slice.pause();
+      const { frontmatter } = memory;
+      if (frontmatter.category !== opts.category || (frontmatter.status ?? "active") !== "active") continue;
+      if ((frontmatter.sourceConnector?.trim() || undefined) !== opts.connector) continue;
+      // Compare the full procedure body, but omit storage-added attributes and citations.
+      const stored = normalizeStoredHashSource(
+        stripAttributesSuffix(memory.content ?? ""),
+        opts.citationEnabled,
+        opts.citationTemplate,
+      );
+      if (stored === normalizedKey) return memory;
+    }
+  }
+  return null;
 }
 
 /**
