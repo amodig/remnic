@@ -259,6 +259,7 @@ test("a repeatedly failing group never drops: the claim keeps every turn and the
     const outcome = await d.runner.drainSession("sess-fail", { ownerId: "drain-1" });
     assert.equal(outcome.status, "failed");
     assert.equal(outcome.turnsRemaining, 2, "both turns stay as durable retryable backlog");
+    assert.equal((await d.orchestrator.buffer.getBufferSnapshot()).pendingTurnCount, 0, "even a zero-progress claim owns the live mirror");
     const claim = await d.runner.claims.load("sess-fail");
     assert.deepEqual(
       claim?.entry.turns.map((t) => t.content),

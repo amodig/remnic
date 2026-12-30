@@ -297,6 +297,67 @@ test("handover of the default key clears the legacy top-level mirror", async () 
   }
 });
 
+for (const wal of [false, true]) {
+  test(`partial claim settlement retires the live mirror without changing durable work (wal=${wal})`, async (t) => {
+    const h = makeHarness(wal);
+    t.after(h.cleanup);
+    const key = "sess-1";
+    const same = turn("two identical occurrences");
+    const retained = turn("retained context");
+    await h.buffer.addTurn(key, same);
+    await h.buffer.addTurn(key, same);
+    await h.buffer.retainDeferredTurns(key, [retained]);
+    assert.equal((await h.buffer.getBufferSnapshot()).pendingTurnCount, 3);
+    assert.equal(await h.claims.claimFromSessionFile(key, h.lease), "claimed");
+    const original = await h.claims.load(key);
+    assert.ok(original);
+    const remaining = { ...original.entry, turns: [same] };
+    await h.claims.writeEntry(key, h.lease.ownerId, remaining, original.entry);
+    const drained = await h.claims.drainedTurnsForOwner(key, h.lease.ownerId);
+    assert.ok(drained);
+    assert.equal(drained.turns[0]?.n, 1);
+
+    await h.buffer.save({ key, drained });
+    assert.equal((await h.buffer.getBufferSnapshot()).pendingTurnCount, 0);
+    assert.equal(h.buffer.entryCounts().has(key), false);
+    await h.buffer.save({ key, drained });
+    assert.deepEqual((await h.claims.load(key))?.entry, remaining);
+    assert.deepEqual(await h.claims.drainedTurns(key), drained);
+    assert.equal((await h.storage.loadBuffer()).entries?.[key], undefined);
+
+    const restarted = new SmartBuffer(makeConfig(), h.storage);
+    assert.equal((await restarted.getBufferSnapshot()).pendingTurnCount, 0);
+    assert.deepEqual((await h.claims.load(key))?.entry, remaining);
+  });
+}
+
+test("claim settlement retries an unproved default mirror and preserves a queued identical arrival", async (t) => {
+  const h = makeHarness();
+  t.after(h.cleanup);
+  const key = "default";
+  const original = turn("same content and identity", key);
+  await h.buffer.addTurn(key, original);
+  assert.equal(await h.claims.claimFromSessionFile(key, h.lease), "claimed");
+  const drained = await h.claims.drainedTurnsForOwner(key, h.lease.ownerId);
+  assert.ok(drained);
+  assert.deepEqual(drained, { turns: [], retainedTurns: [] });
+  const lock = path.join(h.stateDir, "buffer", "drain", `${bufferSessionFileName(key)}.lock`);
+  writeFileSync(lock, "active worker\n");
+  await h.buffer.save({ key, drained });
+  assert.deepEqual(h.buffer.getTurns(key), [original], "a busy claim is not proof of coverage");
+  rmSync(lock);
+
+  const reconcile = h.buffer.save({ key, drained });
+  const arrival = h.buffer.addTurn(key, original);
+  await Promise.all([reconcile, arrival]);
+  assert.deepEqual(h.buffer.getTurns(key), []);
+  assert.equal((await h.buffer.getBufferSnapshot()).pendingTurnCount, 0);
+  const pending = (await h.claims.load(key))?.entry.turns;
+  assert.deepEqual(pending?.map((t) => t.content), [original.content, original.content]);
+  assert.notEqual(pending?.[1]?.claimGeneration, pending?.[0]?.claimGeneration);
+  assert.deepEqual((await h.storage.loadBuffer()).entries?.[key]?.turns ?? [], []);
+});
+
 /**
  * Narrow a test double to the dependency contract. The fixture provides the
  * members the drain path reads; the rest are unused by that path.
