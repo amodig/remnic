@@ -142,11 +142,12 @@ for an older npm-managed build, then restart the host to reload QMD.
 Check `remnic qmd status` for `fresh-first=true` before enabling a paired build.
 The daemon requests `REMNIC_QMD_EMBED_SLICE=fresh` after a write and
 `background` during maintenance. Each invocation embeds at most 32 chunks.
-Between invocations the writer yields to reads, updates and fresh work.
-Within the fresh tier, smaller writes go first. When checkpoints exist, slices
-alternate between unstarted work and the least recently served checkpoint
-in the highest eligible tier. The turn survives CLI restarts. Ordinary pending
-hashes still precede proven projection-only migrations. Staged chunks are
+Foreground calls embed only fresh hashes, yielding to waiting maintenance
+after the first slice. Background slices rotate per collection: fresh, ordinary,
+fresh, projection-only migration. If the preferred tier is empty, the first
+nonempty tier in priority order runs instead. Within each tier, slices alternate
+between unstarted work and the least recently served checkpoint. Smaller fresh
+writes go first. Both rotations survive CLI restarts. Staged chunks are
 not searchable until the document is complete. Direct `qmd embed` remains a full pass.
 
 New indexing records priority automatically. Existing unclassified hashes

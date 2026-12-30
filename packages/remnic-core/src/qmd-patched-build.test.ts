@@ -25,7 +25,8 @@ const PREVIOUS_STORE_JS = "process.env.REMNIC_QMD_SKIP_QUESTION_ARCHIVES\nproces
 const LEXICAL_STORE_JS = PREVIOUS_STORE_JS + '\nscoped ? "CROSS JOIN" : "JOIN"';
 const FRESH_STORE_JS = LEXICAL_STORE_JS + "\nremnic_embed_priority";
 const PRE_FAIR_STORE_JS = FRESH_STORE_JS + "\nINDEXED BY idx_documents_hash";
-const PATCHED_STORE_JS = PRE_FAIR_STORE_JS + "\nremnic_resume_turn:";
+const CHECKPOINT_STORE_JS = PRE_FAIR_STORE_JS + "\nremnic_resume_turn:";
+const PATCHED_STORE_JS = CHECKPOINT_STORE_JS + "\nremnic_tier_turn:";
 const RELEASE_PATCHES = [
   "qmd-2.9.0-stdio-stdout.patch",
   "qmd-2.9.0-vram-padding.patch",
@@ -143,13 +144,15 @@ test("probeQmdInstall reports patched=false for a stock package", async () => {
   assert.equal(probe.markers?.memoryMap, false);
 });
 
-test("a fresh-first build that can starve checkpoints needs an upgrade", async t => {
-  const { root, bin } = await makeQmdPackage({ storeJs: PRE_FAIR_STORE_JS });
-  t.after(() => rm(root, { recursive: true, force: true }));
-  const probe = await probeQmdInstall({ qmdPath: bin, run: versionRunner("qmd 2.9.0") });
-  assert.equal(probe.markers?.freshFirst, false);
-  assert.equal(planQmdPatch(probe, "2.9.0").action, "build");
-});
+for (const storeJs of [PRE_FAIR_STORE_JS, CHECKPOINT_STORE_JS]) {
+  test(`fresh-first without ${storeJs === PRE_FAIR_STORE_JS ? "checkpoint" : "tier"} rotation needs an upgrade`, async t => {
+    const { root, bin } = await makeQmdPackage({ storeJs: storeJs + SEARCH_PLAN_JS });
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const probe = await probeQmdInstall({ qmdPath: bin, run: versionRunner("qmd 2.9.0") });
+    assert.equal(probe.markers?.freshFirst, false);
+    assert.equal(planQmdPatch(probe, "2.9.0").action, "build");
+  });
+}
 
 test("the seven-patch build and either half of bounded cleanup need an upgrade", async t => {
   for (const options of [{ storeJs: FRESH_STORE_JS, cliJs: FRESH_CLI_JS }, { storeJs: FRESH_STORE_JS }, { cliJs: FRESH_CLI_JS }]) {
