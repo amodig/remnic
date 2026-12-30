@@ -237,8 +237,7 @@ function applyMutation(memoryDir: string, mutation: TemporalIndexCompatibilityMu
     fs.mkdirSync(stateDir(memoryDir), { recursive: true });
     // Coordinate with the ASYNC surface by acquiring the SAME per-file lockdirs
     // (issue #1911, Cursor Medium) — `<temporal>.lock.d` then `<tag>.lock.d`,
-    // nested in a fixed order (no deadlock: the async surface acquires them one
-    // at a time, never both). The acquisition is BOUNDED + fail-open
+    // nested in the same fixed order on both surfaces. The acquisition is BOUNDED + fail-open
     // (withIndexFileLock), so an event-loop-blocking sync waiter can never stall
     // the loop waiting on a lock held across an async await — if the async write
     // doesn't release in the bound, sync gives up (advisory indexes fail open).

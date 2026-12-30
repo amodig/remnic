@@ -146,6 +146,10 @@ function migrateMemoryCurrentTable(db: BetterSqlite3Database): void {
   if (!columns.has("preview_text")) db.exec(`ALTER TABLE memory_current ADD COLUMN preview_text TEXT NOT NULL DEFAULT ''`);
   if (!columns.has("private_record")) db.exec(`ALTER TABLE memory_current ADD COLUMN private_record INTEGER NOT NULL DEFAULT 0; UPDATE memory_current SET private_record = 1 WHERE tags_json LIKE '%support-passport-%'`);
   ensureMemoryCurrentCategoryStatusIndex(db);
+  // Canonical ID migration otherwise scans every memory once per mapping on the daemon thread.
+  if (columns.has("entity_ref")) {
+    db.exec("CREATE INDEX IF NOT EXISTS idx_memory_current_entity_ref ON memory_current(entity_ref) WHERE entity_ref IS NOT NULL");
+  }
   db.exec(PROJECTION_ROW_CHANGES_SQL);
 }
 

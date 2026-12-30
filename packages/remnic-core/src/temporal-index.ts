@@ -21,6 +21,8 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
+import { isNotFoundError } from "./utils/errno.js";
+import { stageIndexMutation } from "./temporal-index-batch.js";
 import { optionalString } from "./store-contract.js";
 
 const execFileAsync = promisify(execFile);
@@ -32,11 +34,6 @@ export {
   indexMemory,
   indexesExist,
 } from "./temporal-index-compat.js";
-
-export {
-  deindexMemoriesBatchAsync,
-  indexMemoriesBatchAsync,
-} from "./temporal-index-batch.js";
 
 export interface TemporalIndex {
   /** version bumped when schema changes */
@@ -122,13 +119,10 @@ type IndexLoadResult<T> =
 
 const parsedIndexCache = new Map<string, CachedIndex<unknown>>();
 const chronologyBySnapshot = new WeakMap<TemporalIndex, TemporalIndexEvent[]>();
+// A successful worker write knows the schema without reparsing a large file on the caller thread.
+const stagedDates = new Map<string, CachedIndex<TemporalIndex["dates"]>>();
 const writeChains = new Map<string, Promise<void>>();
-// Operation-level serialization keyed by memoryDir (issue #1911, Codex Medium):
-// a single logical index mutation touches TWO files (temporal + tag), each with
-// its own per-file writeChain. Without an outer lock, two overlapping
-// indexMemoryAsync calls could interleave so the temporal half of one commits
-// with the tag half of the other. This chain makes each public mutator's paired
-// writes atomic relative to other mutators on the same memoryDir.
+// Readers only serialize with the pair's publication, not with worker staging.
 const opChains = new Map<string, Promise<void>>();
 let indexReadObserverForTest: (() => void) | undefined;
 
@@ -203,7 +197,8 @@ async function loadIndexCached<T>(
 ): Promise<IndexLoadResult<T>> {
   let handle: fs.promises.FileHandle;
   try {
-    handle = await fs.promises.open(filePath, "r");
+    // A standalone timeline read must not open the first rename if the second will roll back.
+    handle = await withPathMutex(`${filePath}.publish`, () => fs.promises.open(filePath, "r"));
   } catch (error) {
     return (error as NodeJS.ErrnoException)?.code === "ENOENT"
       ? { kind: "missing" }
@@ -241,13 +236,7 @@ function withPathMutex<T>(filePath: string, update: () => Promise<T>): Promise<T
   return run;
 }
 
-/**
- * Operation-level mutex keyed by memoryDir (issue #1911, Codex Medium). Wraps a
- * whole logical index mutation (which writes BOTH the temporal and tag index
- * files) so overlapping mutators on the same memoryDir cannot interleave their
- * per-file writes and commit mismatched halves. The inner per-file writeChains
- * still protect each file; this outer chain just orders complete operations.
- */
+/** Order a consistent snapshot read with the short two-file publication. */
 export function withMemoryDirMutex<T>(memoryDir: string, op: () => Promise<T>): Promise<T> {
   const previous = opChains.get(memoryDir) ?? Promise.resolve();
   const run = previous.then(op, op);
@@ -876,15 +865,17 @@ export type TemporalIndexCompatibilityMutation =
   | { kind: "deindex"; entries: TemporalIndexEntry[] }
   | { kind: "clear" };
 
-/** @internal Pure model shared by the deprecated synchronous compatibility surface. */
+/** @internal Mutation shared by the worker and the synchronous compatibility surface. */
 export function applyTemporalIndexCompatibilityMutation(
   raw: unknown,
   mutation: TemporalIndexCompatibilityMutation,
 ): TemporalIndex {
-  const index = structuredClone(normalizeTemporalIndex(raw as TemporalIndex));
-  if (mutation.kind === "clear") {
-    return emptyTemporalIndex();
-  }
+  if (mutation.kind === "clear") return emptyTemporalIndex();
+  // SAFETY: normalizeTemporalIndex checks the root and both maps before reading them.
+  const index = normalizeTemporalIndex(raw as TemporalIndex);
+  // Updates replace whole event rows and date buckets. Never duplicate every token hash.
+  index.events = { ...index.events };
+  index.dates = { ...index.dates };
   if (mutation.kind === "index") index.version = INDEX_VERSION;
   for (const entry of mutation.entries) {
     const dateKey = isoDateFromTimestamp(entry.createdAt);
@@ -900,14 +891,20 @@ export function applyTemporalIndexCompatibilityMutation(
   return index;
 }
 
-/** @internal Pure model shared by the deprecated synchronous compatibility surface. */
+/** @internal Mutation shared by the worker and the synchronous compatibility surface. */
 export function applyTagIndexCompatibilityMutation(
   raw: unknown,
   mutation: TemporalIndexCompatibilityMutation,
 ): TagIndex {
-  const index = structuredClone(normalizeTagIndex(raw as TagIndex));
   if (mutation.kind === "clear") {
     return { version: TAG_INDEX_VERSION, tags: {}, aliases: {} };
+  }
+  let index: TagIndex;
+  try {
+    // SAFETY: malformed legacy nodes are treated as an invalid cache, as in loadIndexCached.
+    index = normalizeTagIndex(raw as TagIndex);
+  } catch {
+    index = normalizeTagIndex(null);
   }
   for (const entry of mutation.entries) {
     if (mutation.kind === "index") {
@@ -931,6 +928,89 @@ export function hasCurrentTemporalIndexSchemaForCompatibility(raw: unknown): boo
 
 // ─── Public API ────────────────────────────────────────────────────────────────
 
+async function commitIndexMutation(memoryDir: string, mutation: TemporalIndexCompatibilityMutation): Promise<void> {
+  const temporal = temporalIndexPath(memoryDir);
+  const tags = tagIndexPath(memoryDir);
+  const nextTemporal = uniqueTempPath(temporal);
+  const nextTags = uniqueTempPath(tags);
+  try {
+    await withPathMutex(temporal, async () => {
+      await ensureStateDir(memoryDir);
+      // All paired writers take the same locks in the same order, including the sync compatibility API.
+      await withIndexFileLock(temporal, () => withIndexFileLock(tags, async () => {
+        const staged = await stageIndexMutation({ temporal, tags, nextTemporal, nextTags, mutation });
+        if (indexWriteFailureForTest?.(temporal) || indexWriteFailureForTest?.(tags)) return;
+        await publishIndexPair(memoryDir, temporal, tags, nextTemporal, nextTags);
+        parsedIndexCache.delete(temporal);
+        stagedDates.set(temporal, {
+          identity: identityFromStat(await fs.promises.stat(temporal)),
+          index: staged.dates,
+          currentSchema: staged.currentSchema,
+        });
+        await primeCacheAfterWrite(tags, staged.tags, () => true);
+        for (const file of [temporal, tags]) {
+          try { indexWriteObserverForTest?.(file); } catch { /* An observer cannot undo a commit. */ }
+        }
+      }));
+    });
+  } catch {
+    // Advisory indexes fail open. No uncommitted worker result is cached.
+  } finally {
+    await Promise.all([nextTemporal, nextTags].map(file => fs.promises.unlink(file).catch(() => undefined)));
+  }
+}
+
+async function renameIndex(from: string, to: string): Promise<void> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await fs.promises.rename(from, to);
+    } catch (error) {
+      if (attempt === 3) throw error;
+      await delay(INDEX_LOCK_POLL_MS);
+    }
+  }
+}
+
+async function publishIndexPair(
+  dir: string, temporal: string, tags: string, nextTemporal: string, nextTags: string,
+): Promise<void> {
+  // Retain the old inode for rollback. Even a full backup copy happens outside the reader lock.
+  const backup = uniqueTempPath(temporal);
+  let hadTemporal = true;
+  try {
+    await fs.promises.link(temporal, backup);
+  } catch (error) {
+    if (isNotFoundError(error)) hadTemporal = false;
+    else await fs.promises.copyFile(temporal, backup, fs.constants.COPYFILE_EXCL);
+  }
+  await withMemoryDirMutex(dir, () => withPathMutex(`${temporal}.publish`, async () => {
+    let replaced = false;
+    try {
+      await renameIndex(nextTemporal, temporal);
+      replaced = true;
+      await renameIndex(nextTags, tags);
+    } catch (error) {
+      if (replaced) {
+        if (hadTemporal) await renameIndex(backup, temporal);
+        else await fs.promises.unlink(temporal);
+      } else if (hadTemporal) await fs.promises.unlink(backup);
+      throw error;
+    }
+  }));
+  if (hadTemporal) await fs.promises.unlink(backup);
+}
+
+export async function indexMemoriesBatchAsync(memoryDir: string, entries: TemporalIndexEntry[]): Promise<void> {
+  if (entries.length) await commitIndexMutation(memoryDir, { kind: "index", entries });
+}
+
+export async function deindexMemoriesBatchAsync(
+  memoryDir: string,
+  entries: ReadonlyArray<Pick<TemporalIndexEntry, "path" | "createdAt" | "tags">>,
+): Promise<void> {
+  if (entries.length) await commitIndexMutation(memoryDir, { kind: "deindex", entries: [...entries] });
+}
+
 /**
  * Add (or update) a memory file in both indexes.
  *
@@ -946,101 +1026,20 @@ export async function indexMemoryAsync(
   tags: string[],
   temporal: Omit<Partial<TemporalIndexEntry>, "path" | "createdAt" | "tags"> = {},
 ): Promise<void> {
-  try {
-    await ensureStateDir(memoryDir);
-
-    const dateKey = isoDateFromTimestamp(createdAt);
-    await withMemoryDirMutex(memoryDir, async () => {
-      // Write the temporal half first; if its atomic write FAILS, do NOT commit
-      // the tag half (issue #1911, Cursor Medium) — committing tags while
-      // temporal stays unchanged leaves a durable mismatch until a later index.
-      const temporalOk = await updateTemporalIndex(memoryDir, (index) => {
-        index.version = INDEX_VERSION;
-        removePathFromAllSets(index.dates, memoryPath);
-        addPathToSet(index.dates, dateKey, memoryPath);
-        index.events[memoryPath] = temporalEventFromEntry({
-          path: memoryPath,
-          createdAt,
-          tags,
-          ...temporal,
-        });
-      });
-      if (temporalOk) {
-        await updateTagIndex(memoryDir, (index) => {
-          removePathFromAllTagEntries(index, memoryPath);
-          for (const tag of tags) {
-            if (tag && typeof tag === "string") {
-              addTagGraphEntry(index, tag, memoryPath);
-            }
-          }
-        });
-      }
-    });
-  } catch {
-    // Fail silently
-  }
+  await indexMemoriesBatchAsync(memoryDir, [{ path: memoryPath, createdAt, tags, ...temporal }]);
 }
 
-/**
- * Remove a memory file from both indexes (called on deletion/archival).
- */
 export async function deindexMemoryAsync(
   memoryDir: string,
   memoryPath: string,
   createdAt: string,
   tags: string[],
 ): Promise<void> {
-  try {
-    await ensureStateDir(memoryDir);
-
-    const dateKey = isoDateFromTimestamp(createdAt);
-    await withMemoryDirMutex(memoryDir, async () => {
-      const temporalOk = await updateTemporalIndex(memoryDir, (index) => {
-        removePathFromSet(index.dates, dateKey, memoryPath);
-        delete index.events[memoryPath];
-      });
-      if (temporalOk) {
-        await updateTagIndex(memoryDir, (index) => {
-          for (const tag of tags) {
-            if (tag && typeof tag === "string") {
-              removeTagGraphEntry(index, tag, memoryPath);
-            }
-          }
-        });
-      }
-    });
-  } catch {
-    // Fail silently
-  }
+  await deindexMemoriesBatchAsync(memoryDir, [{ path: memoryPath, createdAt, tags }]);
 }
 
-/**
- * Reset both index files to empty state.
- * Called before a full-corpus rebuild so stale paths in any surviving index
- * file do not persist after the rebuild completes.
- */
 export async function clearIndexesAsync(memoryDir: string): Promise<void> {
-  try {
-    await ensureStateDir(memoryDir);
-    await withMemoryDirMutex(memoryDir, async () => {
-      const temporalOk = await updateTemporalIndex(memoryDir, (index) => {
-        index.version = INDEX_VERSION;
-        index.lastRebuildAt = undefined;
-        index.dates = {};
-        index.events = {};
-      });
-      if (temporalOk) {
-        await updateTagIndex(memoryDir, (index) => {
-          index.version = TAG_INDEX_VERSION;
-          index.lastRebuildAt = undefined;
-          index.tags = {};
-          index.aliases = {};
-        });
-      }
-    });
-  } catch {
-    // Fail silently — indexes are advisory only
-  }
+  await commitIndexMutation(memoryDir, { kind: "clear" });
 }
 
 /**
@@ -1050,6 +1049,9 @@ export async function clearIndexesAsync(memoryDir: string): Promise<void> {
 export async function indexesExistAsync(memoryDir: string): Promise<boolean> {
   try {
     await fs.promises.access(tagIndexPath(memoryDir));
+    const file = temporalIndexPath(memoryDir);
+    const schema = stagedDates.get(file);
+    if (schema && identityEquals(schema.identity, identityFromStat(await fs.promises.stat(file)))) return schema.currentSchema;
     const loaded = await loadIndexCached(
       temporalIndexPath(memoryDir),
       (raw) => normalizeTemporalIndex(raw as TemporalIndex),
@@ -1083,18 +1085,25 @@ export async function queryByDateRangeAsync(
 ): Promise<Set<string> | null> {
   try {
     const tPath = temporalIndexPath(memoryDir);
-    const loaded = await loadIndexCached(
-      tPath,
-      (raw) => normalizeTemporalIndex(raw as TemporalIndex),
-      hasCurrentTemporalIndexSchema,
-    );
-    if (loaded.kind === "missing") return null;
-    const tIndex = loaded.kind === "ok" ? loaded.index : emptyTemporalIndex();
+    const cached = stagedDates.get(tPath);
+    let dates: TemporalIndex["dates"];
+    if (cached && identityEquals(cached.identity, identityFromStat(await fs.promises.stat(tPath)))) {
+      dates = cached.index;
+    } else {
+      const loaded = await loadIndexCached(
+        tPath,
+        // SAFETY: normalizeTemporalIndex checks the root and both maps on a cache miss.
+        (raw) => normalizeTemporalIndex(raw as TemporalIndex),
+        hasCurrentTemporalIndexSchema,
+      );
+      if (loaded.kind === "missing") return null;
+      dates = loaded.kind === "ok" ? loaded.index.dates : {};
+    }
     // toDate is exclusive (first day NOT included). Default: tomorrow so "all of today" is included.
     const end = toDate ?? new Date(Date.now() + 86_400_000).toISOString().slice(0, 10);
 
     const results = new Set<string>();
-    for (const [date, paths] of Object.entries(tIndex.dates)) {
+    for (const [date, paths] of Object.entries(dates)) {
       if (date >= fromDate && date < end) {
         for (const p of paths) {
           results.add(p);
@@ -1281,19 +1290,7 @@ export async function resolvePromptTagPrefilterAsync(
   }
 }
 
-/**
- * Run a group of index reads as ONE consistent snapshot (issue #1911, Codex
- * Medium). The `read` callback executes inside a single withMemoryDirMutex
- * acquisition — the same in-memory op-lock every async mutator holds across its
- * paired temporal+tag writes — so no mutation can land between the reads inside
- * it. A recall that reads the temporal and tag indexes together therefore never
- * observes a half-updated state (e.g. a new temporal row with a not-yet-written
- * tag membership) that would let prefiltering drop the current memory. The
- * genuine-tag-miss contract is preserved: a truly absent tag still yields an
- * empty set, only now never as a transient artifact of an in-flight write.
- * Index reads are cache-backed (microseconds), so ordering them on the op-chain
- * is negligible beside the multi-second QMD phase.
- */
+/** Read the last committed pair. In-progress updates publish only after this callback finishes. */
 export function readIndexSnapshotAsync<T>(
   memoryDir: string,
   read: () => Promise<T>,

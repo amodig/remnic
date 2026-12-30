@@ -134,3 +134,20 @@ test("the category+status lookup is served by the composite index", async () => 
     }
   });
 });
+
+test("canonical entity rewrites probe entity_ref on fresh and upgraded projections", () => {
+  const db = openBetterSqlite3(":memory:");
+  try {
+    initializeMemoryProjectionDb(db);
+    const plan = () => db.prepare(
+      "EXPLAIN QUERY PLAN UPDATE memory_current SET entity_ref = ? WHERE entity_ref = ?",
+    ).all("canonical", "old");
+    assert.match(JSON.stringify(plan()), /SEARCH memory_current USING (?:COVERING )?INDEX idx_memory_current_entity_ref/);
+    db.exec("DROP INDEX idx_memory_current_entity_ref");
+    assert.match(JSON.stringify(plan()), /SCAN memory_current/);
+    initializeMemoryProjectionDb(db);
+    assert.match(JSON.stringify(plan()), /SEARCH memory_current USING (?:COVERING )?INDEX idx_memory_current_entity_ref/);
+  } finally {
+    db.close();
+  }
+});
