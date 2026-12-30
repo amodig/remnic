@@ -279,6 +279,8 @@ export interface SearchBackend {
    */
   updateCollectionStrict?(collection: string, execution?: SearchExecutionOptions): Promise<void>;
   embed(): Promise<void>;
+  /** A successful embedFiles covers all pending writes in this collection, not just the supplied paths. */
+  readonly embedsWholeCollection?: boolean;
   /** False keeps the priority batch pending until both update and embed succeed. */
   embedFiles?(paths: string[]): Promise<boolean>;
   /**
