@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { debuglog } from "node:util";
 
 // Leaf submodule (not the `@remnic/core` barrel) so the omp pre-bundle's
 // `bun build` does not pull the rest of core into the extension bundle.
@@ -117,29 +118,22 @@ function boundReplayMessage(message: ObserveMessage): BoundedReplayMessageResult
   return { bounded: rest, omitted: true };
 }
 
-function notifyOmittedRawBodies(
-  omitted: number,
-  notify?: (message: string, level: "info" | "warning" | "error") => void,
-): void {
+const debug = debuglog("remnic");
+
+function logOmittedRawBodies(omitted: number): void {
   if (omitted > 0) {
-    notify?.(
-      `Remnic observe: omitted ${omitted} raw message bod${omitted === 1 ? "y" : "ies"} over ${MAX_RAW_CONTENT_BYTES / 1024} KiB (the rendered text still reaches the daemon)`,
-      "warning"
-    );
+    debug("Observe: omitted raw content over %d KiB for %d message(s); kept rendered text", MAX_RAW_CONTENT_BYTES / 1024, omitted);
   }
 }
 
-export function boundedReplayMessages(
-  messages: ObserveMessage[],
-  notify?: (message: string, level: "info" | "warning" | "error") => void,
-): ObserveMessage[] {
+export function boundedReplayMessages(messages: ObserveMessage[]): ObserveMessage[] {
   let omitted = 0;
   const bounded = messages.map((message) => {
     const result = boundReplayMessage(message);
     omitted += result.omitted ? 1 : 0;
     return result.bounded;
   });
-  notifyOmittedRawBodies(omitted, notify);
+  logOmittedRawBodies(omitted);
   return bounded;
 }
 
@@ -152,7 +146,6 @@ export function boundedReplayMessages(
  */
 export async function boundedReplayMessagesYielding(
   messages: ObserveMessage[],
-  notify?: (message: string, level: "info" | "warning" | "error") => void,
   syncBudgetMs = 5,
 ): Promise<ObserveMessage[]> {
   let omitted = 0;
@@ -167,7 +160,7 @@ export async function boundedReplayMessagesYielding(
       sliceStart = Date.now();
     }
   }
-  notifyOmittedRawBodies(omitted, notify);
+  logOmittedRawBodies(omitted);
   return bounded;
 }
 
@@ -183,12 +176,49 @@ export function summarizeMessages(messages: unknown[], maxChars: number): string
     const separatorLength = chunks.length > 0 ? 2 : 0;
     const remaining = maxChars - used - separatorLength;
     if (remaining <= 0) break;
-    const clipped = line.length > remaining ? line.slice(0, remaining) : line;
+    let clipped = line.length > remaining ? line.slice(0, remaining) : line;
+    if (/[\uD800-\uDBFF]$/.test(clipped)) clipped = clipped.slice(0, -1);
     if (clipped.length > 0) chunks.push(clipped);
     used += separatorLength + clipped.length;
     if (used >= maxChars) break;
   }
   return chunks.join("\n\n");
+}
+
+// Leave space below the daemon's 128 KiB body limit for session routing and JSON-RPC.
+const CHECKPOINT_BYTES = 96 * 1024;
+const CHECKPOINT_HEADER = "## Remnic Pi Context Checkpoint\n\nThis checkpoint was created by Remnic during Pi context compaction.";
+
+export function formatCheckpoint(previous: string, transcript: string, files: string): string {
+  const bytes = (text: string) => Buffer.byteLength(JSON.stringify(text));
+  // Pi passes our last result back as previousSummary. Don't nest our own headings.
+  const historyHeader = `${CHECKPOINT_HEADER}\n\n## Previous Summary\n`;
+  while (previous.startsWith(historyHeader)) previous = previous.slice(historyHeader.length);
+  if (previous.startsWith(CHECKPOINT_HEADER)) previous = previous.slice(CHECKPOINT_HEADER.length).trimStart();
+
+  const header = previous ? historyHeader : CHECKPOINT_HEADER;
+  const excerpt = transcript ? `\n\n## Conversation Excerpt\n${transcript}` : "";
+  let suffix = files ? `\n\n${files}` : "";
+  const text = previous + excerpt;
+  // File operations remain intact in compaction.details, even when their display list is omitted.
+  let summary = header + text + suffix;
+  if (summary.length <= CHECKPOINT_BYTES && bytes(summary) <= CHECKPOINT_BYTES) return summary;
+  if (suffix.length > 8 * 1024 || bytes(suffix) > 8 * 1024) {
+    suffix = "\n\n[File list omitted; see compaction details]";
+    summary = header + text + suffix;
+    if (summary.length <= CHECKPOINT_BYTES && bytes(summary) <= CHECKPOINT_BYTES) return summary;
+  }
+  const prefix = `${header}\n[Earlier context truncated]\n`;
+  // Count escaped UTF-8 bytes, not JS characters. Keep the newest end of the rolling history.
+  let start = Math.max(0, text.length - CHECKPOINT_BYTES);
+  let end = text.length;
+  while (start < end) {
+    const mid = Math.floor((start + end) / 2);
+    if (bytes(prefix + text.slice(mid) + suffix) > CHECKPOINT_BYTES) start = mid + 1;
+    else end = mid;
+  }
+  if (start > 0 && /[\uDC00-\uDFFF]/.test(text[start])) start++;
+  return prefix + text.slice(start) + suffix;
 }
 
 export function isExcludedFromContext(message: unknown): boolean {

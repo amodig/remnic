@@ -85,7 +85,7 @@ export async function observeMessagesForSession(
   // daemon dedupes on an idempotency key hashed over the exact body, so the
   // live body, the persisted outbox entry and its later replay must stay
   // identical or a lost-response replay ingests twice.
-  const sendMessages = await boundedReplayMessagesYielding(messages, (message, level) => session.notify(message, level));
+  const sendMessages = await boundedReplayMessagesYielding(messages);
   // Live turn hooks are bounded by the per-turn budget to protect the host's
   // ~30s handler window (#1626). Shutdown is teardown with no such constraint,
   // so the forced replay uses the general request budget — otherwise a large

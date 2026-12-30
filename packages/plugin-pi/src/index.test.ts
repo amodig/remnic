@@ -1921,6 +1921,74 @@ test("buildCompactionSummary includes only meaningful compaction content", () =>
   assert.equal(summary.includes("secret"), false);
 });
 
+test("compaction flattens nested checkpoints written by older versions", () => {
+  const header = "## Remnic Pi Context Checkpoint\n\nThis checkpoint was created by Remnic during Pi context compaction.\n\n## Previous Summary\n";
+  const summary = buildCompactionSummary({ previousSummary: header.repeat(3) + "old" });
+  assert.equal(summary, header + "old");
+});
+
+test("repeated compactions bound the actual checkpoint request and the summary Pi carries forward", async (t) => {
+  const bodies: string[] = [];
+  t.mock.method(globalThis, "fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (String(input).endsWith("/mcp")) bodies.push(String(init?.body));
+    return Response.json({ ok: true });
+  });
+  const { pi, emit } = makePiHarness();
+  await createRemnicPiExtension({
+    config: { ...baseConfig(), authToken: "test-token", recallEnabled: false, observeEnabled: false, mcpToolsEnabled: false, statusEnabled: false },
+  })(pi);
+  const ctx = { cwd: "/tmp/remnic-pi", sessionManager: { getSessionId: () => "checkpoint" } };
+  let previousSummary = "original";
+  for (let i = 0; i < 20; i++) {
+    const readFiles = i === 19 ? ["dir/".repeat(30000)] : [];
+    const preparation = {
+      previousSummary,
+      firstKeptEntryId: "kept",
+      tokensBefore: 50000,
+      fileOps: { read: new Set(readFiles) },
+      messagesToSummarize: [{ role: "user", content: `round ${i}: ${"x".repeat(23970)}` }],
+    };
+    const result = await emit("session_before_compact", { preparation }, ctx);
+    assert.equal(bodies.length, i + 1);
+    assert.ok(Buffer.byteLength(bodies[i]) <= 100 * 1024);
+    previousSummary = JSON.parse(bodies[i]).params.arguments.context;
+    assert.deepEqual(result, {
+      compaction: {
+        summary: previousSummary,
+        firstKeptEntryId: "kept",
+        tokensBefore: 50000,
+        details: { readFiles, modifiedFiles: [], remnic: { version: 1, source: "pi" } },
+      },
+    });
+    assert.ok(previousSummary.includes(`round ${i}:`));
+    assert.ok(previousSummary.includes(i ? `round ${i - 1}:` : "original"));
+  }
+  assert.ok(!previousSummary.includes("original"));
+  assert.equal(previousSummary.split("## Remnic Pi Context Checkpoint").length, 2);
+  assert.match(previousSummary, /truncated/);
+});
+
+test("checkpoint sizing accounts for escaped text, multibyte characters and long file lists", () => {
+  const summary = buildCompactionSummary({
+    previousSummary: "𐐷".repeat(120000) + "recent history",
+    messagesToSummarize: [{ role: "user", content: '"\\\n界'.repeat(5000) + "current turn" }],
+    fileOps: { read: new Set(["long/path/".repeat(13000)]) },
+  });
+  assert.ok(Buffer.byteLength(JSON.stringify(summary)) <= 96 * 1024);
+  assert.equal(Buffer.from(summary).toString(), summary);
+  assert.ok(summary.includes("recent history"));
+  assert.ok(summary.includes("current turn"));
+  const escaped = buildCompactionSummary({
+    messagesToSummarize: [{ role: "user", content: "\u0000".repeat(23000) + "end" }],
+  });
+  assert.ok(Buffer.byteLength(JSON.stringify(escaped)) <= 96 * 1024);
+  assert.ok(escaped.endsWith("end"));
+  const split = buildCompactionSummary({
+    messagesToSummarize: [{ role: "user", content: "x".repeat(23992) + "𐐷" }],
+  });
+  assert.equal(Buffer.from(split).toString(), split);
+});
+
 test("session_before_compact records token counts only when Pi supplies both counts", async (t) => {
   const originalFetch = globalThis.fetch;
   const compactionRecords: Array<Record<string, unknown>> = [];

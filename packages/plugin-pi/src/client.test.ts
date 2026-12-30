@@ -457,6 +457,28 @@ test("observe 413 error message includes the body size for operator tuning (#160
   );
 });
 
+test("checkpoint 413 reports the size without suggesting the observe setting", async (t) => {
+  let bytes = 0;
+  t.mock.method(globalThis, "fetch", async (_input: RequestInfo | URL, init?: RequestInit) => {
+    bytes = Buffer.byteLength(String(init?.body));
+    return new Response("request_body_too_large", { status: 413 });
+  });
+  const client = new RemnicClient(baseConfig());
+  await assert.rejects(() => client.contextCheckpoint("sess", "界\n"), (err: Error) => {
+    assert.ok(err instanceof RemnicHttpError);
+    assert.ok(err.message.includes(`request body ${bytes} bytes`));
+    assert.doesNotMatch(err.message, /observeMaxBytes/);
+    return true;
+  });
+});
+
+test("a pathological session key cannot send an oversized checkpoint", async (t) => {
+  const fetch = t.mock.method(globalThis, "fetch", async () => Response.json({}));
+  const client = new RemnicClient(baseConfig());
+  await assert.rejects(() => client.contextCheckpoint("界".repeat(40000), "summary"), /exceed 100 KiB/);
+  assert.equal(fetch.mock.callCount(), 0);
+});
+
 // ---------------------------------------------------------------------------
 // Issue #1602: transient socket close — observe retries instead of dropping
 // ---------------------------------------------------------------------------

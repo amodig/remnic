@@ -14,6 +14,7 @@ import {
 import { resolvePiAgentHome } from "./paths.js";
 import { newObserveOutbox } from "./observe-outbox-factory.js";
 import {
+  formatCheckpoint,
   hashObservedMessage,
   sessionKeyFromContext,
   summarizeMessages,
@@ -886,16 +887,10 @@ export function buildCompactionSummary(preparation: any): string {
     return "";
   }
 
-  const sections: string[] = [
-    "## Remnic Pi Context Checkpoint",
-    "",
-    "This checkpoint was created by Remnic during Pi context compaction.",
-  ];
-  if (previousSummary) sections.push("", "## Previous Summary", previousSummary);
-  if (transcript) sections.push("", "## Conversation Excerpt", transcript);
-  if (details.readFiles.length > 0) sections.push("", "<read-files>", ...details.readFiles, "</read-files>");
-  if (details.modifiedFiles.length > 0) sections.push("", "<modified-files>", ...details.modifiedFiles, "</modified-files>");
-  return sections.join("\n");
+  const files: string[] = [];
+  if (details.readFiles.length) files.push("<read-files>", details.readFiles.join("\n"), "</read-files>");
+  if (details.modifiedFiles.length) files.push("<modified-files>", details.modifiedFiles.join("\n"), "</modified-files>");
+  return formatCheckpoint(previousSummary, transcript, files.join("\n"));
 }
 
 function fileDetailsFromPreparation(preparation: any): { readFiles: string[]; modifiedFiles: string[] } {

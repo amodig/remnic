@@ -141,9 +141,8 @@ test("boundedReplayMessagesYielding bounds bodies and surrenders the event loop 
     { role: "user" as const, content: "small", sourceFormat: "pi" as const, rawContent: oversized },
     { role: "user" as const, content: "plain", sourceFormat: "pi" as const },
   ];
-  const warnings: string[] = [];
   let interleaved = false;
-  const pending = boundedReplayMessagesYielding(messages, (m) => warnings.push(m), 0);
+  const pending = boundedReplayMessagesYielding(messages, 0);
   setImmediate(() => {
     interleaved = true;
   });
@@ -151,5 +150,5 @@ test("boundedReplayMessagesYielding bounds bodies and surrenders the event loop 
   assert.equal(interleaved, true, "zero-budget bounding still yields mid-pass");
   assert.equal(bounded[0].rawContent, undefined, "oversized body omitted");
   assert.equal(bounded[1].rawContent, undefined, "absent body stays absent");
-  assert.equal(warnings.length, 1, "one aggregated omission notice");
+  assert.equal(bounded[0].content, "small", "rendered content stays available");
 });

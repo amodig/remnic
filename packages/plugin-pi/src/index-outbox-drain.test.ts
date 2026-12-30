@@ -440,7 +440,13 @@ test("a lost-response replay keeps the live attempt's idempotency key even when 
       : new Response(JSON.stringify({ ok: true }), { status: 200 });
   };
   const big = { id: "l-big", role: "user", content: "live turn", blob: "x".repeat(64 * 1024) };
-  await observeMessages(liveCtx(() => {}), new RemnicClient(config), [big], new Set<string>(), undefined, config, outbox);
+  const warnings: string[] = [];
+  const ctx = liveCtx((message, level) => {
+    if (level === "warning") warnings.push(message);
+  });
+  await observeMessages(ctx, new RemnicClient(config), [big], new Set<string>(), undefined, config, outbox);
+  assert.equal(warnings.length, 1, "only the failed delivery should warn");
+  assert.match(warnings[0], /observe deferred/i);
   assert.equal(await outbox.size(), 1, "the ambiguous 500 queues the turn");
 
   await drainObserveOutbox({ notify: () => {} }, new RemnicClient(config), config, outbox, new Set<string>(), undefined, true);
