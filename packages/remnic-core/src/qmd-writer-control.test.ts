@@ -25,7 +25,10 @@ case "$*" in
   'embed -c legacy') echo 'full pass' ;;
   'embed -c '* )
     echo "mode=$REMNIC_QMD_EMBED_SLICE" >> "$0.calls"
-    if [ "$REMNIC_QMD_EMBED_SLICE" = background ] && [ ! -e "$0.first" ]; then
+    if [ "$REMNIC_QMD_EMBED_SLICE" = fresh ] && [ -e "$0.burst" ]; then
+      rm "$0.burst"
+      echo 'QMD_EMBED_SLICE {"completed":1,"chunks":32,"more":true}'
+    elif [ "$REMNIC_QMD_EMBED_SLICE" = background ] && [ ! -e "$0.first" ]; then
       touch "$0.first"
       echo 'QMD_EMBED_SLICE {"completed":0,"chunks":32,"more":true}'
     elif [ "$3" != lost ]; then
@@ -48,7 +51,7 @@ esac
     await rm(dir, { recursive: true, force: true });
   });
   assert.equal(await client.probe(), true);
-  return { client, shutdown, calls: () => readFile(`${qmdPath}.calls`, "utf8") };
+  return { client, shutdown, qmdPath, calls: () => readFile(`${qmdPath}.calls`, "utf8") };
 }
 
 test("pause fences queued and new QMD writes, not collection reads, and resume runs each writer once", posix, async (t) => {
@@ -124,6 +127,19 @@ test("priority updates and reads pass a parked background slice, strict callers 
     "update -c main", "embed -c main", "mode=fresh",
     "embed -c backlog", "mode=background", "embed -c backlog", "mode=background",
   ]);
+});
+
+test("a fresh burst protects the update handoff but lets a waiting background slice run before continuing", posix, async t => {
+  const { client, calls, qmdPath } = await fixture(t);
+  assert.deepEqual(pauseQmdWriters(), drained);
+  await writeFile(`${qmdPath}.burst`, "");
+  await writeFile(`${qmdPath}.first`, ""); // Only the fresh call needs a continuation.
+  const background = client.embedCollection("main");
+  const fresh = client.embedFiles(["new.md"]);
+  resumeQmdWriters();
+  await background;
+  assert.equal(await fresh, true);
+  assert.deepEqual((await calls()).match(/mode=\w+/g), ["mode=fresh", "mode=background", "mode=fresh"]);
 });
 
 test("scheduled embedding returns between slices, respects pause and continues only after resume", posix, async t => {

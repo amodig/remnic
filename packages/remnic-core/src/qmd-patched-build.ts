@@ -247,7 +247,7 @@ async function readMarkers(packageDir: string): Promise<QmdPatchMarkers | null> 
     questionArchives: storeJs.includes(MARKER_STRINGS.questionArchives.needle),
     stableLifecycle: storeJs.includes(MARKER_STRINGS.stableLifecycle.needle) && cliJs.includes(MARKER_STRINGS.stableLifecycle.needle),
     freshFirst: storeJs.includes(MARKER_STRINGS.freshFirst.needle) &&
-      storeJs.includes("remnic_resume_turn:") && cliJs.includes("QMD_EMBED_SLICE "),
+      storeJs.includes("remnic_resume_turn:") && storeJs.includes("remnic_tier_turn:") && cliJs.includes("QMD_EMBED_SLICE "),
     boundedCleanup: storeJs.includes(MARKER_STRINGS.boundedCleanup.needle) && cliJs.includes("remnicCleanupRows"),
     lexicalJoin: storeJs.includes(MARKER_STRINGS.lexicalJoin.needle) &&
       (await readFile(path.join(packageDir, METADATA_MARKER.file), "utf8").catch(() => "")).includes(METADATA_MARKER.needle),

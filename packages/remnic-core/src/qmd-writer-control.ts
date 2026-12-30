@@ -6,14 +6,20 @@ type WriterStatus = { state: "running" | "draining" | "drained"; active: number 
 let paused = false;
 let freshWrites = 0;
 
-// A child closes before the next await resumes. Keep background writers out of that gap.
-export async function withFreshQmdWrite<T>(run: () => Promise<T>): Promise<T> {
+// Protect the update-to-first-embed handoff, not an unbounded sequence of fresh slices.
+export async function withFreshQmdWrite<T>(run: (releaseHandoff: () => void) => Promise<T>): Promise<T> {
   freshWrites++;
-  try {
-    return await run();
-  } finally {
+  let held = true;
+  const releaseHandoff = () => {
+    if (!held) return;
+    held = false;
     freshWrites--;
     dispatch();
+  };
+  try {
+    return await run(releaseHandoff);
+  } finally {
+    releaseHandoff();
   }
 }
 

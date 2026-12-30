@@ -2719,9 +2719,9 @@ export class QmdClient
     if (this.available === false || filePaths.length === 0) {
       return false;
     }
-    const result = await withFreshQmdWrite(() => embedQmdFiles(
+    const result = await withFreshQmdWrite(releaseHandoff => embedQmdFiles(
       (args, timeoutMs) => args[0] === "embed"
-        ? this.runEmbedSlices(args, timeoutMs, "fresh") : this.runQmdCommand(args, timeoutMs),
+        ? this.runEmbedSlices(args, timeoutMs, "fresh", releaseHandoff) : this.runQmdCommand(args, timeoutMs),
       this.collection,
       filePaths,
       300_000,
@@ -2733,7 +2733,7 @@ export class QmdClient
   }
 
   private async runEmbedSlices(
-    args: string[], timeoutMs: number, mode: "fresh" | "background", scheduleNext?: () => void, continuing = false,
+    args: string[], timeoutMs: number, mode: "fresh" | "background", onMore?: () => void, continuing = false,
   ): Promise<CommandOutput> {
     if (!this.shutdownSignal) return this.runQmdCommand(args, timeoutMs);
     for (;;) {
@@ -2742,11 +2742,9 @@ export class QmdClient
       const output = await this.runQmdCommand(args, timeoutMs, undefined, mode);
       clearQmdResultCaches();
       if (!moreEmbedWork(output.stdout, continuing)) return output;
-      // A scheduled pass must return so maintenance can index new writes. Strict callers wait.
-      if (scheduleNext) {
-        scheduleNext();
-        return output;
-      }
+      // Fresh bursts release their handoff and keep waiting. Scheduled maintenance queues its next slice.
+      onMore?.();
+      if (mode === "background" && onMore) return output;
       continuing = true;
       await sleepWithSignal(1000, this.shutdownSignal);
     }
