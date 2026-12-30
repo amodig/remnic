@@ -39,10 +39,12 @@ Apply all ten in the order below:
   search no longer copies every vector through 4 KB reads. Same rows, same scores.
   On a 141,000-document collection the median lex + vec search went from 360 to
   265 ms. `QMD_SQLITE_MMAP_SIZE=0` turns it off. Adds `test/sqlite-mmap.test.ts`.
+- `qmd-2.9.0-slice-io.patch` — scope vector coverage and partition lookups, skip incomplete
+  checkpoint payload reads and avoid a writer transaction for clean bounded passes.
 
 Install, backup, and rollback steps are in `docs/qmd-2.9.0.md`.
 
-The same ten files are mirrored at `packages/remnic-core/patches/` —
+The same eleven files are mirrored at `packages/remnic-core/patches/` —
 that copy ships inside `@remnic/core` and is what the autopatcher
 (`openclaw engram qmd patch`, doctor, setup, postinstall) applies. Keep
 the two directories byte-identical when a patch changes.
