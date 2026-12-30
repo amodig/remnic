@@ -92,6 +92,55 @@ test("Flash normalizes metadata without dropping facts or inferring a shareable 
   assert.equal(result.entities[0].type, "other");
 });
 
+test("Flash keeps the statement, not an incomplete workflow, when procedure steps are missing", async t => {
+  const { extract } = fixture(t);
+  for (const procedureSteps of [undefined, null, [], [{ order: 1, intent: "Keep backups on the NAS" }]]) {
+    const row = { category: "procedure", content: fact, quote: fact, confidence: 1, procedureSteps };
+    const result = await extract(JSON.stringify({ ...empty, facts: [row] }));
+    assert.equal(result.extractionFailure, undefined);
+    assert.equal(result.facts[0]?.category, "fact");
+    assert.equal(result.facts[0].content, fact);
+    assert.equal(result.facts[0].procedureSteps, undefined);
+  }
+});
+
+test("Flash preserves complete procedures and their ordered steps", async t => {
+  const { extract } = fixture(t);
+  const content = "I always copy the files and then verify the backup when backing up the NAS.";
+  const procedureSteps = [{ order: 1, intent: "copy the files" }, { order: 2, intent: "verify the backup" }];
+  const row = { category: "procedure", content, confidence: 1, procedureSteps };
+  const result = await extract(JSON.stringify({ ...empty, facts: [row] }), "stop", "", ` ${content}`);
+  assert.equal(result.facts[0]?.category, "procedure");
+  assert.deepEqual(result.facts[0].procedureSteps?.map(s => s.intent), ["copy the files", "verify the backup"]);
+});
+
+test("Flash drops only unsupported cue types, keeping the valid cues and the fact", async t => {
+  const { extract } = fixture(t);
+  const cueAnchors = [{ type: "topic", value: "backup" }, { type: " Entity ", value: "NAS" }];
+  const row = { category: "fact", content: fact, confidence: 1, cueAnchors };
+  const result = await extract(JSON.stringify({ ...empty, facts: [row] }));
+  assert.equal(result.extractionFailure, undefined);
+  assert.deepEqual(result.facts[0]?.cueAnchors, [{ type: "entity", value: "NAS" }]);
+  for (const cues of [null, [], [cueAnchors[0]]]) {
+    const reply = await extract(JSON.stringify({ ...empty, facts: [{ ...row, cueAnchors: cues }] }));
+    assert.equal(reply.facts[0]?.content, fact);
+    assert.equal(reply.facts[0].cueAnchors, undefined);
+  }
+});
+
+test("Flash preserves recognized categories and falls back to fact for unknown labels", async t => {
+  const { extract } = fixture(t);
+  const second = "I prefer nightly backup verification.";
+  const result = await extract(JSON.stringify({ ...empty, facts: [
+    { category: "project_update", content: fact, scope: "project", subject: "user", confidence: 1 },
+    { category: " Preference ", content: second, confidence: 1 },
+  ] }), "stop", "", ` ${second}`);
+  assert.equal(result.extractionFailure, undefined);
+  assert.deepEqual(result.facts.map(f => f.category), ["fact", "preference"]);
+  assert.equal(result.facts[0].scope, "project");
+  assert.equal(result.facts[0].subject, "user");
+});
+
 test("Flash reports bounded schema paths and codes, never provider keys, values or messages", async t => {
   const { extract } = fixture(t);
   const lines: string[] = [];
@@ -116,7 +165,13 @@ test("Flash never acknowledges an unusable or partially invalid window", async t
   const row = { category: "fact", content: fact, tags: [], confidence: 1 };
   for (const bad of [
     { content: " " }, { content: "<source-grounded statement>" }, { scope: "shared" },
-    { category: "procedure", procedureSteps: [] }, { category: "reasoning_trace" },
+    { category: " " }, { category: "<category>" }, { category: 42 }, { category: null },
+    { cueAnchors: [{ type: "topic", value: 42 }] }, { cueAnchors: [{ type: null, value: "NAS" }] },
+    { category: "procedure", procedureSteps: [{}] }, { category: "procedure", procedureSteps: "verify" },
+    { category: "procedure", procedureSteps: [{ order: 1, intent: "<step>" }] },
+    { category: "procedure", procedureSteps: [{ order: 1, intent: "Run grep before editing" }] },
+    { category: "procedure", procedureSteps: [{ order: 1, intent: "verify", toolCall: { kind: "shell", signature: "verify" } }] },
+    { category: "reasoning_trace" }, { category: "Reasoning-Trace" },
     { category: "procedure", procedureSteps: [{ order: 1, intent: "verify" }, { order: 2, intent: " " }] },
     { category: "reasoning_trace", reasoningTrace: {
       steps: [{ order: 1, description: "verify" }, { order: 2, description: " " }], finalAnswer: "done",
