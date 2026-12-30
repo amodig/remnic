@@ -21,6 +21,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
+import { isNotFoundError } from "./utils/errno.js";
 import { stageIndexMutation } from "./temporal-index-batch.js";
 import { optionalString } from "./store-contract.js";
 
@@ -196,7 +197,8 @@ async function loadIndexCached<T>(
 ): Promise<IndexLoadResult<T>> {
   let handle: fs.promises.FileHandle;
   try {
-    handle = await fs.promises.open(filePath, "r");
+    // A standalone timeline read must not open the first rename if the second will roll back.
+    handle = await withPathMutex(`${filePath}.publish`, () => fs.promises.open(filePath, "r"));
   } catch (error) {
     return (error as NodeJS.ErrnoException)?.code === "ENOENT"
       ? { kind: "missing" }
@@ -897,8 +899,13 @@ export function applyTagIndexCompatibilityMutation(
   if (mutation.kind === "clear") {
     return { version: TAG_INDEX_VERSION, tags: {}, aliases: {} };
   }
-  // SAFETY: the legacy normalizer accepts missing indexes and rebuilds tag nodes and alias lists.
-  const index = normalizeTagIndex(raw as TagIndex);
+  let index: TagIndex;
+  try {
+    // SAFETY: malformed legacy nodes are treated as an invalid cache, as in loadIndexCached.
+    index = normalizeTagIndex(raw as TagIndex);
+  } catch {
+    index = normalizeTagIndex(null);
+  }
   for (const entry of mutation.entries) {
     if (mutation.kind === "index") {
       removePathFromAllTagEntries(index, entry.path);
@@ -933,19 +940,17 @@ async function commitIndexMutation(memoryDir: string, mutation: TemporalIndexCom
       await withIndexFileLock(temporal, () => withIndexFileLock(tags, async () => {
         const staged = await stageIndexMutation({ temporal, tags, nextTemporal, nextTags, mutation });
         if (indexWriteFailureForTest?.(temporal) || indexWriteFailureForTest?.(tags)) return;
-        await withMemoryDirMutex(memoryDir, async () => {
-          await publishIndexPair(temporal, tags, nextTemporal, nextTags);
-          parsedIndexCache.delete(temporal);
-          stagedDates.set(temporal, {
-            identity: identityFromStat(await fs.promises.stat(temporal)),
-            index: staged.dates,
-            currentSchema: staged.currentSchema,
-          });
-          await primeCacheAfterWrite(tags, staged.tags, () => true);
-          for (const file of [temporal, tags]) {
-            try { indexWriteObserverForTest?.(file); } catch { /* An observer cannot undo a commit. */ }
-          }
+        await publishIndexPair(memoryDir, temporal, tags, nextTemporal, nextTags);
+        parsedIndexCache.delete(temporal);
+        stagedDates.set(temporal, {
+          identity: identityFromStat(await fs.promises.stat(temporal)),
+          index: staged.dates,
+          currentSchema: staged.currentSchema,
         });
+        await primeCacheAfterWrite(tags, staged.tags, () => true);
+        for (const file of [temporal, tags]) {
+          try { indexWriteObserverForTest?.(file); } catch { /* An observer cannot undo a commit. */ }
+        }
       }));
     });
   } catch {
@@ -966,28 +971,32 @@ async function renameIndex(from: string, to: string): Promise<void> {
   }
 }
 
-async function publishIndexPair(temporal: string, tags: string, nextTemporal: string, nextTags: string): Promise<void> {
-  // Retain the old inode until both renames succeed; copying a large index would stall readers.
+async function publishIndexPair(
+  dir: string, temporal: string, tags: string, nextTemporal: string, nextTags: string,
+): Promise<void> {
+  // Retain the old inode for rollback. Even a full backup copy happens outside the reader lock.
   const backup = uniqueTempPath(temporal);
   let hadTemporal = true;
   try {
     await fs.promises.link(temporal, backup);
   } catch (error) {
-    if (!(error instanceof Error && "code" in error && error.code === "ENOENT")) throw error;
-    hadTemporal = false;
+    if (isNotFoundError(error)) hadTemporal = false;
+    else await fs.promises.copyFile(temporal, backup, fs.constants.COPYFILE_EXCL);
   }
-  let replaced = false;
-  try {
-    await renameIndex(nextTemporal, temporal);
-    replaced = true;
-    await renameIndex(nextTags, tags);
-  } catch (error) {
-    if (replaced) {
-      if (hadTemporal) await renameIndex(backup, temporal);
-      else await fs.promises.unlink(temporal);
-    } else if (hadTemporal) await fs.promises.unlink(backup);
-    throw error;
-  }
+  await withMemoryDirMutex(dir, () => withPathMutex(`${temporal}.publish`, async () => {
+    let replaced = false;
+    try {
+      await renameIndex(nextTemporal, temporal);
+      replaced = true;
+      await renameIndex(nextTags, tags);
+    } catch (error) {
+      if (replaced) {
+        if (hadTemporal) await renameIndex(backup, temporal);
+        else await fs.promises.unlink(temporal);
+      } else if (hadTemporal) await fs.promises.unlink(backup);
+      throw error;
+    }
+  }));
   if (hadTemporal) await fs.promises.unlink(backup);
 }
 

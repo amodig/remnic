@@ -5,7 +5,7 @@ import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import {
-  indexMemoryAsync, queryByDateRangeAsync, queryByTagsAsync, readIndexSnapshotAsync,
+  indexMemoryAsync, queryByDateRangeAsync, queryByTagsAsync, queryTemporalTimelineAsync, readIndexSnapshotAsync,
 } from "./temporal-index.js";
 
 async function fixture(t: TestContext) {
@@ -82,4 +82,44 @@ test("recall cannot observe the gap between paired renames, including a transien
   await write("new");
   assert.equal(attempts, 2);
   assert.deepEqual(await during, [new Set(["old", "new"]), new Set(["old", "new"])]);
+});
+
+test("an invalid legacy alias list cannot permanently stall both writers", async t => {
+  const { dir, write } = await fixture(t);
+  await fs.writeFile(join(dir, "state/index_tags.json"), JSON.stringify({ aliases: { topic: 42 } }));
+  await write("new");
+  assert.deepEqual(await queryByTagsAsync(dir, ["shared"]), new Set(["new"]));
+  assert.deepEqual(await queryByDateRangeAsync(dir, "2026-03-09", "2026-03-10"), new Set(["old", "new"]));
+});
+
+test("event-order recall never sees a temporal rename that gets rolled back", async t => {
+  const { dir, write } = await fixture(t);
+  const rename = fs.rename;
+  let timeline: ReturnType<typeof queryTemporalTimelineAsync> | undefined;
+  t.mock.method(fs, "rename", async (...args: Parameters<typeof rename>) => {
+    if (args[1] === join(dir, "state/index_tags.json")) {
+      timeline ??= queryTemporalTimelineAsync(dir);
+      throw new Error("cannot commit tags");
+    }
+    return rename(...args);
+  });
+  await write("rejected");
+  assert.deepEqual((await timeline)?.map(row => row.path), ["old"]);
+});
+
+test("a filesystem without hard links can update both indexes", async t => {
+  const { read, write } = await fixture(t);
+  t.mock.method(fs, "link", async () => { throw Object.assign(new Error("no links"), { code: "ENOTSUP" }); });
+  await write("new");
+  assert.deepEqual(await read(), [new Set(["old", "new"]), new Set(["old", "new"])]);
+});
+
+test("index replacement preserves existing file permissions", { skip: process.platform === "win32" }, async t => {
+  const { dir, write } = await fixture(t);
+  const paths = ["index_tags.json", "index_time.json"].map(file => join(dir, "state", file));
+  await fs.chmod(paths[0], 0o640);
+  await fs.chmod(paths[1], 0o600);
+  await write("new");
+  assert.equal((await fs.stat(paths[0])).mode & 0o777, 0o640);
+  assert.equal((await fs.stat(paths[1])).mode & 0o777, 0o600);
 });

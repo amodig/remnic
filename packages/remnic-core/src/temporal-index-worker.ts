@@ -1,5 +1,6 @@
+import { isNotFoundError } from "./utils/errno.js";
 import type { JsonValue } from "./extraction-reply-diagnostic.js";
-import { readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { parentPort, type MessagePort } from "node:worker_threads";
 import {
   applyTagIndexCompatibilityMutation,
@@ -28,9 +29,15 @@ function load(file: string): JsonValue {
   try {
     return JSON.parse(readFileSync(file, "utf8"));
   } catch (error) {
-    if (error instanceof SyntaxError || (error instanceof Error && "code" in error && error.code === "ENOENT")) return null;
+    if (error instanceof SyntaxError || isNotFoundError(error)) return null;
     throw error;
   }
+}
+
+function stage(file: string, temp: string, value: TemporalIndex | TagIndex): void {
+  const mode = statSync(file, { throwIfNoEntry: false })?.mode;
+  writeFileSync(temp, JSON.stringify(value), { flag: "wx", mode: 0o600 });
+  if (mode !== undefined) chmodSync(temp, mode & 0o777);
 }
 
 // Only the parent can publish. A failed worker leaves both committed files untouched.
@@ -38,9 +45,9 @@ parentPort?.on("message", ({ job, reply }: { job: IndexStageRequest; reply: Mess
   try {
     const { mutation, temporal, tags, nextTemporal, nextTags } = job;
     const time = applyTemporalIndexCompatibilityMutation(load(temporal), mutation);
-    writeFileSync(nextTemporal, JSON.stringify(time), { flag: "wx", mode: 0o600 });
+    stage(temporal, nextTemporal, time);
     const tag = applyTagIndexCompatibilityMutation(load(tags), mutation);
-    writeFileSync(nextTags, JSON.stringify(tag), { flag: "wx", mode: 0o600 });
+    stage(tags, nextTags, tag);
     // The prefilter needs dates and tags, never the large event/token history.
     reply.postMessage({ currentSchema: hasCurrentTemporalIndexSchemaForCompatibility(time), dates: time.dates, tags: tag } satisfies StagedPrefilter);
   } catch {
