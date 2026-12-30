@@ -724,7 +724,7 @@ export class ObserveOutbox {
         id,
         queuedAt: new Date().toISOString(),
         ...input,
-        messages: await boundedReplayMessagesYielding(input.messages, notify),
+        messages: await boundedReplayMessagesYielding(input.messages),
         replayNonce: input.replayNonce ?? id,
       };
       this.entries.push(entry);

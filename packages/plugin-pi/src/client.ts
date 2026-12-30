@@ -564,11 +564,10 @@ export class RemnicClient {
   }
 
   async contextCheckpoint(sessionKey: string, context: string, options: RequestOptions = {}): Promise<void> {
-    await this.mcpTool("remnic.context_checkpoint", {
-      sessionKey,
-      context,
-      namespace: this.config.namespace,
-    }, options);
+    const args = { sessionKey, context, namespace: this.config.namespace };
+    // An unusually large session key or namespace can exhaust the envelope allowance.
+    if (jsonBytes(args) > 100 * 1024) throw new Error("Checkpoint arguments exceed 100 KiB");
+    await this.mcpTool("remnic.context_checkpoint", args, options);
   }
 
   async mcpListTools(options: RequestOptions = {}): Promise<McpTool[]> {
@@ -709,7 +708,10 @@ export class RemnicClient {
         const retryAfterMs = parseRetryAfterMs(response.headers.get("retry-after"));
         if (response.status === 413) {
           const bodyBytes = body === undefined ? 0 : jsonBytes(body);
-          throw new RemnicHttpError(response.status, `${message} (observed body ${bodyBytes} bytes; cap via observeMaxBytes)`, code, retryAfterMs);
+          const detail = pathname === "/engram/v1/observe"
+            ? `observed body ${bodyBytes} bytes; cap via observeMaxBytes`
+            : `request body ${bodyBytes} bytes`;
+          throw new RemnicHttpError(response.status, `${message} (${detail})`, code, retryAfterMs);
         }
         throw new RemnicHttpError(response.status, message, code, retryAfterMs);
       }

@@ -1092,7 +1092,7 @@ test("enqueue bounds a large rawContent so the durable replay stays small but ke
   assert.equal(persisted.messageHashes[0], "hash-big", "the replay identity is preserved");
   assert.equal(persisted.messages[0].content, "a turn with a huge tool result", "the rendered text still replays");
   assert.ok(fs.statSync(filePath).size < 64 * 1024, `the persisted entry is bounded (got ${fs.statSync(filePath).size} bytes)`);
-  assert.ok(notifications.some((m) => /bounded|omitted|too large/i.test(m)), "the bound is surfaced, not silent");
+  assert.deepEqual(notifications, [], "omitting oversized raw content is not a delivery problem");
 });
 
 test("pendingHashes only suppresses captures a drain on this destination would deliver", async () => {
