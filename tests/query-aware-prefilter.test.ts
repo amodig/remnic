@@ -921,3 +921,61 @@ test("oversized inferred tags retain selective scoped seeds without narrowing fu
   });
   assert.deepEqual(new Set(hits.map(hit => hit.path)), new Set([target.path, backend.path]));
 });
+
+test("selective seeds are not opened outside the search's narrowed namespaces", async (t) => {
+  const orchestrator = await makeOrchestrator("engram-query-aware-narrowed-", {
+    queryAwareIndexingMaxCandidates: 2, namespacesEnabled: true, qmdColdTierEnabled: false,
+  });
+  const { storage, config } = orchestrator;
+  t.after(async () => {
+    await orchestrator.destroy();
+    await fs.promises.rm(config.memoryDir, { recursive: true, force: true, maxRetries: 3 });
+  });
+  const shared = await orchestrator.getStorage("shared");
+  const { memory: own } = await storage.writeMemory("fact", "EAN for the blue album", { tags: ["ean"] });
+  const { memory: outside } = await shared.writeMemory("fact", "EAN for the red album", { tags: ["ean"] });
+  const { memory: backend } = await storage.writeMemory("fact", "Another relevant release");
+  await indexMemoriesBatch(config.memoryDir, [
+    { path: own.path, tags: ["ean"] },
+    { path: outside.path, tags: ["ean"] },
+    ...["a", "b", "c"].map((name) => ({
+      path: path.join(config.memoryDir, "facts", name + ".md"), tags: ["barcode"],
+    })),
+  ].map((entry) => ({ ...entry, createdAt: own.frontmatter.created })));
+  const prompt = "What barcode and EAN?";
+  const recallNamespaces = [config.defaultNamespace];
+  const prefilter = await orchestrator["buildQueryAwarePrefilter"](prompt, [...recallNamespaces, "shared"]);
+  assert.equal(prefilter.candidatePaths, null);
+  assert.deepEqual(prefilter.seedPaths, new Set([own.path, outside.path]));
+
+  await t.test("backend search", async (t) => {
+    const outsideReads = t.mock.method(shared, "readMemoryByPath");
+    t.mock.method(orchestrator, "searchAcrossNamespaces", async ({ namespaces }: Parameters<typeof orchestrator.searchAcrossNamespaces>[0]) => {
+      assert.deepEqual(namespaces, recallNamespaces);
+      return [{ path: backend.path, docid: backend.frontmatter.id, score: 1, snippet: backend.content }];
+    });
+    const options = {
+      namespacesEnabled: true, recallNamespaces, resolveNamespace: (p: string) => orchestrator["namespaceFromPath"](p),
+    };
+    const hits = await orchestrator["fetchQmdMemoryResultsWithArtifactTopUp"](prompt, 4, 4, {
+      ...options, queryAwarePrefilter: prefilter,
+    });
+    assert.equal(outsideReads.mock.callCount(), 0);
+    assert.deepEqual(new Set(hits.map((hit) => hit.path)), new Set([own.path, backend.path]));
+    const backendOnly = await orchestrator["fetchQmdMemoryResultsWithArtifactTopUp"](prompt, 4, 4, {
+      ...options, queryAwarePrefilter: { ...prefilter, seedPaths: new Set([outside.path]) },
+    });
+    assert.deepEqual(backendOnly.map((hit) => hit.path), [backend.path]);
+    assert.equal(outsideReads.mock.callCount(), 0);
+  });
+
+  await t.test("cold fallback", async (t) => {
+    const outsideReads = t.mock.method(shared, "readMemoryByPath");
+    const hits = await orchestrator["applyColdFallbackPipeline"]({
+      prompt, recallNamespaces, recallResultLimit: 4, recallMode: "minimal", queryAwarePrefilter: prefilter,
+    });
+    assert.equal(outsideReads.mock.callCount(), 0);
+    assert.deepEqual(hits.map((hit) => hit.path), [own.path]);
+  });
+  assert.deepEqual(prefilter.seedPaths, new Set([own.path, outside.path]));
+});

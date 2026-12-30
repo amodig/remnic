@@ -1,5 +1,5 @@
 import path from "node:path";
-import { resolveIndexingCapabilities, resolveMemoryLifecycleCapabilities } from "../capabilities.js";
+import { resolveIndexingCapabilities, resolveMemoryLifecycleCapabilities, resolveNamespaceCapabilities } from "../capabilities.js";
 import type { EmbeddingFallback } from "../embedding-fallback.js";
 import type { CorpusReadOptions } from "../corpus-read-cancellation.js";
 import type { StorageManager } from "../index.js";
@@ -260,6 +260,18 @@ export async function buildQueryAwarePrefilter(
   };
   if (seedPaths) prefilter.seedPaths = seedPaths;
   return prefilter;
+}
+
+/** Recognition can narrow the search namespaces after the prefilter was built. */
+export function scopeSelectiveRecallSeeds(
+  deps: Pick<PrefilterAndArtifactDeps, "config" | "scopeQueryAwarePaths">,
+  prefilter: QueryAwarePrefilter | undefined,
+  recallNamespaces: string[],
+): QueryAwarePrefilter | undefined {
+  if (!prefilter?.seedPaths?.size || !resolveNamespaceCapabilities(deps.config).namespaces) return prefilter;
+  const seedPaths = deps.scopeQueryAwarePaths(prefilter.seedPaths, recallNamespaces);
+  if (seedPaths?.size === prefilter.seedPaths.size) return prefilter;
+  return { ...prefilter, seedPaths: seedPaths ?? undefined };
 }
 
 export async function searchEmbeddingFallback(
