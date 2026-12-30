@@ -43,6 +43,7 @@ import { extractTagsFromPrompt, isTemporalQuery, queryByDateRangeAsync, queryByT
 import {
   buildQueryAwarePrefilter as buildQueryAwarePrefilterHelper,
   fetchActiveArtifactsForNamespace as fetchActiveArtifactsForNamespaceHelper,
+  scopeSelectiveRecallSeeds,
   searchEmbeddingFallback as searchEmbeddingFallbackHelper,
   searchQueryAwareFallback as searchQueryAwareFallbackHelper,
   type ArtifactRecallOptions,
@@ -299,16 +300,13 @@ export class RecallSearchPipelineCoordinator {
   ): Promise<QmdSearchResult[]> {
     throwIfRecallAborted(options.abortSignal);
     const queryAwarePrefilter =
-      options.queryAwarePrefilter ??
+      scopeSelectiveRecallSeeds(this.deps, options.queryAwarePrefilter, options.recallNamespaces) ??
       (await this.deps.buildQueryAwarePrefilter(prompt, options.recallNamespaces));
     const seeds = queryAwarePrefilter.candidatePaths ?? queryAwarePrefilter.seedPaths;
     const scopedSeedResults = seeds?.size
-      ? await this.deps.searchScopedMemoryCandidates(
-          seeds, prompt,
-          // Exclude dedicated surfaces before capping the bounded prefilter set.
-          seeds.size,
-          { allowArchived: options.collection !== undefined },
-        )
+      ? await this.deps.searchScopedMemoryCandidates(seeds, prompt, seeds.size, {
+          allowArchived: options.collection !== undefined,
+        })
       : [];
     // Drop generic-recall-excluded records before the fetchLimit cap so they can't starve valid memories (#1995).
     const recallable = (r: QmdSearchResult) => !isGenericRecallExcludedPath(r.path, this.deps.config, "qmd");
@@ -748,7 +746,7 @@ export class RecallSearchPipelineCoordinator {
           this.deps.searchQueryAwareFallback(
             options.prompt,
             options.recallResultLimit,
-            options.queryAwarePrefilter,
+            scopeSelectiveRecallSeeds(this.deps, options.queryAwarePrefilter, options.recallNamespaces),
             stepSignal,
           ),
       );
