@@ -646,7 +646,7 @@ async function checkMaintenanceYield(parts: string[]) {
     assert.equal(scheduler.snapshot().counters.processed, 0);
     for (const [key, text] of [["active", contents[1]], ["waiting", contents[2]]] as const) {
       assert.deepEqual((await claims.load(key))?.entry.turns.map(t => t.content), [text]);
-      assert.deepEqual(host.buffer.getTurns(key).map(t => t.content), [text]);
+      assert.deepEqual(host.buffer.getTurns(key), [], `${key} work belongs only to its claim`);
     }
     resume();
     assert.ok(await host.waitForConsolidationIdle(2_000));
@@ -1072,7 +1072,7 @@ test("ambiguous identical active and retained turns remain pending after cross-l
     );
     assert.ok(drained);
     await buffer.save({ key, drained });
-    assert.deepEqual(buffer.getTurns(key), [same, same]);
+    assert.deepEqual(buffer.getTurns(key), [], "the claim owns both occurrences; neither stays live");
   } finally {
     await orchestrator?.destroy().catch(() => undefined);
     await cleanupDir(memoryDir);

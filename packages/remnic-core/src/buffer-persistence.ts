@@ -145,15 +145,28 @@ export class BufferSessionPersistence {
     const keys = Object.keys(entries);
     for (let i = 0; i < Math.min(keys.length, 64); i++) {
       const key = keys[this.claimProbe++ % keys.length]!;
-      if (key === "default" || exclude.has(key) || this.dirty.has(key) || this.deleted.has(key)) continue;
-      const entry = entries[key]!;
-      if (!(entry.turns.length || entry.retainedTurns?.length) || !storage.isBufferSessionClaimed(key)) continue;
-      if (!(await storage.bufferDrainClaims().coversLiveEntry(key, entry))) return false;
+      if (key === "default" || exclude.has(key)) continue;
+      const coverage = this.probeCleanClaimMirror(storage, key, entries[key]);
+      if (!coverage) continue;
+      if (!(await coverage)) return false;
       delete entries[key];
       this.lastPersistedAt.delete(key);
       return true;
     }
     return false;
+  }
+
+  private probeCleanClaimMirror(
+    storage: BufferStorage,
+    key: string,
+    entry: BufferEntryState | undefined,
+  ): Promise<boolean> | undefined {
+    if (
+      this.dirty.has(key) || this.deleted.has(key) ||
+      !(entry?.turns.length || entry?.retainedTurns?.length) ||
+      !storage.bufferDrainClaims || !storage.isBufferSessionClaimed?.(key)
+    ) return;
+    return storage.bufferDrainClaims().coversLiveEntry(key, entry);
   }
 
   markDirty(key: string): void {
@@ -232,6 +245,13 @@ export class BufferSessionPersistence {
     }
     const now = opts?.now ?? this.clock;
     const handedOver: string[] = [];
+    // A worker can take a clean entry without a live write. Prove coverage of
+    // the whole mirror before subtracting any markers or clearing dirty flags.
+    if (reconcile && (await this.probeCleanClaimMirror(storage, reconcile.key, peekEntry(reconcile.key)))) {
+      handedOver.push(reconcile.key);
+      this.lastPersistedAt.delete(reconcile.key);
+      drainedTurns.delete(reconcile.key);
+    }
     const deferred: string[] = [];
     let nextEligibleAt: number | undefined;
     for (const key of [...this.deleted]) {
