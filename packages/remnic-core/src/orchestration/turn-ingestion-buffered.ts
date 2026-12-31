@@ -6,7 +6,7 @@ import { ReplayAdmissionRefusedError, StorageTargetRequiredError } from "../buff
 import type { BoundedAdmissionRefusal } from "../buffer-add-turns-bounded.js";
 import { observeTranscriptFingerprint, observeTranscriptSessionKey } from "../access-observe-transcript.js";
 import { isOversizeTurnSkipped, recordSkippedOversizeTurns, type SkippedOversizeTurn } from "../extraction-oversize-skip.js";
-import { piExtractionProse } from "../message-parts/pi-extraction.js";
+import { toolFilteredProse } from "../message-parts/tool-filter.js";
 import { withoutRawPayload } from "../buffer-turn-helpers.js";
 import { log } from "../logger.js";
 import { resolveMemoryLifecycleCapabilities, resolveNamespaceCapabilities } from "../capabilities.js";
@@ -72,7 +72,7 @@ export async function ingestReplayBatchBuffered(
       // because skipping would strand content the replay log cannot recover.
       const durablyWritten = options.transcriptDurableByTurn?.[index] === true;
       const oversize = durablyWritten && isOversizeTurnSkipped(deps.config, bufferKey, turn);
-      const prose = durablyWritten && filterPi && !oversize ? piExtractionProse(turn) : undefined;
+      const prose = durablyWritten && filterPi && !oversize ? toolFilteredProse(turn) : undefined;
       if (oversize || prose !== undefined) {
         const transcriptSessionKey = observeTranscriptSessionKey(bufferKey, resolvedWriteTarget, deps.config);
         const skippedTurn: SkippedOversizeTurn = {

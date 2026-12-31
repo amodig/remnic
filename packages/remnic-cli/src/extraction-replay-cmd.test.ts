@@ -54,19 +54,29 @@ test("replay-skipped checkpoints successful slices before a later extraction fai
     sessionKey, role, timestamp, transcriptPath, charLength: content.length, reason: "pi_tool",
     contentFingerprint: createHash("sha256").update([sessionKey, role, content].join("\0")).digest("hex"),
   })).join("\n") + "\n");
-  t.mock.method(Orchestrator.prototype, "initialize", async () => {});
+  const context: string[][] = [];
+  t.mock.method(Orchestrator.prototype, "initialize", async function (this: Orchestrator) {
+    // Keep the real replay slice builder; only replace its asynchronous extraction queue.
+    Object.assign(this, {
+      async queueBufferedExtraction(
+        turns: { content: string; extractionContextOnly?: boolean }[],
+        _reason: string,
+        options: { onTaskSettled: (error?: Error, result?: { status: string }) => void },
+      ) {
+        context.push(turns.filter(turn => turn.extractionContextOnly).map(turn => turn.content));
+        seen.push(...turns.filter(turn => !turn.extractionContextOnly).map(turn => turn.content));
+        if (seen.length === 2) options.onTaskSettled(new Error("synthetic busy"));
+        else options.onTaskSettled(undefined, { status: "completed" });
+      },
+    });
+  });
   t.mock.method(Orchestrator.prototype, "destroy", async () => {});
   const seen: string[] = [];
-  t.mock.method(Orchestrator.prototype, "ingestReplayBatch", async (turns: { content: string }[]) => {
-    for (const turn of turns) {
-      seen.push(turn.content);
-      if (seen.length === 2) throw new Error("synthetic busy");
-    }
-  });
   const replay = () => runExtractionReplay(["--date", date], {
     memoryDir, configPath: path.join(memoryDir, "unused"), stdout: () => {}, stderr: () => {},
   });
   assert.equal(await replay(), 1);
   assert.equal(await replay(), 0);
   assert.deepEqual(seen, ["first", "second", "second"]);
+  assert.deepEqual(context[1], ["first"], "the second slice retains the first turn as context only");
 });

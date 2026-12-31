@@ -169,16 +169,23 @@ export async function runExtractionReplay(argv: readonly string[], deps: Extract
     const namespacesEnabled = config.namespacesEnabled === true;
     const groups = new Map<
       string,
-      { namespace?: string; principal?: string; records: ExtractionSkipRecord[]; turns: RecoveredSkipTurn["turn"][] }
+      { namespace?: string; principal?: string; markers: Map<string, ReplayCompletionEntry>; turns: RecoveredSkipTurn["turn"][] }
     >();
-    // Immediate replay settles by session and source time. Checkpoint each such slice, not the whole day.
+    // Keep a scoped session together so immediate replay can supply earlier turns as context.
+    const targetKey = (turn: Pick<RecoveredSkipTurn["turn"], "role" | "content">) => `${turn.role}:${turn.content}`;
     for (const { record, turn } of recovered) {
       const key = JSON.stringify([record.writeNamespace, record.principalOverride, record.scopeProfileIdentity,
-        turn.sessionKey, turn.sourceValidAt, turn.sourceConnector, turn.codingContext]);
-      const group = groups.get(key) ?? { records: [], turns: [] };
+        turn.sessionKey, turn.sourceConnector, turn.codingContext]);
+      const group = groups.get(key) ?? { markers: new Map<string, ReplayCompletionEntry>(), turns: [] };
       if (record.writeNamespace !== undefined) group.namespace = record.writeNamespace;
       if (record.principalOverride !== undefined) group.principal = record.principalOverride;
-      group.records.push(record);
+      if (!record.contentFingerprint) throw new Error("Missing fingerprint for recovered turn");
+      group.markers.set(targetKey(turn), {
+        fingerprint: record.contentFingerprint,
+        principalOverride: record.principalOverride,
+        writeNamespace: record.writeNamespace,
+        scopeProfileIdentity: record.scopeProfileIdentity,
+      });
       group.turns.push(turn);
       groups.set(key, group);
     }
@@ -212,27 +219,19 @@ export async function runExtractionReplay(argv: readonly string[], deps: Extract
           // extracted. Propagate the failure so the markers only cover
           // groups whose extraction actually ran.
           failOnExtractionFailure: true,
+          onReplaySliceCompleted: async targets => {
+            const markers = targets.map(turn => {
+              const marker = group.markers.get(targetKey(turn));
+              if (!marker) throw new Error("Unknown replay target");
+              return marker;
+            });
+            await appendReplayCompletions(logPath, markers);
+            completed += markers.length;
+          },
         };
         if (group.namespace !== undefined) ingestOptions.writeNamespaceOverride = group.namespace;
         if (group.principal !== undefined) ingestOptions.principalOverride = group.principal;
         await orchestrator.ingestReplayBatch(group.turns, ingestOptions);
-        // Persist completion identity in the ledger itself: a retry of the
-        // same day skips these records instead of re-extracting them. The
-        // pins ride on each marker so one principal's completion never
-        // clears another principal's identical pending record.
-        const completedEntries: ReplayCompletionEntry[] = [];
-        for (const record of group.records) {
-          if (record.contentFingerprint !== undefined) {
-            completedEntries.push({
-              fingerprint: record.contentFingerprint,
-              principalOverride: record.principalOverride,
-              writeNamespace: record.writeNamespace,
-              scopeProfileIdentity: record.scopeProfileIdentity,
-            });
-          }
-        }
-        await appendReplayCompletions(logPath, completedEntries);
-        completed += completedEntries.length;
         deps.stdout(`reingested ${group.turns.length} turns into namespace=${label}`);
       } catch (err) {
         failures += 1;

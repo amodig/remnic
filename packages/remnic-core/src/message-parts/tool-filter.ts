@@ -26,7 +26,7 @@ function fromParts(parts: NonNullable<BufferTurn["parts"]>) {
 }
 
 /** Undefined keeps the original; empty means the entire rendered turn was tool traffic. */
-export function piExtractionProse(turn: BufferTurn): string | undefined {
+export function toolFilteredProse(turn: BufferTurn): string | undefined {
   if (turn.role !== "assistant" || turn.sourceFormat !== "pi" || turn.replayCapture) return undefined;
   const parsed = message.safeParse(turn.rawContent ?? fromParts(turn.parts ?? []));
   if (!parsed.success) return undefined;
