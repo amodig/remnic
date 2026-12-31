@@ -357,7 +357,7 @@ test("resolveGraphConstructionCapabilities matches pre-migration config reads (p
 // identical boolean values for every gate — on AND off.
 // ---------------------------------------------------------------------------
 
-const LIFECYCLE_FIELD_TO_FLAG: Record<keyof MemoryLifecycleCapabilitySet, string> = {
+const LIFECYCLE_FIELD_TO_FLAG = {
   temporalSupersession: "temporalSupersessionEnabled",
   temporalMemoryTree: "temporalMemoryTreeEnabled",
   lifecyclePolicy: "lifecyclePolicyEnabled",
@@ -372,7 +372,7 @@ const LIFECYCLE_FIELD_TO_FLAG: Record<keyof MemoryLifecycleCapabilitySet, string
   extractionJudgeTelemetry: "extractionJudgeTelemetryEnabled",
   embeddingFallback: "embeddingFallbackEnabled",
   projectionRebuild: "projectionRebuildEnabled",
-};
+} satisfies Record<keyof MemoryLifecycleCapabilitySet, string>;
 
 const LIFECYCLE_FIELDS = Object.keys(LIFECYCLE_FIELD_TO_FLAG) as Array<
   keyof MemoryLifecycleCapabilitySet
@@ -425,7 +425,7 @@ test("resolveMemoryLifecycleCapabilities matches pre-migration config reads (par
   // call site that would change the value — the two sites that wrote
   // `=== true` were redundant coercion on an already-boolean config field),
   // so parity is a direct equality against the resolved config boolean.
-  const cases: Record<string, Record<string, boolean>> = {
+  const cases = {
     "all-off": {
       temporalSupersessionEnabled: false,
       temporalMemoryTreeEnabled: false,
@@ -482,7 +482,7 @@ test("resolveMemoryLifecycleCapabilities matches pre-migration config reads (par
       extractionJudgeTelemetryEnabled: true,
       embeddingFallbackEnabled: true,
     },
-  };
+  } satisfies Record<string, Record<string, boolean>>;
 
   for (const [label, overrides] of Object.entries(cases)) {
     const config = parseConfig(overrides);
