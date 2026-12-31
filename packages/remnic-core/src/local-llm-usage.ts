@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { z } from "zod";
 import type { PluginConfig } from "./types.js";
 
 export type ChatUsageScope = { owner: PluginConfig; route: "main" | "fast" | "drain" };
@@ -13,8 +14,9 @@ const operations = new Set([
 ]);
 // Never retain arbitrary operation strings, private model names, endpoint paths or credentials.
 const salt = randomUUID();
+const boundedLabel = z.string().max(512);
 function opaque(value: string): string {
-  if (typeof value !== "string" || value.length > 512) return "other";
+  if (!boundedLabel.safeParse(value).success) return "other";
   return `other-${createHash("sha256").update(salt).update(value).digest("hex").slice(0, 12)}`;
 }
 
@@ -67,8 +69,8 @@ function bucket(scope: ReturnType<typeof dimensions>, at: Date): Row {
   return row;
 }
 
-function tokens(n: unknown): n is number {
-  return typeof n === "number" && Number.isSafeInteger(n) && n >= 0 && n <= 1_000_000_000;
+function tokens(n: number | undefined): n is number {
+  return n !== undefined && Number.isSafeInteger(n) && n >= 0 && n <= 1_000_000_000;
 }
 
 type WireUsage = {
@@ -98,9 +100,9 @@ export class ChatUsageCall {
     if (this.attempted++ > 0) this.current.retries++;
   };
 
-  rejected(error: unknown) {
+  rejected(error: Error) {
     // The operator's reservation guard throws before fetch, not on HTTP 429.
-    if (this.attempted && error instanceof Error && "code" in error && error.code === "REMNIC_DEEPSEEK_REQUEST_BUDGET") {
+    if (this.attempted && "code" in error && error.code === "REMNIC_DEEPSEEK_REQUEST_BUDGET") {
       this.current.attempts--;
       if (--this.attempted > 0) this.current.retries--;
       this.current.budgetDenials++;

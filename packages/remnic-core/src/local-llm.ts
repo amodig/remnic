@@ -1011,8 +1011,8 @@ export class LocalLlmClient {
             if (!response.ok) meter.failedResponse(responseBody);
           }
         } catch (err) {
-          meter.rejected(err);
           const error = err instanceof Error ? err : new Error(String(err));
+          meter.rejected(error);
           if (signal?.aborted) {
             response = null;
             lastAbortError = error;

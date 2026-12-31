@@ -95,6 +95,7 @@ test("UTC attempts cross midnight and estimate weekday peak bounds without inven
 
 test("only the primary operator can read bounded, sanitized counters", async (t) => {
   const owner = config();
+  // SAFETY: this read-only route uses only configRef, with authentication handled by the real HTTP server.
   const server = new EngramAccessHttpServer({ service: { configRef: owner } as EngramAccessService,
     port: 0, authToken: "owner", authTokens: ["connector"] });
   const { port } = await server.start();
