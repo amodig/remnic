@@ -22,6 +22,7 @@ import { existsSync, mkdtempSync, readdirSync, rmSync, statSync, utimesSync } fr
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { setImmediate } from "node:timers/promises";
 
 import { BufferSessionFiles, bufferSessionFileName } from "./buffer-session-files.js";
 import { BufferSessionWal, type BufferSessionWalCrypto } from "./buffer-session-wal.js";
@@ -627,12 +628,29 @@ test("peekCounts answers pending turn counts without decrypting a single body", 
   const { wal, stateDir, cleanup } = newWal(plaintextCrypto);
   try {
     await wal.save("pi:alpha", entry([turn("a1", "pi:alpha"), turn("a2", "pi:alpha")]));
-    await wal.save("pi:beta", {
-      turns: [turn("b1", "pi:beta")],
+    const beta = {
+      turns: [turn("b1".repeat(32_768), "pi:beta")],
       lastExtractionAt: null,
       extractionCount: 0,
       retainedTurns: [turn("r1", "pi:beta"), turn("r2", "pi:beta"), turn("r3", "pi:beta")],
-    });
+    };
+    await wal.save("pi:beta", beta);
+    beta.turns.push(turn("b2", "pi:beta"));
+    await wal.save("pi:beta", beta);
+
+    const db = openBetterSqlite3(path.join(stateDir, "buffer", "sessions.sqlite"), { readonly: true });
+    try {
+      // SAFETY: EXPLAIN QUERY PLAN returns a text detail column for each step.
+      const plan = db
+        .prepare(`EXPLAIN QUERY PLAN
+          SELECT s.key, COALESCE(ss.rev, s.rev), COALESCE(ss.updated_ms, s.updated_ms),
+                 COALESCE(ss.turn_count, s.turn_count), s.retained_turn_count
+          FROM sessions s LEFT JOIN session_state ss ON ss.key = s.key`)
+        .all() as { detail: string }[];
+      assert.ok(plan.some(({ detail }) => detail.includes("SCAN s USING COVERING INDEX")), JSON.stringify(plan));
+    } finally {
+      db.close();
+    }
 
     // Any body decrypt on the peek path would trip the counter.
     const counter = countingCrypto(plaintextCrypto);
@@ -640,7 +658,7 @@ test("peekCounts answers pending turn counts without decrypting a single body", 
     const counts = await peek.peekCounts();
     assert.equal(counts.get("pi:alpha")?.turns, 2);
     assert.equal(counts.get("pi:alpha")?.retainedTurns, 0);
-    assert.equal(counts.get("pi:beta")?.turns, 1);
+    assert.equal(counts.get("pi:beta")?.turns, 2);
     assert.equal(counts.get("pi:beta")?.retainedTurns, 3);
     assert.equal(counter.opens(), 0, "peekCounts must not decrypt any session body");
   } finally {
@@ -651,7 +669,10 @@ test("peekCounts answers pending turn counts without decrypting a single body", 
 test("peekCounts parses an uncounted row once, and again only after the row changes", async () => {
   const { wal, stateDir, cleanup } = newWal(plaintextCrypto);
   try {
-    await wal.save("pi:old", entry([turn("a1", "pi:old"), turn("a2", "pi:old")]));
+    await wal.save("pi:old", {
+      ...entry([turn("a1", "pi:old"), turn("a2", "pi:old")]),
+      retainedTurns: [turn("r1", "pi:old"), turn("r2", "pi:old")],
+    });
     // The shape of a row written before the count columns existed.
     const uncount = (): void => {
       const db = openBetterSqlite3(path.join(stateDir, "buffer", "sessions.sqlite"));
@@ -662,7 +683,7 @@ test("peekCounts parses an uncounted row once, and again only after the row chan
     const counter = countingCrypto(plaintextCrypto);
     // A fresh store per peek, like the backlog poll.
     const peek = async () => (await BufferSessionWal.openReadOnly(stateDir, io, counter.crypto).peekCounts()).get("pi:old");
-    assert.equal((await peek())?.turns, 2);
+    assert.deepEqual(await peek(), { turns: 2, retainedTurns: 2 });
     assert.equal(counter.opens(), 1);
     assert.equal((await peek())?.turns, 2);
     assert.equal(counter.opens(), 1, "an unchanged row is not parsed again");
@@ -689,14 +710,24 @@ test("peekCounts creates no database and returns empty when none exists", async 
 });
 
 test("peekCounts honors claim tombstones like loadReadOnly does", async () => {
-  const { wal, cleanup } = newWal(plaintextCrypto);
+  const { wal, bufferDir, cleanup } = newWal(plaintextCrypto);
   try {
     await wal.save("pi:claimed", entry([turn("c1", "pi:claimed")]));
+    const dbPath = path.join(bufferDir, "sessions.sqlite");
+    const claimedBody = sessionBodyOf(dbPath, "pi:claimed");
     await wal.save("pi:fresh", entry([turn("f1", "pi:fresh")]));
     // Stale pre-claim row: tombstone claimed AFTER the row was written, so
     // the row's updated_ms loses to claimedAt and the key stays hidden.
     const outcome = await wal.claims.claimFromSessionFile("pi:claimed", lease());
     assert.equal(outcome, "claimed");
+    // Reproduce a crash after the claim became durable but before row retirement.
+    const db = openBetterSqlite3(dbPath);
+    try {
+      db.prepare(`INSERT INTO sessions (key, updated_ms, rev, body, turn_count, retained_turn_count)
+                  VALUES ('pi:claimed', 0, 1, ?, 1, 0)`).run(claimedBody);
+    } finally {
+      db.close();
+    }
 
     const counts = await wal.peekCounts();
     assert.equal(counts.has("pi:claimed"), false, "claimed stale row must stay hidden");
@@ -873,6 +904,44 @@ test("observe saves append one turn row per new turn without rewriting the body"
       ["t1", "t2", "t3", "t4"],
       "load must merge body + appended rows in ordinal order",
     );
+  } finally {
+    cleanup();
+  }
+});
+
+test("a contended append yields to the lock holder and preserves the ordered tail", async t => {
+  const { wal, stateDir, bufferDir, cleanup } = newWal();
+  try {
+    const key = "pi:wal";
+    const dbPath = path.join(bufferDir, "sessions.sqlite");
+    const turns = [turn("base")];
+    await wal.save(key, entry(turns));
+    const base = sessionBodyOf(dbPath, key);
+    turns.push(turn("first tail"));
+    await wal.save(key, entry(turns));
+    turns.push(turn("second tail"));
+    const checked = t.mock.method(wal, "isClaimed");
+
+    const peer = openBetterSqlite3(dbPath);
+    try {
+      peer.exec("BEGIN IMMEDIATE");
+      const release = setImmediate().then(() => peer.exec("COMMIT"));
+      // The lock holder runs on this event loop; a synchronous busy wait
+      // cannot release the lock and would fail this save.
+      try {
+        await wal.save(key, entry(turns));
+      } finally {
+        await release;
+      }
+    } finally {
+      peer.close();
+    }
+
+    assert.ok(checked.mock.callCount() >= 2, "the writer retried and checked claim ownership again");
+    assert.deepEqual(sessionBodyOf(dbPath, key), base);
+    assert.equal(turnRowCount(dbPath, key), 2);
+    const reopened = await BufferSessionWal.openReadOnly(stateDir, io, plaintextCrypto).loadReadOnly();
+    assert.deepEqual(reopened.entries?.[key]?.turns, turns);
   } finally {
     cleanup();
   }

@@ -44,6 +44,7 @@ import { existsSync, lstatSync, mkdirSync } from "node:fs";
 import { lstat, unlink } from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
+import { sleep } from "../utils/sleep.js";
 import { openBetterSqlite3, type BetterSqlite3Database } from "../runtime/better-sqlite.js";
 import { log } from "../logger.js";
 import {
@@ -79,6 +80,7 @@ export interface BufferSessionWalCrypto {
 }
 
 export const WAL_DB_NAME = "sessions.sqlite";
+const WAL_BUSY_WAIT_MS = 5_000;
 
 /** Row-body wire shape: the same document `serializeSessionEntryChunks`
  *  emits — the turns themselves are opaque to this boundary (the module's
@@ -121,6 +123,10 @@ const uncountedRows = new Map<string, Map<string, RevisionCounts>>();
 function isMissing(err: NodeJS.ErrnoException | null): boolean {
   return err?.code === "ENOENT";
 }
+
+const sqliteBusy = z.object({
+  code: z.enum(["SQLITE_BUSY", "SQLITE_BUSY_RECOVERY", "SQLITE_BUSY_SNAPSHOT", "SQLITE_BUSY_TIMEOUT"]),
+});
 
 /** Element-wise object identity for turn arrays (undefined ≡ empty). */
 function sameTurnObjects(
@@ -196,9 +202,8 @@ class WalBufferDrainClaims extends BufferDrainClaims {
 
 /**
  * SQLite-WAL session store with the BufferSessionFiles public surface.
- * better-sqlite3 calls are synchronous and every save is already serialized
- * by SmartBuffer's mutation chain, so the async signatures exist only to
- * match the store contract.
+ * SmartBuffer serializes saves. The SQLite attempts are synchronous;
+ * a contended save waits between attempts without holding the writer slot.
  */
 export class BufferSessionWal {
   private readonly claimsStore: BufferDrainClaims;
@@ -354,7 +359,7 @@ export class BufferSessionWal {
     db.pragma("journal_mode = WAL");
     db.pragma("synchronous = NORMAL");
     // A second process (CLI drain, worker) may hold the writer slot briefly.
-    db.pragma("busy_timeout = 5000");
+    db.pragma(`busy_timeout = ${WAL_BUSY_WAIT_MS}`);
     db.exec(
       `CREATE TABLE IF NOT EXISTS sessions (
          key TEXT PRIMARY KEY,
@@ -402,8 +407,12 @@ export class BufferSessionWal {
     // peekCounts falls back to decrypting just those rows' bodies.
     if (!cols.some((c) => c.name === "turn_count")) {
       db.exec("ALTER TABLE sessions ADD COLUMN turn_count INTEGER");
+    }
+    if (!cols.some((c) => c.name === "retained_turn_count")) {
       db.exec("ALTER TABLE sessions ADD COLUMN retained_turn_count INTEGER");
     }
+    // Keep metadata scans off the sessions table's body overflow pages.
+    db.exec("CREATE INDEX IF NOT EXISTS sessions_count_cover ON sessions (key, rev, updated_ms, turn_count, retained_turn_count)");
     // Single-row global write counter. It never resets on row delete, so a
     // CAS revision can never be recycled by a delete+recreate cycle — unlike
     // a per-key counter or MAX(rev)+1, which can reissue a staged value.
@@ -457,17 +466,22 @@ export class BufferSessionWal {
     return (db.prepare("SELECT seq FROM wal_seq").get() as { seq: number }).seq;
   }
 
-  private putRow(key: string, entry: BufferEntryState): void {
+  private putRow(key: string, entry: BufferEntryState, failFast = false): void {
     const db = this.database();
+    // Scope the busy handler to this synchronous attempt; other WAL operations
+    // on the same connection retain their existing timeout.
+    if (failFast) db.pragma("busy_timeout = 0");
     try {
       if (!this.appendTurnRows(db, key, entry)) {
         this.rewriteRow(db, key, entry);
       }
     } catch (err) {
-      // A failed write leaves the row's true state unknown to this process:
-      // the mark could claim a revision the row no longer holds.
-      this.writeMarks.delete(key);
+      // Busy rolls back, so the existing mark is still usable if the next
+      // attempt sees the same revision. Other failures invalidate the mark.
+      if (!sqliteBusy.safeParse(err).success) this.writeMarks.delete(key);
       throw err;
+    } finally {
+      if (failFast) db.pragma(`busy_timeout = ${WAL_BUSY_WAIT_MS}`);
     }
   }
 
@@ -534,9 +548,8 @@ export class BufferSessionWal {
     entry: BufferEntryState,
   ): boolean {
     const turns = entry.turns;
-    // The state read, the prefix proofs and the tail write all live INSIDE
-    // the transaction: reading the row outside and writing later would be
-    // a TOCTOU — a concurrent deleteEntry/rewrite could slip between them.
+    // Take the writer slot before the prefix proof. Each retry starts a new
+    // transaction and reads the revision anew, without rehashing while busy.
     const append = db.transaction((): number | null => {
       // The state row joins sessions so an orphan state row (no body) can
       // never reach the append path.
@@ -564,13 +577,8 @@ export class BufferSessionWal {
       const rev = this.nextRev(db);
       // CAS the bookkeeping row BEFORE writing the tail: the append may
       // commit only while the row still holds the rev it was proven
-      // against. A concurrent deleteEntry/rewrite changes rev or removes
-      // the row — .changes 0 aborts the append (rollback leaves no orphan
-      // turn rows) and the caller falls back to a full rewrite, so a
-      // racing delete/rewrite can never lose turns or corrupt
-      // session_state. Mutable bookkeeping lives on this small row: an
-      // UPDATE on the sessions row itself would rewrite the whole sealed
-      // BLOB (the multi-second stall this path exists to remove).
+      // against. A failed CAS must roll back including the sequence bump.
+      // Updating the small bookkeeping row keeps the sealed body untouched.
       const cas = db
         .prepare(
           `UPDATE session_state SET turn_count = ?, turn_chain = ?, last_extraction_at = ?, extraction_count = ?, updated_ms = ?, rev = ? WHERE key = ? AND rev = ?`,
@@ -585,7 +593,7 @@ export class BufferSessionWal {
           key,
           row.rev,
         );
-      if (cas.changes !== 1) return null;
+      if (cas.changes !== 1) throw new Error("buffer WAL append revision changed");
       const insert = db.prepare("INSERT INTO session_turns (key, ord, body) VALUES (?, ?, ?)");
       for (let i = turnCount; i < turns.length; i += 1) {
         insert.run(
@@ -596,15 +604,7 @@ export class BufferSessionWal {
       }
       return rev;
     });
-    let rev: number | null;
-    try {
-      rev = append();
-    } catch (err) {
-      // A concurrent writer holding the WAL write lock aborts the CAS —
-      // the structural rewrite path re-reads and retries cleanly.
-      if (err instanceof Error && "code" in err && err.code === "SQLITE_BUSY") return false;
-      throw err;
-    }
+    const rev = append.immediate();
     if (rev === null) return false;
     this.writeMarks.set(key, {
       rev,
@@ -753,7 +753,7 @@ export class BufferSessionWal {
     // SAFETY: pragma("table_info") returns row objects whose `name` is the
     // column name string; only `name` is read here.
     const cols = db.pragma("table_info(sessions)") as { name: string }[];
-    const hasCounts = cols.some((c) => c.name === "turn_count");
+    const hasCounts = cols.some((c) => c.name === "turn_count") && cols.some((c) => c.name === "retained_turn_count");
     const revColumn = cols.some((c) => c.name === "rev") ? "rev" : "NULL AS rev";
     // Append-shaped rows leave sessions.turn_count and sessions.updated_ms
     // stale (the append path updates only session_state) — read the
@@ -814,6 +814,21 @@ export class BufferSessionWal {
   /** Persist ONE session atomically. A drain-claimed session is handed over
    *  instead — identical claim protocol to the file backend. */
   async save(key: string, entry: BufferEntryState): Promise<BufferSessionSaveOutcome> {
+    const deadline = performance.now() + WAL_BUSY_WAIT_MS;
+    for (;;) {
+      try {
+        return await this.saveAttempt(key, entry);
+      } catch (err) {
+        const remaining = deadline - performance.now();
+        if (remaining <= 0 || !sqliteBusy.safeParse(err).success) throw err;
+        // No SQLite transaction or lock is held while waiting. Recheck the
+        // claim on retry as a drain may have taken ownership in the meantime.
+        await sleep(Math.min(25, remaining));
+      }
+    }
+  }
+
+  private async saveAttempt(key: string, entry: BufferEntryState): Promise<BufferSessionSaveOutcome> {
     if (this.isClaimed(key)) {
       if (await this.claimsStore.isDrained(key)) {
         const drained = await this.claimsStore.drainedTurns(key);
@@ -823,7 +838,7 @@ export class BufferSessionWal {
           if (fresh.retainedTurns.length === 0) delete fresh.retainedTurns;
         }
         await this.assertDirSafe();
-        this.putRow(key, fresh);
+        this.putRow(key, fresh, true);
         await this.claimsStore.release(key);
         return { status: "saved", drainedTurns: drained };
       }
@@ -831,7 +846,7 @@ export class BufferSessionWal {
       return { status: "handed_over" };
     }
     await this.assertDirSafe();
-    this.putRow(key, entry);
+    this.putRow(key, entry, true);
     return { status: "saved" };
   }
 
