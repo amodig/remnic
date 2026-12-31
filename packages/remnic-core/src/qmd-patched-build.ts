@@ -52,6 +52,7 @@ export const QMD_PATCHED_RELEASES: QmdPatchReleaseMap = {
       "qmd-2.9.0-bounded-cleanup.patch",
       "qmd-2.9.0-search-plan.patch",
       "qmd-2.9.0-mmap.patch",
+      "qmd-2.9.0-slice-io.patch",
     ],
   },
 };
@@ -83,6 +84,8 @@ export interface QmdPatchMarkers {
   searchPlan: boolean;
   /** dist/db.js maps the database file into memory. */
   memoryMap: boolean;
+  /** Scoped slice selection, partition repair and checkpoint reads. */
+  sliceIo: boolean;
 }
 
 export interface QmdInstallProbe {
@@ -116,6 +119,7 @@ const MARKER_STRINGS = {
   boundedCleanup: { file: "dist/store.js", needle: "INDEXED BY idx_documents_hash" },
   lexicalJoin: { file: "dist/store.js", needle: 'scoped ? "CROSS JOIN" : "JOIN"' },
   searchPlan: { file: "dist/store.js", needle: "WHERE model GLOB 'remote-openai:*' LIMIT 1" },
+  sliceIo: { file: "dist/vec-layout.js", needle: 'collection ? "CROSS JOIN" : "JOIN"' },
   memoryMap: { file: "dist/db.js", needle: "PRAGMA mmap_size = " },
 } satisfies Record<keyof QmdPatchMarkers, { file: string; needle: string }>;
 const DOCTOR_MARKER = { file: "dist/cli/qmd.js", needle: "QMD_VRAM_PADDING_MB" };
@@ -253,6 +257,9 @@ async function readMarkers(packageDir: string): Promise<QmdPatchMarkers | null> 
       (await readFile(path.join(packageDir, METADATA_MARKER.file), "utf8").catch(() => "")).includes(METADATA_MARKER.needle),
     searchPlan: storeJs.includes(MARKER_STRINGS.searchPlan.needle),
     memoryMap: dbJs.includes(MARKER_STRINGS.memoryMap.needle),
+    sliceIo: storeJs.includes("SELECT count(*) n FROM remnic_embed_parts") &&
+      storeJs.includes("HAVING tier=0") &&
+      (await readFile(path.join(packageDir, MARKER_STRINGS.sliceIo.file), "utf8").catch(() => "")).includes(MARKER_STRINGS.sliceIo.needle),
   };
   // The doctor env listing is part of the vram-padding patch; require it too
   // when the CLI bundle is present so a half-applied tree never reads as patched.
@@ -681,6 +688,8 @@ export async function ensureQmdPatchedBuild(
         !packed[0].files.some((f: { path: string }) => f.path === MARKER_STRINGS.questionArchives.file) ||
         (!packed[0].files.some((f: { path: string }) => f.path === METADATA_MARKER.file) &&
           await pathExists(path.join(pkg, METADATA_MARKER.file))) ||
+        (!packed[0].files.some((f: { path: string }) => f.path === MARKER_STRINGS.sliceIo.file) &&
+          await pathExists(path.join(pkg, MARKER_STRINGS.sliceIo.file))) ||
         !packed[0].files.some((f: { path: string }) => f.path === DOCTOR_MARKER.file)
       ) {
         throw new Error("rollback tarball does not contain the previous QMD build");

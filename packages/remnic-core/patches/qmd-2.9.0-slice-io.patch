@@ -1,0 +1,292 @@
+diff --git a/src/store.ts b/src/store.ts
+index 55eb3a1..fefefdf 100644
+--- a/src/store.ts
++++ b/src/store.ts
+@@ -2723,5 +2723,7 @@ function getPendingEmbeddingDocs(db: Database, collection?: string, model: strin
+       // Fall back to the highest available tier. Alternate checkpoints independently in each tier.
+       const order = `tier != ${preferred}, tier, (lastPart IS NOT NULL) != resume, lastPart, freshBytes, firstId`;
+-      const rows = db.prepare(`WITH candidates AS (
++      // Fresh slices only probe coverage for marked copies. Keep the others through
++      // grouping for min(path) and min(id); HAVING discards hashes without a fresh copy.
++      const selected = db.prepare(`WITH candidates AS (
+         SELECT d.hash, min(d.path) path, min(d.id) firstId,
+           (SELECT max(s.rowid) FROM remnic_embed_parts s WHERE s.hash=d.hash) lastPart,
+@@ -2733,8 +2735,10 @@ function getPendingEmbeddingDocs(db: Database, collection?: string, model: strin
+           WHEN p.legacy_model IS NULL THEN 0 WHEN p.legacy_model=? AND p.legacy_fingerprint=? THEN 2 ELSE 1 END) tier
+         FROM documents d LEFT JOIN remnic_embed_priority p ON p.document_id=d.id AND p.hash=d.hash
+-        LEFT JOIN (SELECT hash FROM content_vectors WHERE model=? AND embed_fingerprint=?
+-          GROUP BY hash HAVING count(*)>=max(total_chunks)) v ON v.hash=d.hash
+-        WHERE d.active=1 AND v.hash IS NULL ${questionArchiveFilter()} ${collectionFilter}
+-        GROUP BY d.hash
++        WHERE d.active=1 ${questionArchiveFilter()} ${collectionFilter}
++          AND (${slice === "fresh" ? "p.document_id IS NULL OR p.legacy_model IS NOT NULL OR" : ""} NOT EXISTS (
++            SELECT 1 FROM content_vectors v WHERE v.hash=d.hash AND v.model=? AND v.embed_fingerprint=?
++            GROUP BY v.hash HAVING count(*)>=max(v.total_chunks)
++          ))
++        GROUP BY d.hash ${slice === "fresh" ? "HAVING tier=0" : ""}
+       ), pending AS (
+         SELECT candidates.*, EXISTS(SELECT 1 FROM store_config WHERE key=? || tier AND value='resume') resume
+@@ -2744,6 +2748,5 @@ function getPendingEmbeddingDocs(db: Database, collection?: string, model: strin
+       ) SELECT pending.*, length(CAST(c.doc AS BLOB)) bytes FROM pending JOIN content c ON c.hash=pending.hash
+       ORDER BY ${order}`)
+-        .all(model, fingerprint, model, fingerprint, ...(collection ? [collection] : []), resumeKey) as (PendingEmbeddingDoc & { tier: number; resume: number })[];
+-      const selected = slice === 'fresh' ? rows.filter(row => row.tier === 0) : rows;
++        .all(model, fingerprint, ...(collection ? [collection] : []), model, fingerprint, resumeKey) as (PendingEmbeddingDoc & { tier: number; resume: number })[];
+       const first = selected[0];
+       if (!first) return selected;
+@@ -2788,6 +2791,5 @@ function stageRemnicDocument(db: Database, chunks: ChunkItem[], model: string, f
+   const { hash, path, title } = chunks[0]!;
+   const plan = hashContentSync(JSON.stringify([model, fingerprint, path, title, chunks.map(c => [c.pos, c.text])]));
+-  const load = () => db.prepare('SELECT seq,vector FROM remnic_embed_parts WHERE hash=? AND plan=? ORDER BY seq')
+-    .all(hash, plan) as { seq: number; vector: Uint8Array }[];
++  const checkpoint = db.prepare('SELECT count(*) n FROM remnic_embed_parts WHERE hash=? AND plan=?');
+   const have = new Set(db.prepare('SELECT seq FROM remnic_embed_parts WHERE hash=? AND plan=?')
+     .all<{ seq: number }>(hash, plan).map(row => row.seq));
+@@ -2800,15 +2802,23 @@ function stageRemnicDocument(db: Database, chunks: ChunkItem[], model: string, f
+     publish(now: string) {
+       if (db.inTransaction) throw new Error("Cannot publish checkpoints in a foreign transaction");
++      if (checkpoint.get<{ n: number }>(hash, plan)?.n !== chunks.length) return false;
+       return db.transaction(() => {
+-        const parts = load();
+-        if (parts.length !== chunks.length) return false;
++        const info = db.prepare(`SELECT count(*) n, min(seq) first, max(seq) last,
++          min(typeof(seq)='integer' AND typeof(vector)='blob') valid,
++          min(length(vector)) minBytes, max(length(vector)) maxBytes
++          FROM remnic_embed_parts WHERE hash=? AND plan=?`)
++          .get<{ n: number; first: number; last: number; valid: number; minBytes: number; maxBytes: number }>(hash, plan)!;
++        if (info.n !== chunks.length) return false;
++        if (!info.valid || info.first !== 0 || info.last !== chunks.length - 1 ||
++          !info.minBytes || info.minBytes % Float32Array.BYTES_PER_ELEMENT || info.minBytes !== info.maxBytes) {
++          throw new Error('Invalid embedding checkpoint');
++        }
+         if (!db.prepare('SELECT 1 FROM documents WHERE active=1 AND hash=?').get(hash)) throw new Error('Document changed during embedding');
++        const parts = db.prepare('SELECT seq,vector FROM remnic_embed_parts WHERE hash=? AND plan=? ORDER BY seq')
++          .all<{ seq: number; vector: Uint8Array }>(hash, plan);
+         deletePartitionRowsOfHash(db, hash);
+         db.prepare('DELETE FROM content_vectors WHERE hash=?').run(hash);
+-        for (const [i, part] of parts.entries()) {
+-          if (part.seq !== i || !part.vector.byteLength || part.vector.byteLength !== parts[0]!.vector.byteLength) {
+-            throw new Error('Invalid embedding checkpoint');
+-          }
+-          const vector = new Float32Array(Uint8Array.from(part.vector).buffer);
++        for (const { seq: i, vector: bytes } of parts) {
++          const vector = new Float32Array(Uint8Array.from(bytes).buffer);
+           insertEmbedding(db, hash, i, chunks[i]!.pos, vector, model, now, chunks.length, fingerprint);
+         }
+@@ -3908,4 +3918,23 @@ export function cleanupOrphanedVectors(db: Database, batchRows?: number): number
+
+   return withLazyContentVectorMigration(db, () => {
++    // Without statistics SQLite otherwise scans the whole collection for every vector.
++    const stale = `
++      SELECT vr.id, vr.hash FROM ${VEC_ROWS_TABLE} vr
++      JOIN ${VEC_COLLECTION_IDS_TABLE} ci ON ci.id = vr.collection_id
++      WHERE NOT EXISTS (
++        SELECT 1 FROM documents d INDEXED BY idx_documents_hash
++        WHERE d.hash = vr.hash AND d.collection = ci.name AND d.active = 1
++      )`;
++    const orphaned = `NOT EXISTS (
++      SELECT 1 FROM documents d INDEXED BY idx_documents_hash
++      WHERE d.hash = content_vectors.hash AND d.active = 1
++    )`;
++    // A clean bounded pass is only a read. If there are victims, rediscover
++    // them under the writer lock so a hash revived since this probe survives.
++    if (batchRows !== undefined && !db.inTransaction && !db.prepare(`
++      SELECT 1 FROM (${stale})
++      UNION ALL SELECT 1 FROM content_vectors WHERE ${orphaned}
++      LIMIT 1
++    `).get()) return 0;
+     // The count and both DELETEs share one transaction: an interruption
+     // between them (crash, SQLITE_BUSY) would leave content_vectors claiming
+@@ -3916,12 +3945,4 @@ export function cleanupOrphanedVectors(db: Database, batchRows?: number): number
+     // timeout. Nested callers still get a savepoint.
+     const cleanup = db.transaction(() => {
+-      // Without statistics SQLite otherwise scans the whole collection for every vector.
+-      const stale = `
+-        SELECT vr.id, vr.hash FROM ${VEC_ROWS_TABLE} vr
+-        JOIN ${VEC_COLLECTION_IDS_TABLE} ci ON ci.id = vr.collection_id
+-        WHERE NOT EXISTS (
+-          SELECT 1 FROM documents d INDEXED BY idx_documents_hash
+-          WHERE d.hash = vr.hash AND d.collection = ci.name AND d.active = 1
+-        )`;
+       const rows = db.prepare(`${stale} LIMIT ?`).all(batchRows ?? -1) as { id: number; hash: string }[];
+       // Finish every selected hash, even across a batch boundary. A revived hash
+@@ -3936,8 +3957,5 @@ export function cleanupOrphanedVectors(db: Database, batchRows?: number): number
+       // The final pass also collects metadata with no remaining partition row.
+       const removed = db.prepare(`
+-        DELETE FROM content_vectors WHERE ${partial ? selected + " AND" : ""} NOT EXISTS (
+-          SELECT 1 FROM documents d INDEXED BY idx_documents_hash
+-          WHERE d.hash = content_vectors.hash AND d.active = 1
+-        )
++        DELETE FROM content_vectors WHERE ${partial ? selected + " AND" : ""} ${orphaned}
+       `).run(...params);
+       return Math.max(victims.length, removed.changes);
+@@ -5811,5 +5829,5 @@ function assertRemoteEmbeddingBoundary(db: Database, model: string, collectionNa
+   if (!hasVectorIndex(db)) return;
+   const remote = model.startsWith("remote-openai:");
+-  // The check below reads every vector row in scope. An index holding no remote vectors cannot fail a local query.
++  // Avoid collection and filter resolution for a purely local index.
+   if (!remote && !withLazyContentVectorMigration(db, () => db.prepare(`SELECT 1 FROM content_vectors WHERE model GLOB 'remote-openai:*' LIMIT 1`).get())) return;
+   const names = scopedCollectionNames(collectionName);
+@@ -5836,7 +5854,10 @@ function assertRemoteEmbeddingBoundary(db: Database, model: string, collectionNa
+     conditions.push("cv.model GLOB 'remote-openai:*'");
+   }
++  // Only local queries can start at the indexed remote-model range; remote
++  // queries must also reject vec rows with missing model metadata.
+   const foreign = withLazyContentVectorMigration(db, () => db.prepare(`
+-    SELECT 1 FROM ${VEC_ROWS_TABLE} vr
+-    LEFT JOIN content_vectors cv ON cv.hash = vr.hash AND cv.seq = vr.seq
++    SELECT 1 FROM ${remote
++      ? `${VEC_ROWS_TABLE} vr LEFT JOIN content_vectors cv ON cv.hash = vr.hash AND cv.seq = vr.seq`
++      : `content_vectors cv CROSS JOIN ${VEC_ROWS_TABLE} vr ON vr.hash = cv.hash AND vr.seq = cv.seq`}
+     WHERE ${conditions.join(" AND ")} LIMIT 1
+   `).get(...params));
+diff --git a/src/vec-layout.ts b/src/vec-layout.ts
+index 3242a58..ca21bdd 100644
+--- a/src/vec-layout.ts
++++ b/src/vec-layout.ts
+@@ -292,8 +292,9 @@ export type MissingPartitionRow = { hash: string; seq: number; collection: strin
+ export function missingPartitionRows(db: Database, collection?: string): MissingPartitionRow[] {
+   const filter = collection ? `AND collection = ?` : ``;
++  // For a scoped repair, only probe vector metadata for active hashes in scope.
+   return db.prepare(`
+     SELECT cv.hash, cv.seq, d.collection
+-    FROM content_vectors cv
+-    JOIN (SELECT DISTINCT hash, collection FROM documents WHERE active = 1 ${filter}) d ON d.hash = cv.hash
++    FROM (SELECT DISTINCT hash, collection FROM documents WHERE active = 1 ${filter}) d
++    ${collection ? "CROSS JOIN" : "JOIN"} content_vectors cv ON cv.hash = d.hash
+     LEFT JOIN ${VEC_COLLECTION_IDS_TABLE} ci ON ci.name = d.collection
+     LEFT JOIN ${VEC_ROWS_TABLE} vr ON vr.hash = cv.hash AND vr.seq = cv.seq AND vr.collection_id = ci.id
+diff --git a/test/search-query-plans.test.ts b/test/search-query-plans.test.ts
+index cf97eaf..36d8778 100644
+--- a/test/search-query-plans.test.ts
++++ b/test/search-query-plans.test.ts
+@@ -89,5 +89,13 @@ describe("search query plans", () => {
+     expect(statements.filter((sql) => /FROM vector_rows vr\s+LEFT JOIN content_vectors/.test(sql))).toEqual([]);
+
+-    store.db.prepare(`UPDATE content_vectors SET model = 'remote-openai:x'`).run();
++    const other = store.db.prepare(`SELECT hash FROM documents WHERE collection = 'other' LIMIT 1`).get() as { hash: string };
++    store.insertEmbedding(other.hash, 0, 0, new Float32Array([1, 0, 0]), "remote-openai:x", now);
++    statements.length = 0;
++    expect(await search()).toHaveLength(1);
++    const boundary = statements.find(sql => sql.includes("cv.model GLOB 'remote-openai:*'"))!;
++    const [firstStep] = store.db.prepare(`EXPLAIN QUERY PLAN ${boundary}`).all(1) as { detail: string }[];
++    expect(firstStep?.detail).toMatch(/SEARCH cv .*idx_content_vectors_model_fingerprint.*model[<>]/);
++
++    store.db.prepare(`UPDATE content_vectors SET model = 'remote-openai:x' WHERE hash = ?`).run(hash);
+     await expect(search()).rejects.toThrow("Vector space mismatch");
+   });
+diff --git a/test/store.test.ts b/test/store.test.ts
+index 11dd4f7..30ce9be 100644
+--- a/test/store.test.ts
++++ b/test/store.test.ts
+@@ -4000,4 +4000,53 @@ describe("cleanupOrphanedVectors atomicity", () => {
+   });
+
++  test("a clean bounded pass can finish while another WAL writer holds its transaction", async () => {
++    const store = await createTestStore();
++    const db = store.db;
++    const peer = openDatabase(store.dbPath);
++    try {
++      await seedOrphanFixture(store);
++      db.exec("UPDATE documents SET active=1");
++      db.exec("PRAGMA busy_timeout=0");
++      peer.exec("BEGIN IMMEDIATE");
++      expect(cleanupOrphanedVectors(db, 1)).toBe(0);
++      expect(vecCounts(db)).toEqual({ vec: 3, meta: 3 });
++    } finally {
++      peer.close();
++      await cleanupTestDb(store);
++    }
++  });
++
++  test("bounded cleanup rechecks revival and still removes metadata-only orphans", async () => {
++    const store = await createTestStore();
++    const db = store.db;
++    const peer = openDatabase(store.dbPath);
++    const prepare = db.prepare.bind(db);
++    const spy = vi.spyOn(db, "prepare").mockImplementation(sql => {
++      const stmt = prepare(sql);
++      if (!sql.includes("UNION ALL SELECT 1 FROM content_vectors")) return stmt;
++      return new Proxy(stmt, {
++        get(target, key) {
++          if (key !== "get") return Reflect.get(target, key);
++          return (...args: SQLiteValue[]) => {
++            const result = target.get(...args);
++            peer.exec("UPDATE documents SET active = 1 WHERE hash = 'orphanhash'");
++            return result;
++          };
++        },
++      });
++    });
++    try {
++      await seedOrphanFixture(store);
++      store.insertEmbedding("metadata-only", 0, 0, new Float32Array([1, 2, 3]), "test-model", new Date().toISOString());
++      expect(cleanupOrphanedVectors(db, 1)).toBe(1);
++      expect(vecCounts(db)).toEqual({ vec: 3, meta: 3 });
++      expect(prepare("SELECT 1 FROM content_vectors WHERE hash='metadata-only'").get()).toBeFalsy();
++    } finally {
++      spy.mockRestore();
++      peer.close();
++      await cleanupTestDb(store);
++    }
++  });
++
+   test("a multi-collection update defers content cleanup until every scan is done", async () => {
+     const store = await createTestStore();
+@@ -5795,4 +5844,34 @@ describe("Embedding batching", () => {
+   });
+
++  test("a fresh mark admits only eligible copies in the requested collection", async () => {
++    const store = await createTestStore();
++    const fake = createFakeEmbedLlm();
++    // The test double only implements the inference methods this store calls.
++    store.llm = fake as unknown as Store["llm"];
++    const fresh = () => generateEmbeddings(store, { collection: "docs", remnicSlice: "fresh" });
++    const previous = process.env.REMNIC_QMD_SKIP_QUESTION_ARCHIVES;
++    try {
++      process.env.REMNIC_QMD_SKIP_QUESTION_ARCHIVES = "1";
++      await fresh();
++      const body = "Shared pending body";
++      const hash = await hashContent(body);
++      const scoped = await insertTestDocument(store.db, "docs", { name: "z-fresh", body });
++      await insertTestDocument(store.db, "docs", { name: "a-ordinary", body });
++      const archived = await insertTestDocument(store.db, "docs", { displayPath: "questions/archive/first.md", body });
++      const other = await insertTestDocument(store.db, "other", { name: "other-fresh", body });
++      const mark = store.db.prepare("INSERT INTO remnic_embed_priority VALUES (?,?,NULL,NULL)");
++      mark.run(other, hash);
++      mark.run(archived, hash);
++      expect((await fresh()).nothingToDo).toBe(true);
++      mark.run(scoped, hash);
++      expect(await fresh()).toMatchObject({ docsProcessed: 1, more: false });
++      expect(fake.embedBatchCalls.flat()).toEqual([formatDocForEmbedding(body, "a-ordinary", DEFAULT_EMBED_MODEL)]);
++    } finally {
++      if (previous === undefined) delete process.env.REMNIC_QMD_SKIP_QUESTION_ARCHIVES;
++      else process.env.REMNIC_QMD_SKIP_QUESTION_ARCHIVES = previous;
++      await cleanupTestDb(store);
++    }
++  });
++
+   test("Remnic slices alternate fresh writes and least recently served checkpoints across reopen", async () => {
+     let store = await createTestStore();
+@@ -5839,5 +5918,8 @@ describe("Embedding batching", () => {
+       await insertTestDocument(store.db, 'docs', { body, name: 'aaa' });
+       await insertTestDocument(store.db, 'docs', { body: 'small', name: 'zzz' });
++      const incomplete = vi.spyOn(store.db, "prepare");
+       expect(await slice()).toMatchObject({ docsProcessed: 0, chunksEmbedded: 32, more: true });
++      expect(incomplete.mock.calls.some(([sql]) => sql.includes("SELECT seq,vector FROM remnic_embed_parts"))).toBe(false);
++      incomplete.mockRestore();
+       expect(store.db.prepare('select seq from content_vectors where hash=?').get(hash)).toBeFalsy();
+       expect(store.getHashesNeedingEmbedding()).toBe(2);
+@@ -5859,4 +5941,12 @@ describe("Embedding batching", () => {
+       expect(store.db.prepare('select seq from content_vectors where hash=?').get(hash)).toBeFalsy();
+       store.db.exec('DROP TRIGGER fail_publish');
++      const checkpoint = store.db.prepare("SELECT vector FROM remnic_embed_parts WHERE hash=? AND seq=0").get<{ vector: Uint8Array }>(hash)!;
++      const replace = store.db.prepare("UPDATE remnic_embed_parts SET vector=? WHERE hash=? AND seq=0");
++      replace.run(new Uint8Array(4), hash);
++      const invalid = vi.spyOn(store.db, "prepare");
++      await expect(slice()).rejects.toThrow("Invalid embedding checkpoint");
++      expect(invalid.mock.calls.some(([sql]) => sql.includes("SELECT seq,vector FROM remnic_embed_parts"))).toBe(false);
++      invalid.mockRestore();
++      replace.run(checkpoint.vector, hash);
+       expect(await slice()).toMatchObject({ docsProcessed: 1, chunksEmbedded: 0, more: false });
+       expect(store.getHashesNeedingEmbedding()).toBe(0);

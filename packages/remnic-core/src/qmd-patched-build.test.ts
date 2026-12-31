@@ -20,13 +20,14 @@ const PATCHED_LLM_JS = [
   "function isJsonRpcStdoutChunk(line) { return true; }",
   'log.warn("qmd rerank aborted");',
 ].join("\n");
-const STOCK_MARKERS = { vramPadding: false, stdoutJsonRpc: false, cancelCursor: false, questionArchives: false, stableLifecycle: false, lexicalJoin: false, freshFirst: false, boundedCleanup: false, searchPlan: false, memoryMap: false };
+const STOCK_MARKERS = { vramPadding: false, stdoutJsonRpc: false, cancelCursor: false, questionArchives: false, stableLifecycle: false, lexicalJoin: false, freshFirst: false, boundedCleanup: false, searchPlan: false, memoryMap: false, sliceIo: false };
 const PREVIOUS_STORE_JS = "process.env.REMNIC_QMD_SKIP_QUESTION_ARCHIVES\nprocess.env.REMNIC_QMD_STABLE_LIFECYCLE";
 const LEXICAL_STORE_JS = PREVIOUS_STORE_JS + '\nscoped ? "CROSS JOIN" : "JOIN"';
 const FRESH_STORE_JS = LEXICAL_STORE_JS + "\nremnic_embed_priority";
 const PRE_FAIR_STORE_JS = FRESH_STORE_JS + "\nINDEXED BY idx_documents_hash";
 const CHECKPOINT_STORE_JS = PRE_FAIR_STORE_JS + "\nremnic_resume_turn:";
-const PATCHED_STORE_JS = CHECKPOINT_STORE_JS + "\nremnic_tier_turn:";
+const TIER_STORE_JS = CHECKPOINT_STORE_JS + "\nremnic_tier_turn:";
+const PATCHED_STORE_JS = TIER_STORE_JS + "\nSELECT count(*) n FROM remnic_embed_parts\nHAVING tier=0";
 const RELEASE_PATCHES = [
   "qmd-2.9.0-stdio-stdout.patch",
   "qmd-2.9.0-vram-padding.patch",
@@ -38,6 +39,7 @@ const RELEASE_PATCHES = [
   "qmd-2.9.0-bounded-cleanup.patch",
   "qmd-2.9.0-search-plan.patch",
   "qmd-2.9.0-mmap.patch",
+  "qmd-2.9.0-slice-io.patch",
 ];
 const STOCK_LLM_JS = "export async function getLlama() { return null; }\n";
 const PREVIOUS_CLI_JS = "// QMD_VRAM_PADDING_MB documented\nprocess.env.REMNIC_QMD_STABLE_LIFECYCLE\n";
@@ -55,6 +57,7 @@ async function makeQmdPackage(options: {
   storeJs?: string;
   metadataJs?: string;
   dbJs?: string;
+  vecJs?: string;
   includeDist?: boolean;
 }): Promise<{ root: string; pkg: string; bin: string }> {
   const root = await mkdtemp(path.join(os.tmpdir(), "qmd-pkg-"));
@@ -72,6 +75,7 @@ async function makeQmdPackage(options: {
     await writeFile(path.join(distDir, "metadata-store.js"), options.metadataJs ?? "(d.collection, d.path) IN (");
     await writeFile(path.join(distDir, "llm.js"), options.llmJs ?? PATCHED_LLM_JS);
     await writeFile(path.join(distDir, "cli", "qmd.js"), options.cliJs ?? CLI_JS_PATCHED);
+    await writeFile(path.join(distDir, "vec-layout.js"), options.vecJs ?? 'collection ? "CROSS JOIN" : "JOIN"');
     await writeFile(path.join(distDir, "db.js"), options.dbJs ?? PATCHED_DB_JS);
   }
   return { root, pkg, bin };
@@ -93,7 +97,7 @@ function probeWith(overrides: Partial<QmdInstallProbe>): QmdInstallProbe {
     versionTuple: parseQmdVersion("2.9.0"),
     binaryPath: "/usr/local/bin/qmd",
     packageDir: "/usr/local/lib/node_modules/@tobilu/qmd",
-    markers: { vramPadding: true, stdoutJsonRpc: true, cancelCursor: true, questionArchives: true, stableLifecycle: true, lexicalJoin: true, freshFirst: true, boundedCleanup: true, searchPlan: true, memoryMap: true },
+    markers: { vramPadding: true, stdoutJsonRpc: true, cancelCursor: true, questionArchives: true, stableLifecycle: true, lexicalJoin: true, freshFirst: true, boundedCleanup: true, searchPlan: true, memoryMap: true, sliceIo: true },
     patched: true,
     ...overrides,
   };
@@ -127,6 +131,7 @@ test("probeQmdInstall reports patched markers for a patched package", async () =
     boundedCleanup: true,
     searchPlan: true,
     memoryMap: true,
+    sliceIo: true,
   });
 });
 
@@ -142,6 +147,18 @@ test("probeQmdInstall reports patched=false for a stock package", async () => {
   assert.equal(probe.markers?.cancelCursor, false);
   assert.equal(probe.markers?.searchPlan, false);
   assert.equal(probe.markers?.memoryMap, false);
+});
+
+test("the ten-patch build and either half of the slice I/O patch need an upgrade", async t => {
+  const storeJs = TIER_STORE_JS + SEARCH_PLAN_JS;
+  for (const options of [{ storeJs, vecJs: "" }, { storeJs }, { vecJs: "" }]) {
+    const { root, bin } = await makeQmdPackage(options);
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const probe = await probeQmdInstall({ qmdPath: bin, run: versionRunner("qmd 2.9.0") });
+    assert.equal(probe.markers?.freshFirst, true);
+    assert.equal(probe.markers?.sliceIo, false);
+    assert.equal(planQmdPatch(probe, "2.9.0").action, "build");
+  }
 });
 
 for (const storeJs of [PRE_FAIR_STORE_JS, CHECKPOINT_STORE_JS]) {
@@ -589,7 +606,7 @@ test("ensureQmdPatchedBuild reports a first-patch mismatch with nothing to rever
   assert.match(result.message, /installed qmd was never touched/);
 });
 
-async function upgradePatched(t: TestContext, failure?: "stock" | "missing" | "symlink" | "foreign" | "install" | "incomplete" | "missing-metadata") {
+async function upgradePatched(t: TestContext, failure?: "stock" | "missing" | "symlink" | "foreign" | "install" | "incomplete" | "missing-metadata" | "missing-layout") {
   const original = failure === "install" ? PATCHED_LLM_JS.replace("qmd rerank aborted", "") : PATCHED_LLM_JS;
   const { root, pkg, bin } = await makeQmdPackage({ version: "2.8.3", llmJs: original });
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -611,6 +628,7 @@ async function upgradePatched(t: TestContext, failure?: "stock" | "missing" | "s
         const files = [{ path: "dist/llm.js" }, { path: "dist/store.js" }];
         if (failure !== "incomplete") files.push({ path: "dist/cli/qmd.js" });
         if (failure !== "missing-metadata") files.push({ path: "dist/metadata-store.js" });
+        if (failure !== "missing-layout") files.push({ path: "dist/vec-layout.js" });
         stdout = JSON.stringify([{ name: "@tobilu/qmd", version, files }]);
       } else {
         await writeFile(path.join(dest, "candidate.tgz"), STOCK_LLM_JS);
@@ -653,7 +671,7 @@ test("an interrupted install restores even a partially patched prior build", asy
   assert.equal(result.rollback?.ok, true);
 });
 
-for (const failure of ["foreign", "missing", "symlink", "incomplete", "missing-metadata"] as const) {
+for (const failure of ["foreign", "missing", "symlink", "incomplete", "missing-metadata", "missing-layout"] as const) {
   test("no global changes with " + failure + " rollback source", async (t) => {
     const { result, installs } = await upgradePatched(t, failure);
     assert.equal(installs.length, 0);
