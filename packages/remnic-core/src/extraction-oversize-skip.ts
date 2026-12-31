@@ -231,11 +231,11 @@ export function recordSkippedOversizeTurns(
         role: turn.role,
         charLength: turn.content.length,
         reason: record.reason ?? "oversize",
-        ...(record.reason === "pi_tool" ? {} : { oversizeMaxChars: oversize.extractionOversizeMaxChars }),
         transcriptPath: transcriptPathFor(memoryDir, transcriptSessionKey ?? bufferKey, date),
         bufferPath: path.join(memoryDir, "state", "buffer", bufferSessionFileName(bufferKey)),
         skippedAt,
       };
+      if (entry.reason === "oversize") entry.oversizeMaxChars = oversize.extractionOversizeMaxChars;
       if (writeNamespace !== undefined) entry.writeNamespace = writeNamespace;
       if (principalOverride !== undefined) entry.principalOverride = principalOverride;
       if (transcriptSessionKey !== undefined) entry.transcriptSessionKey = transcriptSessionKey;
