@@ -548,9 +548,9 @@ export class SmartBuffer {
   /** #3368 durable observe replay only; duplicate means the scoped client key already landed. */
   async addTurnsBoundedForObserveReplay(
     batches: readonly { bufferKey: string; turns: readonly BufferTurn[] }[],
-    admissionKey: string, onRefused?: BoundedRefusalListener,
+    admissionKey: string, onRefused?: BoundedRefusalListener, beforeAdmission?: () => Promise<void>,
   ): Promise<Array<{ bufferKey: string; turn: BufferTurn; outcome: AddTurnOutcome }> | null | "duplicate"> {
-    return addTurnsBoundedWithAdmissionKey(this.addTurnsBoundedHost(), batches, admissionKey.trim(), onRefused);
+    return addTurnsBoundedWithAdmissionKey(this.addTurnsBoundedHost(), batches, admissionKey.trim(), onRefused, beforeAdmission);
   }
 
   /** Free one slot only when an empty entry can be reclaimed. */

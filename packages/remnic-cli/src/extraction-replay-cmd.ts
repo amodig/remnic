@@ -1,10 +1,10 @@
 /**
- * `remnic extraction replay-skipped` — re-ingest turns the COS-825 oversize
- * skip excluded from LLM extraction.
+ * `remnic extraction replay-skipped` — recover full originals for oversized
+ * or Pi tool-filtered turns.
  *
  * Reads the durable JSONL skip log for one UTC day, recovers each turn's
  * content from its transcript file (extraction-skip-replay.ts), and re-ingests
- * through the immediate replay path — which bypasses the oversize skip — so
+ * through the immediate replay path — which bypasses admission filters — so
  * the turns finally reach extraction. Same out-of-daemon boot as `remnic
  * buffer drain` / `remnic import`: the caller passes the resolved config and
  * memory dirs; this process owns extraction.
@@ -100,6 +100,33 @@ function loadRecords(logPath: string): LoadedSkipLog {
   return { records, malformed };
 }
 
+function replayScope(record: ExtractionSkipRecord): string {
+  return JSON.stringify([record.writeNamespace, record.principalOverride, record.scopeProfileIdentity,
+    record.sourceConnector, record.codingContext]);
+}
+
+// Keep the same two preceding context turns as sourceValidAtContextTurns, without expanding --limit.
+function withCompletedContext(
+  records: ExtractionSkipRecord[], selected: ExtractionSkipRecord[], replayed: Set<string>,
+): ExtractionSkipRecord[] {
+  if (!replayed.size) return selected;
+  const wanted = new Set(selected);
+  const recent = new Map<string, ExtractionSkipRecord[]>();
+  const ordered = [...records].sort((a, b) => Date.parse(a.timestamp!) - Date.parse(b.timestamp!));
+  for (const record of ordered) {
+    const key = JSON.stringify([replayScope(record), record.sessionKey]);
+    const prior = recent.get(key) ?? [];
+    if (wanted.has(record)) {
+      for (const previous of prior) wanted.add(previous);
+    } else if (replayed.has(replayRecordKey(record))) {
+      prior.push(record);
+      if (prior.length > 2) prior.shift();
+      recent.set(key, prior);
+    }
+  }
+  return ordered.filter(record => wanted.has(record));
+}
+
 export async function runExtractionReplay(argv: readonly string[], deps: ExtractionReplayDeps): Promise<number> {
   const args = parseArgs(argv);
   if (args === null) {
@@ -117,10 +144,8 @@ export async function runExtractionReplay(argv: readonly string[], deps: Extract
   const replayed = new Set(
     allRecords.records.filter((r) => r.reason === "replayed" && r.contentFingerprint !== undefined).map(replayRecordKey)
   );
-  const pending = allRecords.records.filter(
-    (r) => r.reason === "oversize" && (r.contentFingerprint === undefined || !replayed.has(replayRecordKey(r)))
-  );
-  const records = pending;
+  const originals = allRecords.records.filter(r => r.reason === "oversize" || r.reason === "pi_tool");
+  const records = originals.filter(r => r.contentFingerprint === undefined || !replayed.has(replayRecordKey(r)));
   if (readError !== undefined) {
     // A log that exists but cannot be read is NOT an empty log: proceeding
     // would report a bogus all-clear.
@@ -135,16 +160,18 @@ export async function runExtractionReplay(argv: readonly string[], deps: Extract
   }
   const selected = args.limit === undefined ? records : records.slice(0, args.limit);
 
-  const { recovered, unresolved, alreadyReplayed } = await recoverSkippedTurns(selected);
+  const inputs = args.dryRun ? selected : withCompletedContext(originals, selected, replayed);
+  const { recovered, unresolved, alreadyReplayed } = await recoverSkippedTurns(inputs);
+  const targetCount = recovered.filter(({ record }) => !replayed.has(replayRecordKey(record))).length;
   deps.stdout(
-    `replay ${args.date}: ${records.length} skipped-turn records, ${recovered.length} recovered from transcripts, ${unresolved.length} unresolved, ${malformed} malformed log lines`
+    `replay ${args.date}: ${records.length} skipped-turn records, ${targetCount} recovered from transcripts, ${unresolved.length} unresolved, ${malformed} malformed log lines`
   );
   for (const miss of unresolved) {
     deps.stderr(
       `unresolved: session=${miss.sessionKey} timestamp=${miss.timestamp} charLength=${miss.charLength} transcript=${miss.transcriptPath}`
     );
   }
-  if (args.dryRun || recovered.length === 0) {
+  if (args.dryRun || targetCount === 0) {
     if (alreadyReplayed.length > 0) {
       deps.stdout(
         `${alreadyReplayed.length} record(s) already replayed — nothing to do${unresolved.length > 0 ? `, ${unresolved.length} unresolved` : ""}`
@@ -168,16 +195,23 @@ export async function runExtractionReplay(argv: readonly string[], deps: Extract
     const namespacesEnabled = config.namespacesEnabled === true;
     const groups = new Map<
       string,
-      { namespace?: string; principal?: string; records: ExtractionSkipRecord[]; turns: RecoveredSkipTurn["turn"][] }
+      { namespace?: string; principal?: string; markers: Map<string, ReplayCompletionEntry>; turns: RecoveredSkipTurn["turn"][] }
     >();
+    // Let the coordinator order all sessions in a scope by source time.
+    const targetKey = (turn: { sessionKey?: string; role: string; content: string }) =>
+      JSON.stringify([turn.sessionKey, turn.role, turn.content]);
     for (const { record, turn } of recovered) {
-      // Profile id joins the key: two profiles sharing a namespace must not
-      // share one re-authorization (each group resolves its own scope plan).
-      const key = `${record.writeNamespace ?? ""}\u0000${record.principalOverride ?? ""}\u0000${record.scopeProfileIdentity?.profileId ?? ""}`;
-      const group = groups.get(key) ?? { records: [], turns: [] };
+      const key = replayScope(record);
+      const group = groups.get(key) ?? { markers: new Map<string, ReplayCompletionEntry>(), turns: [] };
       if (record.writeNamespace !== undefined) group.namespace = record.writeNamespace;
       if (record.principalOverride !== undefined) group.principal = record.principalOverride;
-      group.records.push(record);
+      if (!record.contentFingerprint) throw new Error("Missing fingerprint for recovered turn");
+      if (!replayed.has(replayRecordKey(record))) group.markers.set(targetKey(turn), {
+        fingerprint: record.contentFingerprint,
+        principalOverride: record.principalOverride,
+        writeNamespace: record.writeNamespace,
+        scopeProfileIdentity: record.scopeProfileIdentity,
+      });
       group.turns.push(turn);
       groups.set(key, group);
     }
@@ -191,8 +225,9 @@ export async function runExtractionReplay(argv: readonly string[], deps: Extract
       return 1;
     }
     let failures = 0;
-    const completedEntries: ReplayCompletionEntry[] = [];
+    let completed = 0;
     for (const group of groups.values()) {
+      if (!group.markers.size) continue;
       const label = group.namespace ?? "(default)";
       const foreignPin = group.namespace !== undefined && group.namespace !== config.defaultNamespace;
       if (foreignPin && !namespacesEnabled) {
@@ -211,34 +246,27 @@ export async function runExtractionReplay(argv: readonly string[], deps: Extract
           // extracted. Propagate the failure so the markers only cover
           // groups whose extraction actually ran.
           failOnExtractionFailure: true,
+          isReplayTarget: turn => group.markers.has(targetKey(turn)),
+          onReplaySliceCompleted: async targets => {
+            const markers = targets.map(turn => {
+              const marker = group.markers.get(targetKey(turn));
+              if (!marker) throw new Error("Unknown replay target");
+              return marker;
+            });
+            await appendReplayCompletions(logPath, markers);
+            completed += markers.length;
+          },
         };
         if (group.namespace !== undefined) ingestOptions.writeNamespaceOverride = group.namespace;
         if (group.principal !== undefined) ingestOptions.principalOverride = group.principal;
         await orchestrator.ingestReplayBatch(group.turns, ingestOptions);
-        // Persist completion identity in the ledger itself: a retry of the
-        // same day skips these records instead of re-extracting them. The
-        // pins ride on each marker so one principal's completion never
-        // clears another principal's identical pending record.
-        for (const record of group.records) {
-          if (record.contentFingerprint !== undefined) {
-            completedEntries.push({
-              fingerprint: record.contentFingerprint,
-              principalOverride: record.principalOverride,
-              writeNamespace: record.writeNamespace,
-              scopeProfileIdentity: record.scopeProfileIdentity,
-            });
-          }
-        }
-        deps.stdout(`reingested ${group.turns.length} turns into namespace=${label}`);
+        deps.stdout(`reingested ${group.markers.size} turns into namespace=${label}`);
       } catch (err) {
         failures += 1;
         deps.stderr(`reingest failed for namespace=${label}: ${err instanceof Error ? err.message : String(err)}`);
       }
     }
-    if (completedEntries.length > 0) {
-      await appendReplayCompletions(logPath, completedEntries);
-      deps.stdout(`marked ${completedEntries.length} records replayed in the ledger`);
-    }
+    if (completed > 0) deps.stdout(`marked ${completed} records replayed in the ledger`);
     // Unresolved records count as failure in a real replay too: scripts use
     // the exit status to decide whether recovery COMPLETED (codex round 2).
     return failures > 0 || unresolved.length > 0 ? 1 : 0;

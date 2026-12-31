@@ -30,6 +30,12 @@ test("extraction demand config: explicit values parse", () => {
   assert.equal(config.hourlySummaryIntervalHours, 4);
 });
 
+test("extraction demand config: Pi tool filter defaults off and parses explicit true", () => {
+  const base = parseConfig(BASE);
+  assert.equal(base.extractionPiToolFilterEnabled, false);
+  assert.equal(parseConfig({ ...BASE, extractionPiToolFilterEnabled: true }).extractionPiToolFilterEnabled, true);
+});
+
 test("extraction demand config: sample rate must be a number in [0, 1]", () => {
   assert.throws(() => parseConfig({ ...BASE, extractionOversizeSampleRate: 1.5 }), /extractionOversizeSampleRate/);
   assert.throws(() => parseConfig({ ...BASE, extractionOversizeSampleRate: -0.1 }), /extractionOversizeSampleRate/);

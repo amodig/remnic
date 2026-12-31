@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { mkdtemp } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -40,6 +40,9 @@ import { TranscriptManager } from "./transcript.js";
 import { parseConfig } from "./config.js";
 import type { BufferEntryState, BufferState, BufferTurn, PluginConfig } from "./types.js";
 import type { ReplayTurn } from "./replay/types.js";
+import { parsePiMessageParts } from "./message-parts/index.js";
+import { observeTranscriptSessionKey } from "./access-observe-transcript.js";
+import { appendReplayCompletions, parseSkipLogLine, recoverSkippedTurns, skipLogDirFor } from "./extraction-skip-replay.js";
 
 class FakeStorage {
   saved: BufferState | null = null;
@@ -106,6 +109,76 @@ test("#3368 retry with same admission key does not duplicate buffered turns", as
   const afterSecond = storage.saved?.entries?.s1?.turns.length ?? 0;
   assert.equal(afterSecond, 1);
   assert.equal(storage.saved?.admissionIdempotency?.["obs-3368-key"], 1);
+});
+
+test("Pi observe retries retain only prose in the buffer and recover scoped originals once", async (t) => {
+  const memoryDir = await mkdtemp(path.join(os.tmpdir(), "pi-filter-"));
+  t.after(() => rm(memoryDir, { recursive: true, force: true }));
+  const config = parseConfig({ memoryDir, extractionPiToolFilterEnabled: true, transcriptEnabled: true, bufferSaveDebounceMs: 0 });
+  const storage = new FakeStorage();
+  const coordinator = () => new TurnIngestionCoordinator({
+    ...depsFor(new SmartBuffer(config, storage, null, { countIngress: false }), memoryDir), config,
+  });
+  const sessionKey = "pi:work";
+  const opts = { extractionMode: "buffered" as const, writeNamespaceOverride: "team", principalOverride: "operator",
+    bufferAdmissionIdempotencyKey: "pi-retry", transcriptDurableByTurn: [true, true, true, true] };
+  const call = { type: "toolCall", name: "read", arguments: { path: "source.ts" } };
+  const rendered = 'Tool read called with {"path":"source.ts"}';
+  const prose = "The runtime uses a five minute interval.";
+  const result = "synthetic-output".repeat(900);
+  const pi = (role: string, content: string, blocks: object[]): ReplayTurn => {
+    const rawContent = { role, content: blocks };
+    return { source: "openclaw", sessionKey, role: "assistant", content, timestamp: new Date().toISOString(),
+      sourceFormat: "pi", sourceConnector: "pi", rawContent, parts: parsePiMessageParts(rawContent) };
+  };
+  const turns: ReplayTurn[] = [
+    { ...pi("user", rendered, [{ type: "text", text: rendered }]), role: "user" },
+    pi("assistant", rendered, [call]),
+    pi("toolResult", result, [{ type: "text", text: result }]),
+    pi("assistant", `${prose}\n${rendered}`, [{ type: "text", text: prose }, call]),
+  ];
+  const transcript = new TranscriptManager(config);
+  const transcriptKey = observeTranscriptSessionKey(sessionKey, "team", config);
+  for (const [i, message] of turns.entries()) {
+    await transcript.append({ role: message.role, content: message.content, sessionKey: transcriptKey,
+      timestamp: message.timestamp, turnId: `turn-${i}` });
+  }
+  const live = coordinator();
+  await live.ingestReplayBatch(turns, opts);
+  await live.ingestReplayBatch(turns, opts);
+  await coordinator().ingestReplayBatch(turns, opts);
+  const toolOnly = { ...opts, transcriptDurableByTurn: [true], bufferAdmissionIdempotencyKey: "pi-only" };
+  await coordinator().ingestReplayBatch([turns[1]], toolOnly);
+  assert.equal(storage.saved?.admissionIdempotency?.["pi-only"], 0);
+  // An outbox retry after restart must not admit a previously skipped turn if the proof is unavailable.
+  await coordinator().ingestReplayBatch([turns[1]], { ...toolOnly, transcriptDurableByTurn: [false] });
+  const admitted = storage.saved?.entries?.[sessionKey]?.turns ?? [];
+  assert.deepEqual(admitted.map(row => row.content), [rendered, prose]);
+  assert.ok(admitted.every(row => row.writeNamespaceOverride === "team" && row.principalOverride === "operator"));
+  const logs = skipLogDirFor(memoryDir);
+  const file = path.join(logs, (await readdir(logs))[0]);
+  const records = async () => (await readFile(file, "utf8")).trim().split("\n").map(line => {
+    const record = parseSkipLogLine(line);
+    assert.ok(record);
+    return record;
+  });
+  const skipped = await records();
+  assert.deepEqual(skipped.map(r => r.reason), ["pi_tool", "pi_tool", "pi_tool"]);
+  const { recovered, unresolved } = await recoverSkippedTurns(skipped);
+  assert.equal(unresolved.length, 0);
+  assert.deepEqual(recovered.map(r => r.turn.content), [rendered, result, `${prose}\n${rendered}`]);
+  assert.ok(recovered.every(r => r.turn.sourceConnector === "pi" && r.turn.writeNamespaceOverride === "team"
+    && r.record.principalOverride === "operator" && r.turn.replayCapture));
+  await appendReplayCompletions(file, skipped.map(r => ({
+    fingerprint: r.contentFingerprint!, principalOverride: r.principalOverride, writeNamespace: r.writeNamespace,
+  })));
+  assert.equal((await recoverSkippedTurns(await records())).recovered.length, 0);
+
+  const retry = { ...toolOnly, bufferAdmissionIdempotencyKey: "failed-transcript" };
+  const first = pi("toolResult", "previously admitted", [{ type: "text", text: "previously admitted" }]);
+  await coordinator().ingestReplayBatch([first], { ...retry, transcriptDurableByTurn: [false] });
+  await coordinator().ingestReplayBatch([first], retry);
+  assert.equal((await records()).length, 6, "a successful transcript retry must not log an already admitted turn");
 });
 
 test("#3368 different keys keep identical content", async () => {

@@ -424,20 +424,11 @@ test("buffered ingest oversize skip: default-off admits oversized turns unchange
 
 test("buffered ingest oversize skip: duplicate admission does not double-log skips", async () => {
   await withTempMemoryDir(async (memoryDir) => {
-    const { deps } = depsFor({
-      config: oversizeConfig(memoryDir),
-      buffer: { addTurnsBoundedForObserveReplay: async () => "duplicate" },
-    });
-
-    await ingestReplayBatchBuffered(
-      deps,
-      new Map([["pi:s1", [turn("x".repeat(1000))]]]),
-      { writeNamespaceOverride: "ns-work", bufferAdmissionIdempotencyKey: "key-1", transcriptDurableByTurn: [true] },
-    );
-
-    // The retry appends BEFORE admission discovers the duplicate (the first
-    // attempt's line is deduped by the writer's retry window); either way the
-    // record exists exactly once for the replayer.
+    const deps = realBufferDeps(oversizeConfig(memoryDir), {});
+    const batch = new Map([["pi:s1", [turn("x".repeat(1000))]]]);
+    const opts = { writeNamespaceOverride: "ns-work", bufferAdmissionIdempotencyKey: "key-1", transcriptDurableByTurn: [true] };
+    await ingestReplayBatchBuffered(deps, batch, opts);
+    await ingestReplayBatchBuffered(deps, batch, opts);
     const raw = await readFile(oversizeSkipLogPath(memoryDir, today), "utf-8");
     assert.equal(raw.trim().split("\n").length, 1);
   });
@@ -579,5 +570,52 @@ test("buffered ingest oversize skip: the skip record carries the connector prove
     // types the parsed fields this assertion pins.
     const entry = JSON.parse(raw.trim()) as SkipLogEntry & { sourceConnector?: string };
     assert.equal(entry.sourceConnector, "pi", "replay needs the connector to keep its authority class");
+  });
+});
+
+test("Pi filtering keeps unsupported, unverified and non-tool turns and leaves archival untouched", async () => {
+  await withTempMemoryDir(async memoryDir => {
+    const content = "Tool read called with {}";
+    const result: BufferTurn = {
+      ...turn(content), role: "assistant", sourceFormat: "pi",
+      parts: [{ kind: "tool_result", payload: { output: content } }],
+    };
+    const mixed: BufferTurn = {
+      ...result, content: `before\n${content}\nafter`,
+      parts: [
+        { kind: "text", payload: { text: "before" } },
+        { kind: "file_read", payload: { name: "read", arguments: {} } },
+        { kind: "text", payload: { text: "after" } },
+      ],
+    };
+    const turns: BufferTurn[] = [
+      result, mixed, result, { ...result, role: "user" }, { ...result, sourceFormat: "openai" },
+      { ...result, parts: undefined }, { ...result, rawContent: { role: "user", content } },
+      { ...result, replayCapture: true }, { ...mixed, content: "unmatched prose" },
+      { ...result, parts: [{ kind: "file_read", payload: { text: content } }] },
+    ];
+    for (const enabled of [false, true]) {
+      const admitted: BufferTurn[] = [];
+      const archived: string[] = [];
+      // SAFETY: this fixture implements the enabled flag and only archive call used by buffered ingestion.
+      const lcmEngine = { enabled: true, observeMessages: async (_key: string, rows: BufferTurn[]) => {
+        archived.push(...rows.map(row => row.content));
+      } } as Deps["lcmEngine"];
+      const { deps } = depsFor({
+        config: parseConfig({ memoryDir, extractionPiToolFilterEnabled: enabled }), lcmEngine,
+        buffer: { addTurnsBounded: async batches => {
+          admitted.push(...batches.flatMap(batch => batch.turns));
+          return okRows(batches);
+        } },
+      });
+      await ingestReplayBatchBuffered(deps, new Map([["pi:example", turns]]), {
+        transcriptDurableByTurn: turns.map((_, i) => i !== 2),
+      });
+      const originals = turns.map(row => row.content);
+      assert.deepEqual(archived, originals);
+      assert.deepEqual(admitted.map(row => row.content), enabled ? ["before\nafter", ...originals.slice(2)] : originals);
+      if (enabled) assert.equal(admitted[0].parts, undefined);
+      else await assert.rejects(readFile(oversizeSkipLogPath(memoryDir, today)), /ENOENT/);
+    }
   });
 });

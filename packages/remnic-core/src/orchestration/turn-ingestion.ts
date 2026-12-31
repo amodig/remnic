@@ -297,6 +297,10 @@ export class TurnIngestionCoordinator {
       extractionMode?: "immediate" | "buffered";
       /** #3251: invoked per trigger-queued extraction promise (buffered mode). */
       onExtractionQueued?: (extraction: Promise<void>) => void;
+      /** Restored replay history can supply context but must never become a target again. */
+      isReplayTarget?: (turn: BufferTurn) => boolean;
+      /** Immediate replay only: checkpoint successfully extracted targets before advancing. */
+      onReplaySliceCompleted?: (targets: readonly BufferTurn[]) => Promise<void>;
       /** #3368: durable observe retry — skip buffer add when key already admitted. */
       bufferAdmissionIdempotencyKey?: string;
       transcriptDurableByTurn?: readonly boolean[];
@@ -380,7 +384,11 @@ export class TurnIngestionCoordinator {
           })),
         );
       }
-      for (const sessionSlice of splitTurnsBySourceValidAt(sessionTurns)) {
+      for (const slice of splitTurnsBySourceValidAt(sessionTurns)) {
+        const sessionSlice = options.isReplayTarget
+          ? slice.filter(turn => turn.extractionContextOnly || options.isReplayTarget?.(turn))
+          : slice;
+        if (!sessionSlice.some(turn => !turn.extractionContextOnly)) continue;
         replaySlices.push({
           bufferKey: key,
           order: replaySlices.length,
@@ -421,6 +429,7 @@ export class TurnIngestionCoordinator {
           // never marks unextracted turns complete (review).
           onTaskSettled: (err, result) =>
             err ||
+            (options.onReplaySliceCompleted && result?.status !== "completed") ||
             (options.failOnExtractionFailure === true && result !== undefined && result.status !== "completed")
               ? reject(
                   err ??
@@ -431,6 +440,7 @@ export class TurnIngestionCoordinator {
               : resolve(),
         }).catch(reject);
       });
+      await options.onReplaySliceCompleted?.(sessionSlice.filter(turn => !turn.extractionContextOnly));
     }
   }
 

@@ -13240,8 +13240,7 @@ Other:
     }
 
     case "extraction": {
-      // `remnic extraction replay-skipped` — re-ingest COS-825 oversize-skipped
-      // observe turns from the durable skip log via their transcripts.
+      // Re-ingest the original observe turns from the skip ledger via their transcripts.
       const subAction = rest[0] ?? "help";
       if (subAction !== "replay-skipped") {
         console.error(subAction === "help" ? EXTRACTION_REPLAY_USAGE : `remnic extraction: unknown subcommand: ${subAction}`);
@@ -13535,8 +13534,8 @@ Usage:
   remnic capsule lineage --fork-id <id> --root <dir>
     Print the fork lineage breadcrumb for a given fork id.
   remnic extraction replay-skipped --date YYYY-MM-DD [--limit N] [--dry-run]
-    Re-ingest observe turns the oversize skip (COS-825) excluded from LLM
-    extraction, recovering content from the transcript store.
+    Recover full transcripts for oversized or Pi tool-filtered turns and
+    replay them through extraction, including the original mixed messages.
 
 Options:
   --json    Output in JSON format

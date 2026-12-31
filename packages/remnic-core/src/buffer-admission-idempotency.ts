@@ -109,7 +109,8 @@ export function hasBufferedAdmissionIdempotencyKey(state: BufferAdmissionIdempot
 
 export function recordBufferedAdmissionIdempotencyKey(state: BufferAdmissionIdempotencyState, key: string, turnCount: number): void {
   const trimmed = key.trim();
-  if (!trimmed || turnCount <= 0) return;
+  // A fully filtered observe still needs a receipt: zero buffered turns is a successful admission.
+  if (!trimmed || !Number.isSafeInteger(turnCount) || turnCount < 0) return;
   const map = ensureAdmissionIdempotencyMap(state);
   const order = ensureAdmissionIdempotencyOrder(state);
   const { set, mapSize } = admissionIdempotencyIndexFor(state, order, map);

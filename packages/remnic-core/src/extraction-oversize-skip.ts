@@ -24,8 +24,9 @@ import { sessionStoragePaths } from "./session-identity.js";
 import { bufferSessionFileName } from "./storage/buffer-session-files.js";
 import type { BufferTurn, CodingContext, PluginConfig } from "./types.js";
 
-/** One admission-excluded oversized turn, with the pins needed for later replay. */
+/** Original turn for explicit replay after full or partial extraction filtering. */
 export interface SkippedOversizeTurn {
+  reason?: "oversize" | "pi_tool";
   bufferKey: string;
   turn: BufferTurn;
   /** Position of the turn within its session batch (id part of the sampling identity). */
@@ -105,7 +106,7 @@ export interface SkipLogEntry {
   role: string;
   charLength: number;
   reason: string;
-  oversizeMaxChars: number;
+  oversizeMaxChars?: number;
   transcriptPath: string;
   bufferPath: string;
   skippedAt: string;
@@ -229,12 +230,12 @@ export function recordSkippedOversizeTurns(
         timestamp: turn.timestamp,
         role: turn.role,
         charLength: turn.content.length,
-        reason: "oversize",
-        oversizeMaxChars: oversize.extractionOversizeMaxChars,
+        reason: record.reason ?? "oversize",
         transcriptPath: transcriptPathFor(memoryDir, transcriptSessionKey ?? bufferKey, date),
         bufferPath: path.join(memoryDir, "state", "buffer", bufferSessionFileName(bufferKey)),
         skippedAt,
       };
+      if (entry.reason === "oversize") entry.oversizeMaxChars = oversize.extractionOversizeMaxChars;
       if (writeNamespace !== undefined) entry.writeNamespace = writeNamespace;
       if (principalOverride !== undefined) entry.principalOverride = principalOverride;
       if (transcriptSessionKey !== undefined) entry.transcriptSessionKey = transcriptSessionKey;
