@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import test from "node:test";
+import { setImmediate } from "node:timers/promises";
+import { TurnIngestionCoordinator, type TurnIngestionDeps } from "../packages/remnic-core/src/orchestration/turn-ingestion.js";
 
 // #1526 seam 20: ingestReplayBatch/queueBufferedExtraction moved to
 // orchestration/turn-ingestion.ts; member reads go through `this.deps`.
@@ -15,40 +17,35 @@ const TURN_INGESTION_PATH = resolve(
   "turn-ingestion.ts"
 );
 
-test("ingestReplayBatch enqueues replay slices without clearing shared buffer", () => {
-  const source = readFileSync(TURN_INGESTION_PATH, "utf-8");
-
-  assert.match(
-    source,
-    /if \(shouldSkipImplicitExtraction\(this\.deps\.config\)\) \{[\s\S]*ingestReplayBatch: skipping implicit extraction because captureMode=explicit[\s\S]*return;\s*\}/m,
-    "replay ingestion should honor explicit capture mode and skip implicit extraction paths"
-  );
-  assert.match(
-    source,
-    /skipDedupeCheck:\s*true,\s*forceExtractionAttempt:\s*true,\s*clearBufferAfterExtraction:\s*false,\s*skipCharThreshold:\s*true,/m,
-    "replay ingestion should bypass dedupe/minimum thresholds and preserve the live smart buffer"
-  );
-  assert.match(
-    source,
-    /for \(const sessionSlice of splitTurnsBySourceValidAt\(sessionTurns\)\) \{[\s\S]{0,4096}bufferKey:\s*key,[\s\S]{0,512}targetValidAtMs:\s*targetSourceValidAtSortMs\(sessionSlice\),[\s\S]{0,2048}sortedSlices[\s\S]{0,2048}for \(const \{ bufferKey, turns: sessionSlice \} of sortedSlices\) \{[\s\S]{0,2048}skipDedupeCheck:\s*true,[\s\S]{0,256}clearBufferAfterExtraction:\s*false,[\s\S]{0,256}skipCharThreshold:\s*true,[\s\S]{0,256}skipUserTurnThreshold:\s*true,[\s\S]{0,256}bufferKey,/m,
-    "replay ingestion should globally order source slices while preserving the session-specific buffer key and threshold bypasses"
-  );
-  // #1526 seam 25: module-level replay helpers moved to
-  // orchestration/orchestrator-helpers.ts.
-  const orchestratorSource = readFileSync(
-    resolve(import.meta.dirname, "..", "packages", "remnic-core", "src", "orchestration", "orchestrator-helpers.ts"),
-    "utf-8"
-  );
-  assert.match(
-    orchestratorSource,
-    /function sourceValidAtContextTurns\([\s\S]*targetStart: number,[\s\S]*targetEnd: number,[\s\S]*contextValidAtMs > targetValidAtMs[\s\S]*\.sort\(\(a, b\) => \{[\s\S]*if \(a\.validAtMs < b\.validAtMs\) return -1;[\s\S]*if \(a\.validAtMs > b\.validAtMs\) return 1;[\s\S]*return a\.index < b\.index \? -1 : 1;[\s\S]*\.slice\(-SOURCE_VALID_AT_CONTEXT_TURNS\)[\s\S]*asExtractionContextTurn/m,
-    "source-dated replay context should be selected by source time, not input adjacency, while excluding future-dated turns"
-  );
-  assert.match(
-    source,
-    /for \(const \{ bufferKey, turns: sessionSlice \} of sortedSlices\) \{[\s\S]{0,2048}await new Promise<void>\(\(resolve, reject\)[\s\S]{0,1024}onTaskSettled: \(err, result\) =>[\s\S]{0,512}?resolve\(\),[\s\S]{0,512}\.catch\(reject\);/m,
-    "replay ingestion should settle each ordered slice before submitting the next so a batch failure surfaces in order"
-  );
+test("immediate replay settles globally ordered slices without clearing the live buffer", async () => {
+  const turns = [5, 1, 3, 4, 2].map(n => ({
+    source: "openclaw" as const, role: "assistant" as const, sessionKey: n === 2 ? "b" : "a",
+    content: String(n), timestamp: `2026-01-01T00:00:0${n}Z`, sourceValidAt: `2026-01-01T00:00:0${n}Z`,
+  }));
+  const seen: string[] = [];
+  let busy = false;
+  const queueBufferedExtraction: TurnIngestionDeps["queueBufferedExtraction"] = async (slice, reason, options) => {
+    assert.equal(busy, false, "wait for the previous slice to settle");
+    busy = true;
+    assert.equal(reason, "trigger_mode");
+    assert.equal(options?.clearBufferAfterExtraction, false);
+    assert.equal(options?.forceExtractionAttempt, true);
+    assert.equal(options?.skipDedupeCheck, true);
+    assert.equal(options?.skipCharThreshold, true);
+    assert.equal(options?.skipUserTurnThreshold, true);
+    seen.push(`${options?.bufferKey}:${slice.map(t => t.extractionContextOnly ? `ctx${t.content}` : t.content).join(",")}`);
+    await setImmediate();
+    busy = false;
+    options?.onTaskSettled?.();
+  };
+  // SAFETY: immediate replay with archival disabled only needs the capture mode and extraction queue.
+  const deps = { config: { captureMode: "explicit" }, queueBufferedExtraction } as TurnIngestionDeps;
+  const coordinator = new TurnIngestionCoordinator(deps);
+  await coordinator.ingestReplayBatch(turns, { archiveLcm: false });
+  assert.deepEqual(seen, [], "explicit capture mode suppresses replay");
+  deps.config.captureMode = "implicit";
+  await coordinator.ingestReplayBatch(turns, { archiveLcm: false });
+  assert.deepEqual(seen, ["a:1", "b:2", "a:ctx1,3", "a:ctx1,ctx3,4", "a:ctx3,ctx4,5"]);
 });
 
 test("queueBufferedExtraction preserves explicit false clearBufferAfterExtraction", () => {
