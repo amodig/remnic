@@ -251,6 +251,7 @@ export interface MemoryLifecycleCapabilitySet {
   readonly extractionDedupe: boolean;
   /** `extractionTelemetryPrefilterEnabled` — skip mechanical-telemetry transcripts. */
   readonly extractionTelemetryPrefilter: boolean;
+  readonly extractionPiToolFilter: boolean;
   /** `extractionJudgeTelemetryEnabled` — collect judge verdict telemetry. */
   readonly extractionJudgeTelemetry: boolean;
   /** `embeddingFallbackEnabled` — semantic-dedup / archive-search embedding fallback. */
@@ -274,6 +275,7 @@ export type MemoryLifecycleConfigProjection = Pick<
   | "extractionJudgeEnabled"
   | "extractionDedupeEnabled"
   | "extractionTelemetryPrefilterEnabled"
+  | "extractionPiToolFilterEnabled"
   | "extractionJudgeTelemetryEnabled"
   | "embeddingFallbackEnabled"
   | "extractionRetryEnabled"
@@ -300,6 +302,7 @@ export function resolveMemoryLifecycleCapabilities(
     extractionJudge: config.extractionJudgeEnabled,
     extractionDedupe: config.extractionDedupeEnabled,
     extractionTelemetryPrefilter: config.extractionTelemetryPrefilterEnabled,
+    extractionPiToolFilter: config.extractionPiToolFilterEnabled,
     extractionJudgeTelemetry: config.extractionJudgeTelemetryEnabled,
     embeddingFallback: config.embeddingFallbackEnabled,
     extractionRetry: config.extractionRetryEnabled,

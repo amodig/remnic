@@ -9,7 +9,7 @@ import { isOversizeTurnSkipped, recordSkippedOversizeTurns, type SkippedOversize
 import { piExtractionProse } from "../message-parts/pi-extraction.js";
 import { withoutRawPayload } from "../buffer-turn-helpers.js";
 import { log } from "../logger.js";
-import { resolveNamespaceCapabilities } from "../capabilities.js";
+import { resolveMemoryLifecycleCapabilities, resolveNamespaceCapabilities } from "../capabilities.js";
 import type { BufferTurn, CodingContext } from "../types.js";
 import type { ResolvedScopeProfilePlan } from "../namespaces/scope-profiles.js";
 import { promoteInstantRulesForLiveTurns } from "../correction/instant-rule-access.js";
@@ -56,6 +56,7 @@ export async function ingestReplayBatchBuffered(
   const admissionKey = options.bufferAdmissionIdempotencyKey?.trim();
   const pinnedBatches = [...bySession].map(([bufferKey, sessionTurns]) => ({ bufferKey, turns: sessionTurns.map(pin) }));
   // Only observe supplies a per-turn durability proof, in a single session's original order.
+  const filterPi = bySession.size === 1 && resolveMemoryLifecycleCapabilities(deps.config).extractionPiToolFilter;
   const batches: { bufferKey: string; turns: BufferTurn[] }[] = [];
   const skipped: SkippedOversizeTurn[] = [];
   let oversizeCount = 0;
@@ -71,8 +72,7 @@ export async function ingestReplayBatchBuffered(
       // because skipping would strand content the replay log cannot recover.
       const durablyWritten = options.transcriptDurableByTurn?.[index] === true;
       const oversize = durablyWritten && isOversizeTurnSkipped(deps.config, bufferKey, turn);
-      const prose = durablyWritten && bySession.size === 1 && !oversize && deps.config.extractionPiToolFilterEnabled
-        ? piExtractionProse(turn) : undefined;
+      const prose = durablyWritten && filterPi && !oversize ? piExtractionProse(turn) : undefined;
       if (oversize || prose !== undefined) {
         const transcriptSessionKey = observeTranscriptSessionKey(bufferKey, resolvedWriteTarget, deps.config);
         const skippedTurn: SkippedOversizeTurn = {
