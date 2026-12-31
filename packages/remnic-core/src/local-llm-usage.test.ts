@@ -72,6 +72,13 @@ test("shared model routes and the dedicated extraction lane retain owner and eff
   assert.deepEqual(chatUsageSnapshot({ ...owner }).rows, []);
 });
 
+test("fast-tier summary and refinement operations remain distinguishable", () => {
+  const owner = config();
+  const operations = ["tmt_summary", "compression_guideline_semantic_refinement"];
+  for (const op of operations) new ChatUsageCall({ owner, route: "fast" }, op, endpoint, model).finish();
+  assert.deepEqual(chatUsageSnapshot(owner).rows.map(row => row.operation), operations);
+});
+
 test("UTC attempts cross midnight and estimate weekday peak bounds without inventing holiday prices", (t) => {
   t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-12-27T23:59:59Z") });
   const owner = config();
@@ -120,4 +127,11 @@ test("only the primary operator can read bounded, sanitized counters", async (t)
   assert.equal(rows.length, 129);
   assert.equal(rows.reduce((total, row) => total + row.calls, 0), 150);
   assert.ok(rows.every(row => row.pricedSubtotalUsd === null));
+  const priced = new ChatUsageCall({ owner, route: "main" }, "extraction", endpoint, model);
+  priced.attempt();
+  priced.report(usage);
+  priced.finish();
+  const overflow = chatUsageSnapshot(owner).rows.find(row => row.route === "overflow");
+  assert.equal(overflow?.priced, 1);
+  assert.equal(overflow?.pricedSubtotalUsd?.min, 0.00001512);
 });

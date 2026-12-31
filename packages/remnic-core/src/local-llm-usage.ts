@@ -10,7 +10,7 @@ const operations = new Set([
   "recognition-tier", "semantic-consolidation", "semantic-merge-judge", "extraction-faithfulness", "extraction-judge",
   "correction-classify", "contradiction-judge", "briefing-followups", "deep-recall-policy", "timeline-analysis",
   "support-passport-answer", "support-passport-draft", "architecture-card-summary", "meeting-summary",
-  "xray-counterfactual", "unspecified",
+  "tmt_summary", "compression_guideline_semantic_refinement", "xray-counterfactual", "unspecified",
 ]);
 // Never retain arbitrary operation strings, private model names, endpoint paths or credentials.
 const salt = randomUUID();
@@ -130,7 +130,7 @@ export class ChatUsageCall {
       return;
     }
     row.cachedInputTokens += cached;
-    const rate = row.provider === "deepseek" && rates(row.model);
+    const rate = this.scope.provider === "deepseek" && rates(this.scope.model);
     if (!rate) return;
     const hour = this.at.getUTCHours(), weekday = this.at.getUTCDay();
     const peak = weekday >= 1 && weekday <= 5 && ((hour >= 1 && hour < 4) || (hour >= 6 && hour < 10));
@@ -154,9 +154,11 @@ export function chatUsageSnapshot(config: PluginConfig) {
       rows.push({
         ...row, unknownUsage: row.attempts - row.reported,
         pricedSubtotalUsd: row.priced ? { min: lowNanoUsd / 1e9, max: highNanoUsd / 1e9 } : null,
-        offPeakUsdPerMillion: row.provider === "deepseek" ? rates(row.model) : null,
       });
     }
   }
-  return { processStartedAt, pricing: "DeepSeek 2026-12-31; weekday peak up to 2x; estimates for priced attempts only", rows };
+  return {
+    processStartedAt, pricing: "DeepSeek 2026-12-31; weekday peak up to 2x; estimates for priced attempts only",
+    offPeakUsdPerMillion: { flash, pro }, rows,
+  };
 }
