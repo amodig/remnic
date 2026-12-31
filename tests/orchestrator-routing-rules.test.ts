@@ -74,7 +74,7 @@ test("RoutingRulesStore upsert can disable an existing rule by id", async () => 
   assert.equal(selectRouteRule("incident in prod", persisted), null);
 });
 
-test("persistExtraction applies routing rule category+namespace targets", async () => {
+test("persistExtraction applies routing rule category+namespace targets", { timeout: 300_000 }, async (t) => {
   const memoryDir = await mkdtemp(path.join(os.tmpdir(), "engram-orchestrator-routing-"));
   const config = parseConfig({
     openaiApiKey: "sk-test",
@@ -133,6 +133,8 @@ test("persistExtraction applies routing rule category+namespace targets", async 
     profileUpdates: [],
   };
 
+  // Persistence schedules the real index update without waiting for the worker.
+  const update = t.mock.method(orchestrator, "updateTemporalTagIndexes");
   const { persistedIds: persisted } = await orchestrator.persistExtraction(result, defaultStorage, null);
   assert.equal(persisted.length, 2);
 
@@ -142,11 +144,9 @@ test("persistExtraction applies routing rule category+namespace targets", async 
   assert.equal(defaultMemories.length, 0);
   assert.equal(sharedMemories[0]?.frontmatter.category, "decision");
 
-  let indexedPaths = await queryByTagsAsync(memoryDir, ["ops"]);
-  for (let attempt = 0; (!indexedPaths || indexedPaths.size === 0) && attempt < 10; attempt += 1) {
-    await new Promise((resolve) => setTimeout(resolve, 20));
-    indexedPaths = await queryByTagsAsync(memoryDir, ["ops"]);
-  }
+  assert.equal(update.mock.callCount(), 1);
+  await update.mock.calls[0].result;
+  const indexedPaths = await queryByTagsAsync(memoryDir, ["ops"]);
   assert.ok(indexedPaths && indexedPaths.size > 0);
   const sharedPathMatch = [...indexedPaths!].some((p) =>
     p.includes(path.join("namespaces", namespaceIdentityToken("shared"))),
@@ -157,7 +157,7 @@ test("persistExtraction applies routing rule category+namespace targets", async 
   assert.ok(causalEdges.length > 0);
 });
 
-test("persistExtraction preserves index bootstrap when no memory IDs are persisted", async () => {
+test("persistExtraction preserves index bootstrap when no memory IDs are persisted", { timeout: 300_000 }, async (t) => {
   const memoryDir = await mkdtemp(path.join(os.tmpdir(), "engram-orchestrator-routing-bootstrap-"));
   const config = parseConfig({
     openaiApiKey: "sk-test",
@@ -180,15 +180,14 @@ test("persistExtraction preserves index bootstrap when no memory IDs are persist
     profileUpdates: ["user prefers terse summaries"],
   };
 
+  const update = t.mock.method(orchestrator, "updateTemporalTagIndexes");
   const { persistedIds: persisted } = await orchestrator.persistExtraction(result, storage, null);
   assert.equal(persisted.length, 0);
 
   const timeIndexPath = path.join(memoryDir, "state", "index_time.json");
   const tagIndexPath = path.join(memoryDir, "state", "index_tags.json");
-  for (let attempt = 0; attempt < 10; attempt += 1) {
-    if ((await exists(timeIndexPath)) && (await exists(tagIndexPath))) break;
-    await new Promise((resolve) => setTimeout(resolve, 20));
-  }
+  assert.equal(update.mock.callCount(), 1);
+  await update.mock.calls[0].result;
   assert.equal(await exists(timeIndexPath), true);
   assert.equal(await exists(tagIndexPath), true);
 });
