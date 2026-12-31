@@ -2,6 +2,8 @@ import type { ServerResponse } from "node:http";
 import type { EngramAccessHttpServerOptions } from "./access-http-types.js";
 import { EngramAccessForbiddenError } from "./access-errors.js";
 import { pauseQmdWriters, qmdWriterStatus, resumeQmdWriters } from "./qmd-writer-control.js";
+import { chatUsageSnapshot } from "./local-llm-usage.js";
+import type { PluginConfig } from "./types.js";
 
 function qmdWriterAdminAction(method: string | undefined, pathname: string): typeof qmdWriterStatus | undefined {
   if (method === "GET" && pathname === "/engram/v1/admin/qmd-writers") return qmdWriterStatus;
@@ -12,21 +14,28 @@ function qmdWriterAdminAction(method: string | undefined, pathname: string): typ
   return undefined;
 }
 
-type MaintenanceResponse = ReturnType<typeof qmdWriterStatus> | { ready: boolean; pid: number } | { code: string };
+type MaintenanceResponse = ReturnType<typeof qmdWriterStatus | typeof chatUsageSnapshot> | { ready: boolean; pid: number } | { code: string };
 
 export async function handleMaintenanceAdmin(
   method: string | undefined, pathname: string, res: ServerResponse,
   isPrimary: () => boolean, respond: (code: number, body: MaintenanceResponse) => void,
   maintenance: EngramAccessHttpServerOptions["extractionMaintenance"], signal: AbortSignal,
+  config?: PluginConfig,
 ): Promise<boolean> {
   const writerAction = qmdWriterAdminAction(method, pathname);
   const prepare = method === "POST" && pathname === "/engram/v1/admin/extraction/prepare-stop";
   const check = method === "GET" && pathname === "/engram/v1/admin/extraction/stop-ready";
   const resume = method === "POST" && pathname === "/engram/v1/admin/extraction/resume";
-  if (!writerAction && !prepare && !check && !resume) return false;
+  const usage = method === "GET" && pathname === "/engram/v1/admin/llm-usage";
+  if (!writerAction && !prepare && !check && !resume && !usage) return false;
   // Unrestricted connector credentials are not the configured primary bearer.
   if (!isPrimary()) throw new EngramAccessForbiddenError("Maintenance requires the primary operator token");
   res.setHeader("cache-control", "no-store");
+  if (usage) {
+    if (config) respond(200, chatUsageSnapshot(config));
+    else respond(503, { code: "usage_unavailable" });
+    return true;
+  }
   if (writerAction) {
     respond(200, writerAction());
     return true;

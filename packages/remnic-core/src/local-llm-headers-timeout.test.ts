@@ -574,14 +574,17 @@ test("a request the runtime rejects with UND_ERR_INVALID_ARG falls back to the b
     };
     globalThis.fetch = fakeFetch;
     const transport = new ChatTransport();
+    let attempts = 0;
     const response = await transport.post({
       url: `http://127.0.0.1:${port}/v1/chat/completions`,
       budgetMs: 60_000,
       headers: { "content-type": "application/json" },
       body: "{}",
       signal: AbortSignal.timeout(30_000),
+      onAttempt: () => { attempts++; },
     });
     assert.equal(response.status, 200, "the undici fallback must serve the request");
+    assert.equal(attempts, 2, "count both transports, not just the successful fallback");
     assert.ok(globalCalls.length >= 1, "the global fetch was attempted first");
   } finally {
     globalThis.fetch = original;

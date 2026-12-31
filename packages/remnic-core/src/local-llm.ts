@@ -2,6 +2,7 @@ import { log } from "./logger.js";
 import { isParameterConfigRejection } from "./extraction-error-classification.js";
 import { isUnsupportedJsonSchemaError } from "./fallback-llm-codex-subscription.js";
 import { estimateTokenCount } from "./token-estimate.js";
+import { ChatUsageCall, type ChatUsageScope } from "./local-llm-usage.js";
 import type { PluginConfig } from "./types.js";
 import fs from "node:fs";
 import os from "node:os";
@@ -205,9 +206,10 @@ export class LocalLlmClient {
    *  request (and their retry backoffs) the moment teardown begins. */
   private readonly shutdownSignal: AbortSignal | undefined;
   /** Dedicated extraction lane: a client of its own for the extraction operation. */
-  private readonly extractionLane = new ExtractionLaneRoute((laneConfig) => new LocalLlmClient(laneConfig, this.modelRegistry, this.shutdownSignal));
+  private readonly extractionLane = new ExtractionLaneRoute((laneConfig) => new LocalLlmClient(laneConfig, this.modelRegistry, this.shutdownSignal, this.usageScope));
 
-  constructor(config: PluginConfig, modelRegistry?: ModelRegistry, shutdownSignal?: AbortSignal) {
+  constructor(config: PluginConfig, modelRegistry?: ModelRegistry, shutdownSignal?: AbortSignal,
+    private readonly usageScope: ChatUsageScope = { owner: config, route: "main" }) {
     this.config = config;
     this.modelRegistry = modelRegistry;
     this.shutdownSignal = shutdownSignal;
@@ -861,6 +863,7 @@ export class LocalLlmClient {
 
     const operation = options.operation ?? "unspecified";
     const startedAtMs = Date.now();
+    const meter = new ChatUsageCall(this.usageScope, operation, this.config.localLlmUrl, options.model ?? this.config.localLlmModel);
     if (queueMeta) {
         log.debug(
           `local LLM queue start: priority=${queueMeta.priority} waitMs=${startedAtMs - queueMeta.enqueuedAtMs} op=${operation}`,
@@ -986,10 +989,12 @@ export class LocalLlmClient {
           body: bodyJson,
           signal: attemptAbort.signal,
           budgetMs: transportBudgetMs,
+          onAttempt: meter.attempt,
         });
         try {
           response = await postAttempt(requestBodyJson);
           responseBody = await response.text();
+          if (!response.ok) meter.failedResponse(responseBody);
           if (
             response.status === 400 &&
             requestBody.response_format?.type === "json_schema" &&
@@ -1003,9 +1008,11 @@ export class LocalLlmClient {
             response = null;
             response = await postAttempt(requestBodyJson);
             responseBody = await response.text();
+            if (!response.ok) meter.failedResponse(responseBody);
           }
         } catch (err) {
           const error = err instanceof Error ? err : new Error(String(err));
+          meter.rejected(error);
           if (signal?.aborted) {
             response = null;
             lastAbortError = error;
@@ -1157,6 +1164,7 @@ export class LocalLlmClient {
           total_tokens?: number;
         };
       };
+      meter.report(data?.usage);
 
       log.debug(
         `local LLM response: choices=${data.choices?.length}, usage=${JSON.stringify(data.usage)}`,
@@ -1190,6 +1198,7 @@ export class LocalLlmClient {
       }
 
       log.debug("local LLM: request succeeded, tokens:", usage.totalTokens);
+      meter.succeeded = true;
       return { content, usage };
     } catch (err) {
       const errMsg = err instanceof Error ? err.message : String(err);
@@ -1213,6 +1222,7 @@ export class LocalLlmClient {
       }
       return null;
     } finally {
+      meter.finish();
       if (queueMeta) {
         const finishedAtMs = Date.now();
         const waitMs = startedAtMs - queueMeta.enqueuedAtMs;
@@ -1434,21 +1444,10 @@ export class LocalLlmClient {
 
     return await this.runChatCompletionRequest(messages, options);
   }
-  /**
-   * Estimate tokens when local LLM does not return usage stats.
-   */
-  private estimateTokens(
-    messages: Array<{ role: string; content: string }>,
-    response: string
-  ): { promptTokens: number; completionTokens: number; totalTokens: number } {
+  private estimateTokens(messages: Array<{ content: string }>, response: string) {
     const promptTokens = messages.reduce((sum, message) => sum + estimateTokenCount(message.content), 0);
     const completionTokens = estimateTokenCount(response);
-
-    return {
-      promptTokens,
-      completionTokens,
-      totalTokens: promptTokens + completionTokens,
-    };
+    return { promptTokens, completionTokens, totalTokens: promptTokens + completionTokens };
   }
 
   /**

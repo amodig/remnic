@@ -23,7 +23,7 @@ export function createDrainExtractionEngine(
   fastChatCompletion: RevalidationFastChatCompletion,
 ): ExtractionEngine {
   const drainConfig: PluginConfig = { ...config, localLlmRetry5xxCount: 0 };
-  const client = new LocalLlmClient(drainConfig, modelRegistry, shutdownSignal);
+  const client = new LocalLlmClient(drainConfig, modelRegistry, shutdownSignal, { owner: config, route: "drain" });
   client.disableThinking = config.localLlmDisableThinking;
   return new ExtractionEngine(drainConfig, profiler, client, config.gatewayConfig, modelRegistry, fastChatCompletion);
 }
