@@ -46,8 +46,8 @@ test("replay-skipped checkpoints successful slices before a later extraction fai
   const transcriptPath = path.join(memoryDir, `${date}.jsonl`);
   const logPath = path.join(skipLogDirFor(memoryDir), `${date}.jsonl`);
   await mkdir(path.dirname(logPath), { recursive: true });
-  const lines = ["first", "second"].map((content, i) => ({
-    sessionKey: "pi:work", timestamp: `${date}T00:00:0${i}Z`, role: "assistant", content,
+  const lines = ["first", "interleaved", "second"].map((content, i) => ({
+    sessionKey: i === 1 ? "pi:other" : "pi:work", timestamp: `${date}T00:00:0${i}Z`, role: "assistant", content,
   }));
   await writeFile(transcriptPath, lines.map(line => JSON.stringify(line)).join("\n") + "\n");
   await writeFile(logPath, lines.map(({ sessionKey, role, content, timestamp }) => JSON.stringify({
@@ -65,7 +65,7 @@ test("replay-skipped checkpoints successful slices before a later extraction fai
       ) {
         context.push(turns.filter(turn => turn.extractionContextOnly).map(turn => turn.content));
         seen.push(...turns.filter(turn => !turn.extractionContextOnly).map(turn => turn.content));
-        if (seen.length === 2) options.onTaskSettled(new Error("synthetic busy"));
+        if (seen.length === 3) options.onTaskSettled(new Error("synthetic busy"));
         else options.onTaskSettled(undefined, { status: "completed" });
       },
     });
@@ -77,6 +77,8 @@ test("replay-skipped checkpoints successful slices before a later extraction fai
   });
   assert.equal(await replay(), 1);
   assert.equal(await replay(), 0);
-  assert.deepEqual(seen, ["first", "second", "second"]);
-  assert.deepEqual(context[1], ["first"], "the second slice retains the first turn as context only");
+  assert.deepEqual(seen, ["first", "interleaved", "second", "second"]);
+  assert.deepEqual(context, [[], [], ["first"], ["first"]], "retry restores only same-session context");
+  assert.equal(await replay(), 0);
+  assert.equal(seen.length, 4, "completed slices are not extracted twice");
 });
