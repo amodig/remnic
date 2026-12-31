@@ -4,6 +4,7 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { Orchestrator } from "@remnic/core";
 import { appendReplayCompletions, skipLogDirFor } from "@remnic/core/extraction-skip-replay.js";
 import { runExtractionReplay } from "./extraction-replay-cmd.js";
 
@@ -36,4 +37,36 @@ test("replay-skipped selects Pi tool originals alongside oversize records and re
   assert.match(await check(), /1 recovered from transcripts/);
   await appendReplayCompletions(logPath, [{ fingerprint, principalOverride: "second", writeNamespace: "work" }]);
   assert.match(await check(), /no skipped-turn records/);
+});
+
+test("replay-skipped checkpoints successful slices before a later extraction fails", async t => {
+  const memoryDir = await mkdtemp(path.join(os.tmpdir(), "replay-retry-"));
+  t.after(() => rm(memoryDir, { recursive: true, force: true }));
+  const date = "2026-01-03";
+  const transcriptPath = path.join(memoryDir, `${date}.jsonl`);
+  const logPath = path.join(skipLogDirFor(memoryDir), `${date}.jsonl`);
+  await mkdir(path.dirname(logPath), { recursive: true });
+  const lines = ["first", "second"].map((content, i) => ({
+    sessionKey: "pi:work", timestamp: `${date}T00:00:0${i}Z`, role: "assistant", content,
+  }));
+  await writeFile(transcriptPath, lines.map(line => JSON.stringify(line)).join("\n") + "\n");
+  await writeFile(logPath, lines.map(({ sessionKey, role, content, timestamp }) => JSON.stringify({
+    sessionKey, role, timestamp, transcriptPath, charLength: content.length, reason: "pi_tool",
+    contentFingerprint: createHash("sha256").update([sessionKey, role, content].join("\0")).digest("hex"),
+  })).join("\n") + "\n");
+  t.mock.method(Orchestrator.prototype, "initialize", async () => {});
+  t.mock.method(Orchestrator.prototype, "destroy", async () => {});
+  const seen: string[] = [];
+  t.mock.method(Orchestrator.prototype, "ingestReplayBatch", async (turns: { content: string }[]) => {
+    for (const turn of turns) {
+      seen.push(turn.content);
+      if (seen.length === 2) throw new Error("synthetic busy");
+    }
+  });
+  const replay = () => runExtractionReplay(["--date", date], {
+    memoryDir, configPath: path.join(memoryDir, "unused"), stdout: () => {}, stderr: () => {},
+  });
+  assert.equal(await replay(), 1);
+  assert.equal(await replay(), 0);
+  assert.deepEqual(seen, ["first", "second", "second"]);
 });

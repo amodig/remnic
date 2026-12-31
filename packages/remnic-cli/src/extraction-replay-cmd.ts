@@ -171,10 +171,10 @@ export async function runExtractionReplay(argv: readonly string[], deps: Extract
       string,
       { namespace?: string; principal?: string; records: ExtractionSkipRecord[]; turns: RecoveredSkipTurn["turn"][] }
     >();
+    // Immediate replay settles by session and source time. Checkpoint each such slice, not the whole day.
     for (const { record, turn } of recovered) {
-      // Profile id joins the key: two profiles sharing a namespace must not
-      // share one re-authorization (each group resolves its own scope plan).
-      const key = `${record.writeNamespace ?? ""}\u0000${record.principalOverride ?? ""}\u0000${record.scopeProfileIdentity?.profileId ?? ""}`;
+      const key = JSON.stringify([record.writeNamespace, record.principalOverride, record.scopeProfileIdentity,
+        turn.sessionKey, turn.sourceValidAt, turn.sourceConnector, turn.codingContext]);
       const group = groups.get(key) ?? { records: [], turns: [] };
       if (record.writeNamespace !== undefined) group.namespace = record.writeNamespace;
       if (record.principalOverride !== undefined) group.principal = record.principalOverride;
@@ -192,7 +192,7 @@ export async function runExtractionReplay(argv: readonly string[], deps: Extract
       return 1;
     }
     let failures = 0;
-    const completedEntries: ReplayCompletionEntry[] = [];
+    let completed = 0;
     for (const group of groups.values()) {
       const label = group.namespace ?? "(default)";
       const foreignPin = group.namespace !== undefined && group.namespace !== config.defaultNamespace;
@@ -220,6 +220,7 @@ export async function runExtractionReplay(argv: readonly string[], deps: Extract
         // same day skips these records instead of re-extracting them. The
         // pins ride on each marker so one principal's completion never
         // clears another principal's identical pending record.
+        const completedEntries: ReplayCompletionEntry[] = [];
         for (const record of group.records) {
           if (record.contentFingerprint !== undefined) {
             completedEntries.push({
@@ -230,16 +231,15 @@ export async function runExtractionReplay(argv: readonly string[], deps: Extract
             });
           }
         }
+        await appendReplayCompletions(logPath, completedEntries);
+        completed += completedEntries.length;
         deps.stdout(`reingested ${group.turns.length} turns into namespace=${label}`);
       } catch (err) {
         failures += 1;
         deps.stderr(`reingest failed for namespace=${label}: ${err instanceof Error ? err.message : String(err)}`);
       }
     }
-    if (completedEntries.length > 0) {
-      await appendReplayCompletions(logPath, completedEntries);
-      deps.stdout(`marked ${completedEntries.length} records replayed in the ledger`);
-    }
+    if (completed > 0) deps.stdout(`marked ${completed} records replayed in the ledger`);
     // Unresolved records count as failure in a real replay too: scripts use
     // the exit status to decide whether recovery COMPLETED (codex round 2).
     return failures > 0 || unresolved.length > 0 ? 1 : 0;

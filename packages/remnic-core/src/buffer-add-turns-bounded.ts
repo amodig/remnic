@@ -51,6 +51,7 @@ export async function addTurnsBoundedWithAdmissionKey(
   batches: readonly { bufferKey: string; turns: readonly BufferTurn[] }[],
   admissionKey?: string,
   onRefused?: BoundedRefusalListener,
+  beforeAdmission?: () => Promise<void>,
 ): Promise<AddTurnsBoundedOutcome> {
   const pending = await host.enqueueMutation(async () => {
     await host.loadUnlocked();
@@ -85,6 +86,7 @@ export async function addTurnsBoundedWithAdmissionKey(
       }
       // Under the same mutation lock as duplicate lookup. Never publish the
       // admission receipt (or count success) before the last durable write.
+      if (beforeAdmission) await beforeAdmission();
       await claims.spillObserve(additions, maxTurnsPerSession, receipt);
       if (admissionKey) {
         recordBufferedAdmissionIdempotencyKey(host.state, admissionKey, additions.length);
@@ -110,9 +112,10 @@ export async function addTurnsBoundedWithAdmissionKey(
     ];
     const count = Object.keys(entries).length;
     let requiredEvictions = Math.max(0, count + newKeys.length - host.maxSessionEntries);
+    let evicted: string[] = [];
     if (requiredEvictions > 0) {
       const target = Math.max(0, host.maxSessionEntries - newKeys.length);
-      const evicted = selectEvictedBufferKeys(entries, newKeys, target, EVICTION_HOOKS);
+      evicted = selectEvictedBufferKeys(entries, newKeys, target, EVICTION_HOOKS);
       if (newKeys.length > 0 && evicted.length < requiredEvictions &&
           await host.reclaimClaimedEntry(new Set(batches.map((batch) => batch.bufferKey)))) {
         requiredEvictions -= 1;
@@ -120,6 +123,10 @@ export async function addTurnsBoundedWithAdmissionKey(
       if (newKeys.length > 0 && evicted.length < requiredEvictions) {
         return overflow({ reason: "session_entry_cap", maxSessionEntries: host.maxSessionEntries });
       }
+    }
+    // A retry may have gained a transcript after a previous full admission. Check receipts first.
+    if (beforeAdmission) await beforeAdmission();
+    if (evicted.length > 0) {
       for (const key of evicted) delete entries[key];
       host.persistence.markEvicted(evicted);
     }

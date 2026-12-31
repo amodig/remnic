@@ -111,17 +111,13 @@ export async function ingestReplayBatchBuffered(
   const onRefused = (reason: BoundedAdmissionRefusal): void => {
     refusal = reason;
   };
-  // COS-825 (codex round 2): append the skip log BEFORE admission — admission
-  // records its idempotency key, so a retry that short-circuits at
-  // "duplicate" must already find the records on disk. An append failure
-  // aborts the ingest before the key is recorded, so the client retry starts
-  // clean; the writer's TTL dedupe keeps same-process retries from
-  // double-logging.
-  if (skipped.length > 0) {
+  // For keyed retries append inside the admission lock, after duplicate checks but before committing turns.
+  const logSkips = skipped.length === 0 ? undefined : async () => {
     await recordSkippedOversizeTurns(deps.config.memoryDir, deps.config, skipped);
-  }
+  };
+  if (!admissionKey && logSkips) await logSkips();
   const outcomes = admissionKey
-    ? await deps.buffer.addTurnsBoundedForObserveReplay(batches, admissionKey, onRefused)
+    ? await deps.buffer.addTurnsBoundedForObserveReplay(batches, admissionKey, onRefused, logSkips)
     : await deps.buffer.addTurnsBounded(batches, onRefused);
   if (outcomes === "duplicate") return;
   if (outcomes === null) throw replayRefusal(refusal, batches);

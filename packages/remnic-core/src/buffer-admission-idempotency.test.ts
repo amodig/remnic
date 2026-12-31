@@ -173,6 +173,12 @@ test("Pi observe retries retain only prose in the buffer and recover scoped orig
     fingerprint: r.contentFingerprint!, principalOverride: r.principalOverride, writeNamespace: r.writeNamespace,
   })));
   assert.equal((await recoverSkippedTurns(await records())).recovered.length, 0);
+
+  const retry = { ...toolOnly, bufferAdmissionIdempotencyKey: "failed-transcript" };
+  const first = pi("toolResult", "previously admitted", [{ type: "text", text: "previously admitted" }]);
+  await coordinator().ingestReplayBatch([first], { ...retry, transcriptDurableByTurn: [false] });
+  await coordinator().ingestReplayBatch([first], retry);
+  assert.equal((await records()).length, 6, "a successful transcript retry must not log an already admitted turn");
 });
 
 test("#3368 different keys keep identical content", async () => {

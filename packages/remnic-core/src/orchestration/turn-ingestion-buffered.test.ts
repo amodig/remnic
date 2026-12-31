@@ -424,20 +424,11 @@ test("buffered ingest oversize skip: default-off admits oversized turns unchange
 
 test("buffered ingest oversize skip: duplicate admission does not double-log skips", async () => {
   await withTempMemoryDir(async (memoryDir) => {
-    const { deps } = depsFor({
-      config: oversizeConfig(memoryDir),
-      buffer: { addTurnsBoundedForObserveReplay: async () => "duplicate" },
-    });
-
-    await ingestReplayBatchBuffered(
-      deps,
-      new Map([["pi:s1", [turn("x".repeat(1000))]]]),
-      { writeNamespaceOverride: "ns-work", bufferAdmissionIdempotencyKey: "key-1", transcriptDurableByTurn: [true] },
-    );
-
-    // The retry appends BEFORE admission discovers the duplicate (the first
-    // attempt's line is deduped by the writer's retry window); either way the
-    // record exists exactly once for the replayer.
+    const deps = realBufferDeps(oversizeConfig(memoryDir), {});
+    const batch = new Map([["pi:s1", [turn("x".repeat(1000))]]]);
+    const opts = { writeNamespaceOverride: "ns-work", bufferAdmissionIdempotencyKey: "key-1", transcriptDurableByTurn: [true] };
+    await ingestReplayBatchBuffered(deps, batch, opts);
+    await ingestReplayBatchBuffered(deps, batch, opts);
     const raw = await readFile(oversizeSkipLogPath(memoryDir, today), "utf-8");
     assert.equal(raw.trim().split("\n").length, 1);
   });
