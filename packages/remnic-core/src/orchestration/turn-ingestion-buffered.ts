@@ -6,6 +6,8 @@ import { ReplayAdmissionRefusedError, StorageTargetRequiredError } from "../buff
 import type { BoundedAdmissionRefusal } from "../buffer-add-turns-bounded.js";
 import { observeTranscriptFingerprint, observeTranscriptSessionKey } from "../access-observe-transcript.js";
 import { isOversizeTurnSkipped, recordSkippedOversizeTurns, type SkippedOversizeTurn } from "../extraction-oversize-skip.js";
+import { piExtractionProse } from "../message-parts/pi-extraction.js";
+import { withoutRawPayload } from "../buffer-turn-helpers.js";
 import { log } from "../logger.js";
 import { resolveNamespaceCapabilities } from "../capabilities.js";
 import type { BufferTurn, CodingContext } from "../types.js";
@@ -53,12 +55,10 @@ export async function ingestReplayBatchBuffered(
   };
   const admissionKey = options.bufferAdmissionIdempotencyKey?.trim();
   const pinnedBatches = [...bySession].map(([bufferKey, sessionTurns]) => ({ bufferKey, turns: sessionTurns.map(pin) }));
-  // COS-825: oversized observe turns stay in the transcript store but skip
-  // LLM extraction admission (deterministic sampling may keep a share). The
-  // gate below requires the per-turn transcript durability the observe
-  // surface proves, so a turn with no durable copy is never skipped.
+  // Only observe supplies a per-turn durability proof, in a single session's original order.
   const batches: { bufferKey: string; turns: BufferTurn[] }[] = [];
-  const oversizeSkipped: SkippedOversizeTurn[] = [];
+  const skipped: SkippedOversizeTurn[] = [];
+  let oversizeCount = 0;
   let oversizeTotal = 0;
   for (const { bufferKey, turns } of pinnedBatches) {
     oversizeTotal += turns.length;
@@ -70,12 +70,16 @@ export async function ingestReplayBatchBuffered(
       // config capability. Without the proof the turn is admitted as before,
       // because skipping would strand content the replay log cannot recover.
       const durablyWritten = options.transcriptDurableByTurn?.[index] === true;
-      if (durablyWritten && isOversizeTurnSkipped(deps.config, bufferKey, turn)) {
+      const oversize = durablyWritten && isOversizeTurnSkipped(deps.config, bufferKey, turn);
+      const prose = durablyWritten && bySession.size === 1 && !oversize && deps.config.extractionPiToolFilterEnabled
+        ? piExtractionProse(turn) : undefined;
+      if (oversize || prose !== undefined) {
         const transcriptSessionKey = observeTranscriptSessionKey(bufferKey, resolvedWriteTarget, deps.config);
         const skippedTurn: SkippedOversizeTurn = {
           bufferKey,
           turn,
           index,
+          reason: oversize ? "oversize" : "pi_tool",
           writeNamespace: resolvedWriteTarget,
           transcriptSessionKey,
           contentFingerprint: observeTranscriptFingerprint(transcriptSessionKey, turn.role, turn.content),
@@ -93,7 +97,10 @@ export async function ingestReplayBatchBuffered(
           writeLayer: plan.writeLayer,
           writeNamespace: plan.writeNamespace,
         };
-        oversizeSkipped.push(skippedTurn);
+        skipped.push(skippedTurn);
+        if (oversize) oversizeCount++;
+        // The ledger and archive keep the original; only the automatic extraction copy changes.
+        if (prose) kept.push({ ...withoutRawPayload(turn), content: prose });
         continue;
       }
       kept.push(turn);
@@ -110,8 +117,8 @@ export async function ingestReplayBatchBuffered(
   // aborts the ingest before the key is recorded, so the client retry starts
   // clean; the writer's TTL dedupe keeps same-process retries from
   // double-logging.
-  if (oversizeSkipped.length > 0) {
-    await recordSkippedOversizeTurns(deps.config.memoryDir, deps.config, oversizeSkipped);
+  if (skipped.length > 0) {
+    await recordSkippedOversizeTurns(deps.config.memoryDir, deps.config, skipped);
   }
   const outcomes = admissionKey
     ? await deps.buffer.addTurnsBoundedForObserveReplay(batches, admissionKey, onRefused)
@@ -146,9 +153,9 @@ export async function ingestReplayBatchBuffered(
     }
   }
 
-  if (oversizeSkipped.length > 0) {
+  if (oversizeCount > 0) {
     log.info(
-      `extraction oversize skip: ${oversizeSkipped.length}/${oversizeTotal} observe turns skipped from LLM extraction ` +
+      `extraction oversize skip: ${oversizeCount}/${oversizeTotal} observe turns skipped from LLM extraction ` +
         `(>${deps.config.extractionOversizeMaxChars} chars, sampleRate=${deps.config.extractionOversizeSampleRate}); replay log ${path.join(deps.config.memoryDir, "state", "extraction-skipped")}`,
     );
   }

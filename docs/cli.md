@@ -162,7 +162,7 @@ remnic backfill check --questions ./backfill-questions.json
 | `remnic bench <action> [benchmark...]` | Run and manage benchmarks (alias: `remnic benchmark`) |
 | `remnic binary <scan\|status\|run\|clean>` | Binary-file lifecycle: `scan`, `status`, `run [--dry-run]`, `clean --force` |
 | `remnic extensions <list\|show\|validate>` | Manage memory extensions |
-| `remnic extraction replay-skipped --date YYYY-MM-DD` | Re-ingest observe turns the oversize skip (`extractionOversizeSkipEnabled`, COS-825) excluded from LLM extraction, recovering content from the transcript store. `--dry-run` reports recoverable/unresolved turns without re-ingesting. |
+| `remnic extraction replay-skipped --date YYYY-MM-DD` | Re-ingest original observe turns filtered by `extractionOversizeSkipEnabled` or `extractionPiToolFilterEnabled` from the transcript store. This includes the full text of mixed Pi messages, not just tool calls. `--dry-run` reports recoverable/unresolved turns without re-ingesting. |
 
 Common `bench` actions include `list`, `run`, `datasets` (`download`/`status`), `runs`
 (`list`/`show`/`delete`), `compare`, `results`, `baseline` (`save`/`list`), `export`,

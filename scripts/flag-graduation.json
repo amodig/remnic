@@ -309,6 +309,12 @@
       "graduationCriterion": "Production observe capture runs the skip for two consecutive weeks with extraction completions/h >= arrivals/h and backlog trending down, remnic extraction replay-skipped recovers >=99% of logged records in a drill, and no open regression issue names the flag."
     },
     {
+      "flag": "extractionPiToolFilterEnabled",
+      "addedIn": "10.1.0",
+      "issue": 59,
+      "graduationCriterion": "Default-on in a beta soak shows Pi observe extraction throughput trending up with no memory-quality regression report, and a remnic extraction replay-skipped drill recovers the tool-filter skips alongside the oversize skips."
+    },
+    {
       "flag": "factArchivalEnabled",
       "addedIn": "<=9.69.55",
       "issue": 3032,

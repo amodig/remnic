@@ -59,7 +59,7 @@ const SkipRecordSchema = z
       })
       .optional(),
   })
-  // Two ledger line kinds: an oversize skip record (identity fields + where
+  // Two ledger line kinds: a filtered turn (identity fields + where
   // the durable copy lives) and a replay completion marker (fingerprint +
   // when). Anything else is malformed.
   .refine(
@@ -149,7 +149,8 @@ export async function recoverSkippedTurns(records: readonly ExtractionSkipRecord
   unresolved: ExtractionSkipRecord[];
   alreadyReplayed: ExtractionSkipRecord[];
 }> {
-  const transcriptCache = new Map<string, TranscriptLine[]>();
+  // A busy Pi session can have thousands of skips in one file. Hash each line only once.
+  const transcriptCache = new Map<string, Map<string, TranscriptLine>>();
   // Identity for dedupe and completion markers is fingerprint PLUS pins: two
   // principals (or namespaces) can send identical content, and one principal's
   // marker must never clear the other's record (review: content-only keys
@@ -187,29 +188,29 @@ export async function recoverSkippedTurns(records: readonly ExtractionSkipRecord
     // written later, so a record written just after UTC midnight can name
     // the new day while the line landed in the previous day's file — try
     // the recorded day first, then the day before (review).
-    const loadLines = async (candidate: string): Promise<TranscriptLine[]> => {
+    const loadLines = async (candidate: string): Promise<Map<string, TranscriptLine>> => {
       const cached = transcriptCache.get(candidate);
       if (cached !== undefined) return cached;
-      let loaded: TranscriptLine[] = [];
+      const loaded = new Map<string, TranscriptLine>();
       try {
         const raw = await readFile(candidate, "utf-8");
-        loaded = raw
-          .split("\n")
-          .filter((line) => line.trim().length > 0)
-          .flatMap((line) => {
-            // One malformed line (e.g. a partial trailing append) must not
-            // blank the whole file — skip just that entry.
-            let parsedValue: unknown;
-            try {
-              parsedValue = JSON.parse(line);
-            } catch {
-              return [];
-            }
-            const parsed = TranscriptLineSchema.safeParse(parsedValue);
-            return parsed.success ? [parsed.data] : [];
-          });
+        for (const line of raw.split("\n")) {
+          if (!line.trim()) continue;
+          let parsedValue: unknown;
+          try {
+            parsedValue = JSON.parse(line);
+          } catch {
+            continue; // A torn final line must not hide earlier records.
+          }
+          const parsed = TranscriptLineSchema.safeParse(parsedValue);
+          if (!parsed.success) continue;
+          const { sessionKey, role, content } = parsed.data;
+          if (sessionKey === undefined || role === undefined || content === undefined) continue;
+          const key = observeTranscriptFingerprint(sessionKey, role, content);
+          if (!loaded.has(key)) loaded.set(key, parsed.data);
+        }
       } catch {
-        loaded = [];
+        loaded.clear();
       }
       transcriptCache.set(candidate, loaded);
       return loaded;
@@ -217,13 +218,7 @@ export async function recoverSkippedTurns(records: readonly ExtractionSkipRecord
     let match: TranscriptLine | undefined;
     for (const candidate of [record.transcriptPath, previousDayPath(record.transcriptPath)]) {
       const lines = await loadLines(candidate);
-      match = lines.find(
-        (line) =>
-          line.sessionKey !== undefined &&
-          line.role !== undefined &&
-          line.content !== undefined &&
-          observeTranscriptFingerprint(line.sessionKey, line.role, line.content) === record.contentFingerprint
-      );
+      match = lines.get(record.contentFingerprint);
       if (match !== undefined) break;
     }
     if (

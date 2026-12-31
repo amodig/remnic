@@ -26,6 +26,12 @@ export interface ExtractionDemandConfig {
   hourlySummaryIntervalHours: number;
   /** Skip extraction (not storage) for observe turns longer than extractionOversizeMaxChars. */
   extractionOversizeSkipEnabled: boolean;
+  /**
+   * Skip LLM extraction for durable buffered observe Pi assistant turns that
+   * are structured tool outputs or tool-only calls; mixed turns retain their
+   * prose. Missing/ambiguous evidence keeps existing behavior.
+   */
+  extractionPiToolFilterEnabled: boolean;
   /** Char threshold above which an observe turn counts as oversized. */
   extractionOversizeMaxChars: number;
   /** 0..1 share of oversized turns deterministically kept in extraction; 0 skips all. */

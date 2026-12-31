@@ -1,10 +1,10 @@
 /**
- * `remnic extraction replay-skipped` — re-ingest turns the COS-825 oversize
- * skip excluded from LLM extraction.
+ * `remnic extraction replay-skipped` — recover full originals for oversized
+ * or Pi tool-filtered turns.
  *
  * Reads the durable JSONL skip log for one UTC day, recovers each turn's
  * content from its transcript file (extraction-skip-replay.ts), and re-ingests
- * through the immediate replay path — which bypasses the oversize skip — so
+ * through the immediate replay path — which bypasses admission filters — so
  * the turns finally reach extraction. Same out-of-daemon boot as `remnic
  * buffer drain` / `remnic import`: the caller passes the resolved config and
  * memory dirs; this process owns extraction.
@@ -118,7 +118,8 @@ export async function runExtractionReplay(argv: readonly string[], deps: Extract
     allRecords.records.filter((r) => r.reason === "replayed" && r.contentFingerprint !== undefined).map(replayRecordKey)
   );
   const pending = allRecords.records.filter(
-    (r) => r.reason === "oversize" && (r.contentFingerprint === undefined || !replayed.has(replayRecordKey(r)))
+    (r) => (r.reason === "oversize" || r.reason === "pi_tool") &&
+      (r.contentFingerprint === undefined || !replayed.has(replayRecordKey(r)))
   );
   const records = pending;
   if (readError !== undefined) {

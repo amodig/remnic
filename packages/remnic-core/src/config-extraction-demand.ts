@@ -22,6 +22,7 @@ interface RawConfig {
   hourlySummariesMaxTurnsPerRun?: unknown;
   hourlySummaryIntervalHours?: unknown;
   extractionOversizeSkipEnabled?: unknown;
+  extractionPiToolFilterEnabled?: unknown;
   extractionOversizeMaxChars?: unknown;
   extractionOversizeSampleRate?: unknown;
 }
@@ -115,6 +116,8 @@ export function parseExtractionDemandConfig(cfg: RawConfig): ExtractionDemandCon
     extractionOversizeSkipEnabled:
       coerceBool(cfg.extractionOversizeSkipEnabled, "extractionOversizeSkipEnabled") === true,
     extractionOversizeMaxChars: positiveIntFrom(cfg, "extractionOversizeMaxChars") ?? 6000,
+    extractionPiToolFilterEnabled:
+      coerceBool(cfg.extractionPiToolFilterEnabled, "extractionPiToolFilterEnabled") === true,
     extractionOversizeSampleRate: unitIntervalFrom(cfg, "extractionOversizeSampleRate") ?? 0,
   };
 }
