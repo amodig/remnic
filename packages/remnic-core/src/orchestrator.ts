@@ -818,6 +818,7 @@ export class Orchestrator {
       },
       this.modelRegistry,
       this.shutdownSignal,
+      { owner: config, route: "fast" },
     );
     client.disableThinking = true;
     return client;

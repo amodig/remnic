@@ -903,7 +903,7 @@ export class EngramAccessHttpServer extends ReviewDeckAccessHttpBase {
     if (pathname.startsWith("/engram/v1/admin/") && await handleMaintenanceAdmin(req.method, pathname, res, () => {
       const matched = this.resolveMatchedEntry(req, pathname);
       return !!this.authToken && !!matched && this.timingSafeStringEqual(matched.token, this.authToken);
-    }, (code, body) => this.respondJson(res, code, body), this.extractionMaintenance, abortSignal)) return;
+    }, (code, body) => this.respondJson(res, code, body), this.extractionMaintenance, abortSignal, this.service.configRef)) return;
     if (
       req.method === "GET" &&
       (pathname === "/engram/v1/admin/dashboard" || pathname === "/remnic/v1/admin/dashboard")

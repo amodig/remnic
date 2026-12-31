@@ -174,6 +174,7 @@ export interface ChatCompletionRequest {
   headers: Record<string, string>;
   body: string;
   signal: AbortSignal;
+  onAttempt?: () => void;
   /**
    * Ceiling for this endpoint, i.e. `localLlmTimeoutMs`. Sizes the
    * connection's inactivity budgets. Per-request budgets below the ceiling
@@ -346,6 +347,7 @@ export class ChatTransport {
     const dispatcher = this.dispatcherFor(request.budgetMs, request.url);
     if (dispatcher) init.dispatcher = dispatcher;
     try {
+      request.onAttempt?.();
       return await fetch(request.url, init);
     } catch (err) {
       // node >= 26 wraps dispatch failures in TypeError("fetch failed"),
@@ -353,6 +355,7 @@ export class ChatTransport {
       // bundled undici's fetch accepts the same init on every supported
       // Node, so the widened budget still rides.
       if (!(err instanceof Error) || !isInvalidDispatcherArg(err)) throw err;
+      request.onAttempt?.();
       return await undiciFetch(request.url, init);
     }
   }
