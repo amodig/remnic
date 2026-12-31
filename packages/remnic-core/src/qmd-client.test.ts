@@ -499,6 +499,42 @@ test("priority embedding drains indexed work only after a real update timeout an
   }
 });
 
+test("one successful QMD flush covers the starting burst, not later writes to the same path", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const qmd = new QmdClient("memory", 5);
+  const pending = Promise.withResolvers<boolean>();
+  const batches: string[][] = [];
+  t.mock.method(qmd, "embedFiles", async (paths: string[]) => {
+    batches.push(paths);
+    if (batches.length === 1) return false;
+    return batches.length === 2 ? pending.promise : true;
+  });
+  const targeted: string[][] = [];
+  const files = { async embedFiles(paths: string[]) { targeted.push(paths); return true; } };
+  const handle = installPrioritizedEmbedding(ns => ns === "files" ? files : qmd, () => {});
+  t.after(() => handle.dispose());
+  const flush = async () => {
+    t.mock.timers.tick(30_000);
+    await new Promise<void>(resolve => setImmediate(resolve));
+  };
+  const paths = Array.from({ length: 151 }, (_, i) => `${i}.md`);
+  for (const path of paths) {
+    handle.enqueue(path);
+    handle.enqueue(path, "files");
+  }
+  await flush();
+  await flush();
+  assert.deepEqual(batches[1], batches[0], "failed notification was retried");
+  handle.enqueue("0.md");
+  pending.resolve(true);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  await flush();
+  await flush();
+  assert.deepEqual(batches.slice(2), [["0.md"]]);
+  assert.deepEqual(targeted.map(batch => batch.length), [50, 50, 50, 1]);
+  assert.deepEqual(targeted.flat(), paths);
+});
+
 test("priority writes during a long update wait for its embed and retry only their own namespace", async t => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const calls: string[][] = [];

@@ -2714,6 +2714,8 @@ export class QmdClient
     await this.runEmbedForCollection(collection, { perCollectionThrottle: true, strict: true });
   }
 
+  readonly embedsWholeCollection = true;
+
   /** Trigger a collection-level embed for fresh writes (debounced by prioritized-embed). */
   async embedFiles(filePaths: string[]): Promise<boolean> {
     if (this.available === false || filePaths.length === 0) {

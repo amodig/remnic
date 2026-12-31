@@ -21,7 +21,7 @@ export interface PrioritizedEmbeddingHandle {
   dispose: () => void;
 }
 
-type EmbedBackend = Pick<SearchBackend, "embedFiles"> | null;
+type EmbedBackend = Pick<SearchBackend, "embedFiles" | "embedsWholeCollection"> | null;
 
 export function installPrioritizedEmbedding(
   getBackendForNamespace: (namespace: string) => EmbedBackend | Promise<EmbedBackend>,
@@ -49,7 +49,9 @@ export function installPrioritizedEmbedding(
       const backend = await getBackendForNamespace(namespace);
       if (disposed || !backend?.embedFiles) return;
       const batch = paths.slice(0, EMBED_BATCH_MAX);
-      if (await backend.embedFiles(batch)) paths.splice(0, batch.length);
+      // Snapshot before the await: even a second write to the same path needs another pass.
+      const covered = backend.embedsWholeCollection ? paths.length : batch.length;
+      if (await backend.embedFiles(batch)) paths.splice(0, covered);
     } catch {
       // Failed lookup or command: leave this batch ahead of newer writes.
     } finally {
