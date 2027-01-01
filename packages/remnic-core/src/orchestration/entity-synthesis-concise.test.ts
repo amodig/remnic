@@ -46,9 +46,9 @@ async function fixture(t: TestContext, limit: number, concise = true) {
   return { config, storage, append, coordinator };
 }
 
-function response(content: string, finish: string | null, prompt = "", status = 200) {
+function response(content: string, finish: string | null, prompt = "", status = 200, refusal?: string) {
   return Response.json({
-    choices: [{ finish_reason: finish, message: { content, reasoning_content: "Not a final summary." } }],
+    choices: [{ finish_reason: finish, message: { content, refusal, reasoning_content: "Not a final summary." } }],
     usage: { prompt_tokens: estimateTokenCount(prompt), completion_tokens: estimateTokenCount(content), prompt_cache_hit_tokens: 0 },
   }, { status });
 }
@@ -117,16 +117,19 @@ test("incomplete final batches never replace the previous synthesis or advance i
   const before = await storage.readEntity(id);
   const replies: Response[] = [];
   t.mock.method(globalThis, "fetch", async () => replies.shift() ?? assert.fail("unexpected retry"));
-  for (const invalid of [response(correction, "length"), response(correction, "content_filter"),
-    response(correction, null), response("", "stop"), response("  ", "stop")]) {
+  const invalidReplies = [
+    response(correction, "length"), response(correction, "content_filter"), response(correction, null),
+    response("", "stop"), response("  ", "stop"), response(correction, "stop", "", 200, "Refused"),
+  ];
+  for (const invalid of invalidReplies) {
     replies.push(response(correction, "stop"), invalid);
     assert.equal(await coordinator.processQueue(), 0);
     assert.equal(await storage.readEntity(id), before);
     assert.deepEqual(await storage.readEntitySynthesisQueue(), [id]);
   }
   const [row] = chatUsageSnapshot(config).rows;
-  assert.equal(row.failures, 5);
-  assert.equal(row.priced, 10);
+  assert.equal(row.failures, invalidReplies.length);
+  assert.equal(row.priced, 2 * invalidReplies.length);
   assert.equal(row.retries, 0);
 });
 
@@ -139,6 +142,8 @@ test("one bounded 5xx retry is metered but only the complete answer is published
   assert.equal(parseEntityFile(await storage.readEntity(id)).synthesisVersion, 2);
   const [row] = chatUsageSnapshot(config).rows;
   assert.deepEqual([row.attempts, row.retries, row.priced, row.successes], [2, 1, 2, 1]);
+  assert.ok(row.pricedSubtotalUsd);
+  t.diagnostic(`mock 5xx retry: ${row.inputTokens}/${row.outputTokens} tokens, $${row.pricedSubtotalUsd.min} for one saved update`);
 });
 
 test("the concise prompt is opt-in and zero still disables the entire operation", async (t) => {

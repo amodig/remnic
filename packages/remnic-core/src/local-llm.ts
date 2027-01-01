@@ -1171,7 +1171,7 @@ export class LocalLlmClient {
       const msg = data.choices?.[0]?.message;
       if (options.failureDiag) options.failureDiag.finishReason = data.choices?.[0]?.finish_reason;
       if (options.requireCompleteText && (data.choices?.[0]?.finish_reason !== "stop" ||
-          msg?.refusal || typeof msg?.content !== "string" || !msg.content.trim())) return null;
+          msg?.refusal || !flashReplyText.safeParse(msg?.content).success)) return null;
       // Some thinking models use reasoning_content for their reply; Flash JSON mode must not.
       const content = flashJson ? flashReplyText.safeParse(msg?.content).data : msg?.content || msg?.reasoning_content || "";
       if (!content) {
