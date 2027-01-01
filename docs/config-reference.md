@@ -431,6 +431,7 @@ QMD, hot facts, or default recall. See [External wiki search](external-wikis.md)
 | `entityAliasesEnabled` | `true` | Track normalized aliases for entity resolution and merge safety |
 | `entitySummaryEnabled` | `true` | Maintain synthesized entity summaries used by retrieval and tooling |
 | `entitySynthesisBatchingEnabled` | `false` | Alpha: pack up to 32 ordered evidence items per local fast-model call (default and gateway: eight). Budget up to 8,192 UTF-8 bytes for both messages within the model context, reserving `entitySynthesisMaxTokens` and 128 tokens for framing. Set `localLlmMaxContext` to the loaded context if it is smaller. Evidence that cannot fit stays queued; no partial summary is published. |
+| `entitySynthesisConciseEnabled` | `false` | Alpha: ask for 1–3 short sentences while preserving aliases, dates and uncertainty. Local chat only; independent of batching. Requires `finish_reason: stop` and nonempty final text. Unsupported or incomplete replies leave the old summary and evidence checkpoint intact for a later pass. The output cap is still `entitySynthesisMaxTokens`; compare smaller caps before changing it. |
 | `entitySynthesisMaxTokens` | `500` | Output token limit per entity summary request. Set to `0` to disable synthesis; positive limits have a minimum of 10. |
 | `recallBudgetChars` | `maxMemoryTokens * 4` | Hard character headroom for assembled recall context (final safety trim before system prompt injection). When unset, the parser derives four characters per `maxMemoryTokens` token for Latin-script headroom, and recall assembly enforces `maxMemoryTokens` with the shared script-aware estimator. |
 | `recallProfileMaxRatio` | `0.3` | Maximum fraction of the final recall character budget available to the behavioral profile; set to `1` to disable the share cap |
@@ -2586,6 +2587,7 @@ value matches the shipped default.
 | `entityAliasesEnabled` | `true` | `true` |
 | `entitySummaryEnabled` | `true` | `true` |
 | `entitySynthesisBatchingEnabled` | `false` | `false` |
+| `entitySynthesisConciseEnabled` | `false` | `false` |
 | `hotMemoriesCacheEnabled` | `true` | `true` (set `false` only on memory-constrained hosts that cannot hold the parsed corpus in RAM) |
 | `hotMemoriesCacheTtlMs` | `60000` | `60000` (60s external-edit safety net; set `0` for max perf on pure-daemon deployments with no manual/git edits, larger to tolerate more staleness) |
 | `recallBudgetChars` | `8000` | `8000` |

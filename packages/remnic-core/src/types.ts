@@ -1976,6 +1976,7 @@ export interface PluginConfig
   entityAliasesEnabled: boolean;
   entitySummaryEnabled: boolean;
   entitySynthesisBatchingEnabled: boolean;
+  entitySynthesisConciseEnabled: boolean;
   entitySynthesisMaxTokens: number;
 
   // v6.0 Fact deduplication & archival

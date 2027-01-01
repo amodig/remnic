@@ -3145,6 +3145,7 @@ export function parseConfig(
     entityAliasesEnabled: cfg.entityAliasesEnabled !== false,
     entitySummaryEnabled: cfg.entitySummaryEnabled !== false,
     entitySynthesisBatchingEnabled: coerceBool(cfg.entitySynthesisBatchingEnabled, "entitySynthesisBatchingEnabled") === true,
+    entitySynthesisConciseEnabled: coerceBool(cfg.entitySynthesisConciseEnabled, "entitySynthesisConciseEnabled") === true,
     entitySynthesisMaxTokens:
       isFiniteNumber(cfg.entitySynthesisMaxTokens)
         ? (() => {
