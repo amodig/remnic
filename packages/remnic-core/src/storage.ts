@@ -51,7 +51,7 @@ import {
   serializeLifecycleAppendPayload,
 } from "./storage/memory-lifecycle-ledger-access.js";
 import { selfDeps } from "./orchestration/self-deps.js";
-import { EntityStore } from "./storage/entity-store.js";
+import { EntityStore, type EntitySynthesisUpdateOptions } from "./storage/entity-store.js";
 import { DeletionRevisionStore, invalidationCommitFingerprint, withCasCommitReceipt } from "./storage/deletion-revision-store.js";
 import { CasRevisionHost } from "./storage/cas-revision-host.js";
 import { IdentityContinuityStore } from "./storage/identity-continuity-store.js";
@@ -6291,14 +6291,7 @@ export class StorageManager extends TombstoneBlockedCaptureIndexHost {
   async updateEntitySynthesis(
     name: string,
     synthesis: string,
-    options: {
-      entityUpdatedAt?: string;
-      synthesisStructuredFactCount?: number;
-      synthesisStructuredFactDigest?: string;
-      synthesisTimelineCount?: number;
-      updatedAt?: string;
-      incrementVersion?: boolean;
-    } = {}
+    options: EntitySynthesisUpdateOptions = {}
   ): Promise<void> {
     return this.entityStore.updateEntitySynthesis(name, synthesis, options);
   }

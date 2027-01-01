@@ -1059,6 +1059,7 @@ const PRESENTATION_FIELD_TO_FLAG: Record<keyof PresentationCapabilitySet, string
   episodeNoteMode: "episodeNoteModeEnabled",
   transcript: "transcriptEnabled",
   entitySummary: "entitySummaryEnabled",
+  entitySynthesisBatching: "entitySynthesisBatchingEnabled",
 };
 
 const PRESENTATION_FIELDS = Object.keys(PRESENTATION_FIELD_TO_FLAG) as Array<keyof PresentationCapabilitySet>;

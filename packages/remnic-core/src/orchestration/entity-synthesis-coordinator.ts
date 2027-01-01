@@ -35,7 +35,8 @@ import type {
   PluginConfig,
 } from "../types.js";
 import { log } from "../logger.js";
-import { resolvePresentationCapabilities } from "../capabilities.js";
+import { resolvePipelineProcessingCapabilities, resolvePresentationCapabilities } from "../capabilities.js";
+import type { ModelRegistry } from "../model-registry.js";
 
 // ---------------------------------------------------------------------------
 // Evidence helpers (moved verbatim from orchestrator.ts module scope)
@@ -131,6 +132,29 @@ function fingerprintEntitySynthesisEvidence(entity: {
   return fingerprint.digest("hex");
 }
 
+const SYNTHESIS_INSTRUCTION =
+  "Rewrite the entity synthesis as compact current truth. Preserve uncertainty when evidence conflicts. Return plain text only.";
+
+function evidenceLine(entry: EntityTimelineEntry): string {
+  const section = entry.source?.startsWith("section:") ? entry.source.slice("section:".length) : "";
+  const metadata = [
+    `timestamp=${entry.timestamp}`,
+    section ? `section=${section}` : entry.source ? `source=${entry.source}` : "",
+    entry.sessionKey ? `session=${entry.sessionKey}` : "",
+    entry.principal ? `principal=${entry.principal}` : "",
+  ].filter(Boolean).join(", ");
+  return `- ${metadata}: ${entry.text}`;
+}
+
+function synthesisInputBytes(config: PluginConfig, registry: ModelRegistry): number {
+  const fast = resolvePipelineProcessingCapabilities(config).localLlmFast;
+  const model = fast && config.localLlmFastModel || config.localLlmModel;
+  const { contextWindow } = registry.getCapabilities(model);
+  const context = Math.min(contextWindow, config.localLlmMaxContext ?? contextWindow);
+  // Use one UTF-8 byte per token conservatively, reserving chat framing and the full output.
+  return Math.min(8192, context - 128 - config.entitySynthesisMaxTokens);
+}
+
 // ---------------------------------------------------------------------------
 // Coordinator
 // ---------------------------------------------------------------------------
@@ -138,6 +162,7 @@ function fingerprintEntitySynthesisEvidence(entity: {
 /** Dependencies injected by the orchestrator. */
 export interface EntitySynthesisCoordinatorDeps {
   config: PluginConfig;
+  modelRegistry: ModelRegistry;
   /** Resolve the storage manager for a namespace (or the default). */
   getStorage: (namespace?: string) => Promise<StorageManager>;
   /** Fast-tier LLM completion (same signature as Orchestrator.fastChatCompletion). */
@@ -159,6 +184,8 @@ export interface EntitySynthesisCoordinatorDeps {
  * that previously lived inline in the orchestrator.
  */
 export class EntitySynthesisCoordinator {
+  private readonly nextEntity = new WeakMap<StorageManager, string>();
+
   constructor(private readonly deps: EntitySynthesisCoordinatorDeps) {}
 
   /**
@@ -171,19 +198,27 @@ export class EntitySynthesisCoordinator {
     maxEntities: number = 5,
   ): Promise<number> {
     const { config } = this.deps;
+    const presentation = resolvePresentationCapabilities(config);
     if (
-      !resolvePresentationCapabilities(config).entitySummary
+      !presentation.entitySummary
       || maxEntities <= 0
       || config.entitySynthesisMaxTokens <= 0
     ) return 0;
     const storage = await this.deps.getStorage(namespace);
     const queued = await storage.refreshEntitySynthesisQueue();
+    if (!queued.length) return 0;
+    const batching = presentation.entitySynthesisBatching && config.modelSource !== "gateway";
+    const budget = batching ? synthesisInputBytes(config, this.deps.modelRegistry) : Infinity;
+    if (!(budget > 0)) return 0;
+    // An evidence item that cannot fit must not monopolize a small attempt budget.
+    const start = batching ? Math.max(0, queued.indexOf(this.nextEntity.get(storage) ?? "")) : 0;
     let processed = 0;
     let attempted = 0;
 
-    for (const entityName of queued) {
-      if (attempted >= maxEntities) break;
+    while (attempted < queued.length && attempted < maxEntities) {
+      const entityName = queued[(start + attempted) % queued.length];
       attempted += 1;
+      if (batching) this.nextEntity.set(storage, queued[(start + attempted) % queued.length]);
       try {
         const raw = await storage.readEntity(entityName);
         if (!raw) continue;
@@ -236,45 +271,33 @@ export class EntitySynthesisCoordinator {
         ) >= 0
           ? latestEvidenceTimestamp
           : previousSynthesisUpdatedAt;
-        const evidenceBatches: typeof chronologicalEvidenceEntries[] = [];
-        for (let index = 0; index < chronologicalEvidenceEntries.length; index += 8) {
-          evidenceBatches.push(chronologicalEvidenceEntries.slice(index, index + 8));
-        }
+        const heading = `Entity: ${entity.name} (${entity.type})\n\nPrevious synthesis:`;
+        const lines = chronologicalEvidenceEntries.map(evidenceLine);
+        const available = budget - Buffer.byteLength(SYNTHESIS_INSTRUCTION + heading + " none\n\nNew evidence:\n");
+        if (batching && lines.some(line => Buffer.byteLength(line) > available)) continue;
 
         let nextSynthesis = previousSynthesis;
         let batchFailed = false;
-        for (const evidenceEntries of evidenceBatches) {
-          const evidenceText = evidenceEntries
-            .map((entry) => {
-              const sectionTitle = entry.source?.startsWith("section:")
-                ? entry.source.slice("section:".length)
-                : "";
-              const metadata = [
-                `timestamp=${entry.timestamp}`,
-                sectionTitle ? `section=${sectionTitle}` : entry.source ? `source=${entry.source}` : "",
-                entry.sessionKey ? `session=${entry.sessionKey}` : "",
-                entry.principal ? `principal=${entry.principal}` : "",
-              ]
-                .filter(Boolean)
-                .join(", ");
-              return `- ${metadata}: ${entry.text}`;
-            })
-            .join("\n");
+        for (let index = 0; index < lines.length;) {
+          const previous = nextSynthesis ? `\n${nextSynthesis}` : " none";
+          const prefix = `${heading}${previous}\n\nNew evidence:\n`;
+          const room = budget - Buffer.byteLength(SYNTHESIS_INSTRUCTION + prefix);
+          const first = index;
+          let bytes = 0;
+          while (index < lines.length && index - first < (batching ? 32 : 8)) {
+            const cost = Buffer.byteLength(lines[index]) + (index === first ? 0 : 1);
+            if (bytes + cost > room) break;
+            bytes += cost;
+            index++;
+          }
+          if (index === first) {
+            batchFailed = true;
+            break;
+          }
           const response = await this.deps.fastChatCompletion(
             [
-              {
-                role: "system",
-                content:
-                  "Rewrite the entity synthesis as compact current truth. Preserve uncertainty when evidence conflicts. Return plain text only.",
-              },
-              {
-                role: "user",
-                content: [
-                  `Entity: ${entity.name} (${entity.type})`,
-                  nextSynthesis ? `Previous synthesis:\n${nextSynthesis}` : "Previous synthesis: none",
-                  `New evidence:\n${evidenceText}`,
-                ].join("\n\n"),
-              },
+              { role: "system", content: SYNTHESIS_INSTRUCTION },
+              { role: "user", content: prefix + lines.slice(first, index).join("\n") },
             ],
             {
               temperature: 0.2,
@@ -302,6 +325,7 @@ export class EntitySynthesisCoordinator {
           continue;
         }
         await storage.updateEntitySynthesis(entityName, nextSynthesis, {
+          expectedRaw: batching ? raw : undefined,
           entityUpdatedAt: new Date().toISOString(),
           synthesisStructuredFactDigest: structuredEvidenceDigest,
           synthesisStructuredFactCount: structuredEvidenceCount,

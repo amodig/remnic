@@ -1975,6 +1975,7 @@ export interface PluginConfig
   entityActivityLogMaxEntries: number;
   entityAliasesEnabled: boolean;
   entitySummaryEnabled: boolean;
+  entitySynthesisBatchingEnabled: boolean;
   entitySynthesisMaxTokens: number;
 
   // v6.0 Fact deduplication & archival
