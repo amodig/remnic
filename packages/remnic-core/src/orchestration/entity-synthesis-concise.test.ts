@@ -96,7 +96,7 @@ for (const [limit, concise] of [[500, false], [500, true], [256, true], [128, tr
       await append([`Revision ${repeat}: confirmation still pending.`]);
       const prior = await storage.readEntity(id);
       replies.push(full);
-      const fits = estimateTokenCount(full) <= limit;
+      const fits: boolean = estimateTokenCount(full) <= limit;
       assert.equal(await coordinator.processQueue(), Number(fits));
       if (fits) persisted++;
       else assert.equal(await storage.readEntity(id), prior);
