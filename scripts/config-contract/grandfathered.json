@@ -766,11 +766,6 @@
   },
   {
     "kind": "undocumented-key",
-    "key": "entitySynthesisMaxTokens",
-    "issue": "#1990"
-  },
-  {
-    "kind": "undocumented-key",
     "key": "eventOrderRecallEnabled",
     "issue": "#1990"
   },

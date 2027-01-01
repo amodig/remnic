@@ -61,6 +61,17 @@ import {
 export { parseEntityFile } from "../storage.js";
 import { parseOriginClass } from "../security/origin-authority.js";
 
+export interface EntitySynthesisUpdateOptions {
+  /** When set, reject a concurrent rewrite or deletion under the entity lock. */
+  expectedRaw?: string;
+  entityUpdatedAt?: string;
+  synthesisStructuredFactCount?: number;
+  synthesisStructuredFactDigest?: string;
+  synthesisTimelineCount?: number;
+  updatedAt?: string;
+  incrementVersion?: boolean;
+}
+
 export interface EntityStoreDeps {
   /** Live class object of the host instance — shared static caches (see storage.ts storageManagerClass). */
   readonly storageManagerClass: typeof StorageManager;
@@ -118,14 +129,14 @@ export class EntityStore {
     name: string,
     method: string,
     historicalIds: Readonly<Record<string, string>>,
-  ): Promise<{ filePath: string; entity: EntityFile } | null> {
+  ): Promise<{ filePath: string; entity: EntityFile; raw: string } | null> {
     assertSafeEntityId(name);
     const canonical = resolveHistoricalEntityCanonicalId(name, historicalIds);
     for (const candidate of canonical === name ? [name] : [canonical, name]) {
       const filePath = path.join(this.deps.entitiesDir, `${candidate}.md`);
       try {
-        const entity = parseEntityFile(await this.deps.readStorageSecureFile(filePath), this.deps.entitySchemas);
-        return { filePath, entity };
+        const raw = await this.deps.readStorageSecureFile(filePath);
+        return { filePath, entity: parseEntityFile(raw, this.deps.entitySchemas), raw };
       } catch (err) {
         if (err instanceof SecureStoreLockedError) throw err;
         if (!isErrnoCode(err, "ENOENT")) throw err;
@@ -611,14 +622,7 @@ export class EntityStore {
   async updateEntitySynthesis(
     name: string,
     synthesis: string,
-    options: {
-      entityUpdatedAt?: string;
-      synthesisStructuredFactCount?: number;
-      synthesisStructuredFactDigest?: string;
-      synthesisTimelineCount?: number;
-      updatedAt?: string;
-      incrementVersion?: boolean;
-    } = {},
+    options: EntitySynthesisUpdateOptions = {},
   ): Promise<void> {
     await this.deps.ensureDirectories();
     return withEntityCanonicalMutationLock(
@@ -630,16 +634,13 @@ export class EntityStore {
   private async updateEntitySynthesisUnlocked(
     name: string,
     synthesis: string,
-    options: {
-      entityUpdatedAt?: string;
-      synthesisStructuredFactCount?: number;
-      synthesisStructuredFactDigest?: string;
-      synthesisTimelineCount?: number;
-      updatedAt?: string;
-      incrementVersion?: boolean;
-    } = {},
+    options: EntitySynthesisUpdateOptions,
   ): Promise<void> {
     const located = await this.readEntityForMutation(name, "updateEntitySynthesis", this.deps.currentHistoricalIds());
+    // Recheck under the mutation lock: the coordinator's last read precedes lock acquisition.
+    if (options.expectedRaw !== undefined && located?.raw !== options.expectedRaw) {
+      throw new Error("Entity changed before synthesis commit");
+    }
     if (!located) return;
     const { filePath, entity } = located;
 

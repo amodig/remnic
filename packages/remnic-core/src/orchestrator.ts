@@ -1712,6 +1712,7 @@ export class Orchestrator {
     });
     this.entitySynthesisCoordinator = new EntitySynthesisCoordinator({
       config,
+      modelRegistry: this.modelRegistry,
       getStorage: (namespace) => this.getStorage(namespace),
       fastChatCompletion: (messages, options) =>
         this.fastChatCompletion(messages, options),

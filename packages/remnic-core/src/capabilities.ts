@@ -853,11 +853,10 @@ export interface PresentationCapabilitySet {
   readonly transcript: boolean;
   /** `entitySummaryEnabled` — entity summary generation. */
   readonly entitySummary: boolean;
+  readonly entitySynthesisBatching: boolean;
 }
 
-/**
- * Config projection consumed by {@link resolvePresentationCapabilities}.
- */
+/** Config projection consumed by {@link resolvePresentationCapabilities}. */
 export type PresentationConfigProjection = Pick<
   PluginConfig,
   "verbatimArtifactsEnabled" |
@@ -866,12 +865,11 @@ export type PresentationConfigProjection = Pick<
   "threadingEnabled" |
   "episodeNoteModeEnabled" |
   "transcriptEnabled" |
-  "entitySummaryEnabled"
+  "entitySummaryEnabled" |
+  "entitySynthesisBatchingEnabled"
 >;
 
-/**
- * Resolve the {@link PresentationCapabilitySet} from parsed config.
- */
+/** Resolve the {@link PresentationCapabilitySet} from parsed config. */
 export function resolvePresentationCapabilities(config: PresentationConfigProjection): PresentationCapabilitySet {
   return Object.freeze({
     verbatimArtifacts: config.verbatimArtifactsEnabled,
@@ -881,6 +879,7 @@ export function resolvePresentationCapabilities(config: PresentationConfigProjec
     episodeNoteMode: config.episodeNoteModeEnabled,
     transcript: config.transcriptEnabled,
     entitySummary: config.entitySummaryEnabled,
+    entitySynthesisBatching: config.entitySynthesisBatchingEnabled,
   });
 }
 
