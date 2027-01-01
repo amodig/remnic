@@ -8,6 +8,7 @@ import { ChatUsageCall, chatUsageSnapshot } from "../local-llm-usage.js";
 import { ModelRegistry } from "../model-registry.js";
 import { normalizeEntityName, parseEntityFile, serializeEntityFile, StorageManager } from "../storage.js";
 import { estimateTokenCount } from "../token-estimate.js";
+import type { PluginConfig } from "../types.js";
 import { EntitySynthesisCoordinator } from "./entity-synthesis-coordinator.js";
 
 const name = "Sample Project";
@@ -15,7 +16,7 @@ const id = normalizeEntityName(name, "project");
 const stamp = "2026-03-04T10:00:00.000Z";
 const reply = "The proposed launch date is uncertain.";
 
-async function fixture(t: TestContext, overrides: Record<string, unknown> = {}) {
+async function fixture(t: TestContext, overrides: Partial<PluginConfig> = {}) {
   const dir = await mkdtemp(path.join(os.tmpdir(), "synthesis-batches-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const config = parseConfig({ memoryDir: dir, entitySynthesisBatchingEnabled: true, ...overrides });

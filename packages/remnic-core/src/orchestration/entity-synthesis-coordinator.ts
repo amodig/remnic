@@ -148,7 +148,7 @@ function evidenceLine(entry: EntityTimelineEntry): string {
 
 function synthesisInputBytes(config: PluginConfig, registry: ModelRegistry): number {
   const fast = resolvePipelineProcessingCapabilities(config).localLlmFast;
-  const model = fast && config.localLlmFastModel || config.localLlmModel;
+  const model = fast && config.localLlmFastModel ? config.localLlmFastModel : config.localLlmModel;
   const { contextWindow } = registry.getCapabilities(model);
   const context = Math.min(contextWindow, config.localLlmMaxContext ?? contextWindow);
   // Use one UTF-8 byte per token conservatively, reserving chat framing and the full output.

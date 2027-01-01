@@ -1051,7 +1051,7 @@ test("resolveCompressionCapabilities returns a frozen object", () => {
 // PresentationCapabilitySet — gate-parity tests (issue #1523 batch 8).
 // ---------------------------------------------------------------------------
 
-const PRESENTATION_FIELD_TO_FLAG: Record<keyof PresentationCapabilitySet, string> = {
+const PRESENTATION_FIELD_TO_FLAG = {
   verbatimArtifacts: "verbatimArtifactsEnabled",
   memoryBoxes: "memoryBoxesEnabled",
   bufferSurpriseTrigger: "bufferSurpriseTriggerEnabled",
@@ -1060,7 +1060,7 @@ const PRESENTATION_FIELD_TO_FLAG: Record<keyof PresentationCapabilitySet, string
   transcript: "transcriptEnabled",
   entitySummary: "entitySummaryEnabled",
   entitySynthesisBatching: "entitySynthesisBatchingEnabled",
-};
+} satisfies Record<keyof PresentationCapabilitySet, string>;
 
 const PRESENTATION_FIELDS = Object.keys(PRESENTATION_FIELD_TO_FLAG) as Array<keyof PresentationCapabilitySet>;
 
