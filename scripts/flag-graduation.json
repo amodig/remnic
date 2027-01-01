@@ -261,6 +261,12 @@
       "graduationCriterion": "Paired long-history trials reduce tokens per persisted synthesis without a factual quality regression, stale writes or increased queue age in a 72-hour soak."
     },
     {
+      "flag": "entitySynthesisConciseEnabled",
+      "addedIn": "10.1.0",
+      "issue": 64,
+      "graduationCriterion": "Paired Finnish and English model trials at 500, 256 and 128 tokens show lower cost per persisted refresh without lost corrections, uncertainty, recall regressions or a growing stale queue."
+    },
+    {
       "flag": "episodeNoteModeEnabled",
       "addedIn": "<=9.69.55",
       "issue": 3032,

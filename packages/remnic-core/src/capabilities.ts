@@ -835,9 +835,7 @@ export function resolveCompressionCapabilities(config: CompressionConfigProjecti
 // the parse boundary), so the projection is a pure pass-through.
 // ---------------------------------------------------------------------------
 
-/**
- * Frozen projection of output formatting and presentation feature gates (issue #1523 batch 8).
- */
+/** Frozen projection of output formatting and presentation feature gates (issue #1523 batch 8). */
 export interface PresentationCapabilitySet {
   /** `verbatimArtifactsEnabled` — verbatim-artifact rendering in recall output. */
   readonly verbatimArtifacts: boolean;
@@ -854,6 +852,7 @@ export interface PresentationCapabilitySet {
   /** `entitySummaryEnabled` — entity summary generation. */
   readonly entitySummary: boolean;
   readonly entitySynthesisBatching: boolean;
+  readonly entitySynthesisConcise: boolean;
 }
 
 /** Config projection consumed by {@link resolvePresentationCapabilities}. */
@@ -866,7 +865,8 @@ export type PresentationConfigProjection = Pick<
   "episodeNoteModeEnabled" |
   "transcriptEnabled" |
   "entitySummaryEnabled" |
-  "entitySynthesisBatchingEnabled"
+  "entitySynthesisBatchingEnabled" |
+  "entitySynthesisConciseEnabled"
 >;
 
 /** Resolve the {@link PresentationCapabilitySet} from parsed config. */
@@ -880,6 +880,7 @@ export function resolvePresentationCapabilities(config: PresentationConfigProjec
     transcript: config.transcriptEnabled,
     entitySummary: config.entitySummaryEnabled,
     entitySynthesisBatching: config.entitySynthesisBatchingEnabled,
+    entitySynthesisConcise: config.entitySynthesisConciseEnabled,
   });
 }
 

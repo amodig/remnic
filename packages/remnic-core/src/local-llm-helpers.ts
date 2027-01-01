@@ -15,6 +15,8 @@ export interface LocalLlmChatCompletionOptions {
   priority?: LocalLlmRequestPriority;
   signal?: AbortSignal;
   redactProviderErrors?: boolean;
+  /** Require a normal stop and final text, never a partial or reasoning-only reply. */
+  requireCompleteText?: boolean;
   /** Per-request model; defaults to config.localLlmModel. */
   model?: string;
   /**

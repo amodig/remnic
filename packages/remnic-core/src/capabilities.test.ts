@@ -1060,6 +1060,7 @@ const PRESENTATION_FIELD_TO_FLAG = {
   transcript: "transcriptEnabled",
   entitySummary: "entitySummaryEnabled",
   entitySynthesisBatching: "entitySynthesisBatchingEnabled",
+  entitySynthesisConcise: "entitySynthesisConciseEnabled",
 } satisfies Record<keyof PresentationCapabilitySet, string>;
 
 const PRESENTATION_FIELDS = Object.keys(PRESENTATION_FIELD_TO_FLAG) as Array<keyof PresentationCapabilitySet>;

@@ -134,6 +134,8 @@ function fingerprintEntitySynthesisEvidence(entity: {
 
 const SYNTHESIS_INSTRUCTION =
   "Rewrite the entity synthesis as compact current truth. Preserve uncertainty when evidence conflicts. Return plain text only.";
+const CONCISE_INSTRUCTION =
+  "Summarize in 1-3 short sentences in the source language. Keep aliases, dates, corrections, negation, conflicts and uncertainty.";
 
 function evidenceLine(entry: EntityTimelineEntry): string {
   const section = entry.source?.startsWith("section:") ? entry.source.slice("section:".length) : "";
@@ -173,6 +175,7 @@ export interface EntitySynthesisCoordinatorDeps {
       maxTokens?: number;
       timeoutMs?: number;
       operation?: string;
+      requireCompleteText?: boolean;
       priority?: "background" | "recall-critical";
     },
   ) => Promise<{ content: string } | null>;
@@ -208,17 +211,19 @@ export class EntitySynthesisCoordinator {
     const queued = await storage.refreshEntitySynthesisQueue();
     if (!queued.length) return 0;
     const batching = presentation.entitySynthesisBatching && config.modelSource !== "gateway";
+    const concise = presentation.entitySynthesisConcise && config.modelSource !== "gateway";
+    const instruction = concise ? CONCISE_INSTRUCTION : SYNTHESIS_INSTRUCTION;
     const budget = batching ? synthesisInputBytes(config, this.deps.modelRegistry) : Infinity;
     if (!(budget > 0)) return 0;
-    // An evidence item that cannot fit must not monopolize a small attempt budget.
-    const start = batching ? Math.max(0, queued.indexOf(this.nextEntity.get(storage) ?? "")) : 0;
+    // Non-fitting evidence or a truncated reply must not monopolize a small attempt budget.
+    const start = batching || concise ? Math.max(0, queued.indexOf(this.nextEntity.get(storage) ?? "")) : 0;
     let processed = 0;
     let attempted = 0;
 
     while (attempted < queued.length && attempted < maxEntities) {
       const entityName = queued[(start + attempted) % queued.length];
       attempted += 1;
-      if (batching) this.nextEntity.set(storage, queued[(start + attempted) % queued.length]);
+      if (batching || concise) this.nextEntity.set(storage, queued[(start + attempted) % queued.length]);
       try {
         const raw = await storage.readEntity(entityName);
         if (!raw) continue;
@@ -273,7 +278,7 @@ export class EntitySynthesisCoordinator {
           : previousSynthesisUpdatedAt;
         const heading = `Entity: ${entity.name} (${entity.type})\n\nPrevious synthesis:`;
         const lines = chronologicalEvidenceEntries.map(evidenceLine);
-        const available = budget - Buffer.byteLength(SYNTHESIS_INSTRUCTION + heading + " none\n\nNew evidence:\n");
+        const available = budget - Buffer.byteLength(instruction + heading + " none\n\nNew evidence:\n");
         if (batching && lines.some(line => Buffer.byteLength(line) > available)) continue;
 
         let nextSynthesis = previousSynthesis;
@@ -281,7 +286,7 @@ export class EntitySynthesisCoordinator {
         for (let index = 0; index < lines.length;) {
           const previous = nextSynthesis ? `\n${nextSynthesis}` : " none";
           const prefix = `${heading}${previous}\n\nNew evidence:\n`;
-          const room = budget - Buffer.byteLength(SYNTHESIS_INSTRUCTION + prefix);
+          const room = budget - Buffer.byteLength(instruction + prefix);
           const first = index;
           let bytes = 0;
           while (index < lines.length && index - first < (batching ? 32 : 8)) {
@@ -296,13 +301,14 @@ export class EntitySynthesisCoordinator {
           }
           const response = await this.deps.fastChatCompletion(
             [
-              { role: "system", content: SYNTHESIS_INSTRUCTION },
+              { role: "system", content: instruction },
               { role: "user", content: prefix + lines.slice(first, index).join("\n") },
             ],
             {
               temperature: 0.2,
               maxTokens: config.entitySynthesisMaxTokens,
               operation: "entity_summary",
+              requireCompleteText: concise,
               priority: "background",
             },
           );
@@ -325,7 +331,7 @@ export class EntitySynthesisCoordinator {
           continue;
         }
         await storage.updateEntitySynthesis(entityName, nextSynthesis, {
-          expectedRaw: batching ? raw : undefined,
+          expectedRaw: batching || concise ? raw : undefined,
           entityUpdatedAt: new Date().toISOString(),
           synthesisStructuredFactDigest: structuredEvidenceDigest,
           synthesisStructuredFactCount: structuredEvidenceCount,

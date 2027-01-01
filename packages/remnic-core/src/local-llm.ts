@@ -1157,7 +1157,7 @@ export class LocalLlmClient {
 
       // SAFETY: OpenAI-compatible wire format; every field is optional and read defensively below.
       const data = JSON.parse(responseBody) as {
-        choices?: Array<{ message?: { content?: string; reasoning_content?: string }; finish_reason?: string }>;
+        choices?: Array<{ message?: { content?: string; reasoning_content?: string; refusal?: string }; finish_reason?: string }>;
         usage?: {
           prompt_tokens?: number;
           completion_tokens?: number;
@@ -1166,12 +1166,12 @@ export class LocalLlmClient {
       };
       meter.report(data?.usage);
 
-      log.debug(
-        `local LLM response: choices=${data.choices?.length}, usage=${JSON.stringify(data.usage)}`,
-      );
+      log.debug(`local LLM response: choices=${data.choices?.length}, usage=${JSON.stringify(data.usage)}`);
 
       const msg = data.choices?.[0]?.message;
       if (options.failureDiag) options.failureDiag.finishReason = data.choices?.[0]?.finish_reason;
+      if (options.requireCompleteText && (data.choices?.[0]?.finish_reason !== "stop" ||
+          msg?.refusal || !flashReplyText.safeParse(msg?.content).success)) return null;
       // Some thinking models use reasoning_content for their reply; Flash JSON mode must not.
       const content = flashJson ? flashReplyText.safeParse(msg?.content).data : msg?.content || msg?.reasoning_content || "";
       if (!content) {
